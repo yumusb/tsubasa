@@ -8,6 +8,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/net/ipv4"
@@ -181,3 +183,67 @@ func sameAddr(a, b *net.UDPAddr) bool {
 func gsoRefused(err error) bool {
 	return errors.Is(err, unix.EIO) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EMSGSIZE)
 }
+
+const batchReadSize = 32
+
+// batchReadUDP wraps a connected Linux *net.UDPConn and drains up to 32 queued
+// datagrams per recvmmsg(MSG_WAITFORONE) syscall, cutting syscall/VM-exit cost
+// dramatically on virtualized routers while preserving zero-delay single-packet
+// wakeups.
+type batchReadUDP struct {
+	uc    *net.UDPConn
+	v4    *ipv4.PacketConn
+	v6    *ipv6.PacketConn
+	mu    sync.Mutex
+	msgs  []ipv4.Message
+	bufs  [batchReadSize][maxDatagram]byte
+	idx   int
+	count int
+}
+
+func wrapBatchRead(c wireConn) wireConn {
+	uc, ok := c.(*net.UDPConn)
+	if !ok {
+		return c
+	}
+	b := &batchReadUDP{
+		uc:   uc,
+		msgs: make([]ipv4.Message, batchReadSize),
+	}
+	for i := range b.msgs {
+		b.msgs[i].Buffers = [][]byte{b.bufs[i][:]}
+	}
+	if la, ok := uc.LocalAddr().(*net.UDPAddr); ok && la.IP != nil && la.IP.To4() == nil {
+		b.v6 = ipv6.NewPacketConn(uc)
+	} else {
+		b.v4 = ipv4.NewPacketConn(uc)
+	}
+	return b
+}
+
+func (b *batchReadUDP) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.idx < b.count {
+		m := &b.msgs[b.idx]
+		b.idx++
+		return copy(p, m.Buffers[0][:m.N]), nil
+	}
+	var n int
+	var err error
+	if b.v6 != nil {
+		n, err = b.v6.ReadBatch(b.msgs, unix.MSG_WAITFORONE)
+	} else {
+		n, err = b.v4.ReadBatch(b.msgs, unix.MSG_WAITFORONE)
+	}
+	if n > 0 {
+		b.idx = 1
+		b.count = n
+		return copy(p, b.msgs[0].Buffers[0][:b.msgs[0].N]), nil
+	}
+	return 0, err
+}
+
+func (b *batchReadUDP) Write(p []byte) (int, error)        { return b.uc.Write(p) }
+func (b *batchReadUDP) SetReadDeadline(t time.Time) error  { return b.uc.SetReadDeadline(t) }
+func (b *batchReadUDP) Close() error                       { return b.uc.Close() }

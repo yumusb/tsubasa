@@ -183,8 +183,12 @@ func appendReset(b []byte, id uint64, code byte) []byte {
 // parsePacket splits a packet into its number, how far below that the
 // sender's watermark is, and its frames.
 func parsePacket(p []byte) (pn, below uint64, frames []frame, err error) {
+	return parsePacketInto(p, nil)
+}
+
+func parsePacketInto(p []byte, out []frame) (pn, below uint64, frames []frame, err error) {
 	r := &reader{b: p}
-	var out []frame
+	out = out[:0]
 	if len(p) > 0 && p[0] == 0 {
 		r.byte()
 		n := r.uv()

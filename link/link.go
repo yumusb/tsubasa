@@ -1452,7 +1452,7 @@ func (l *Link) route(f frame.Frame) []Event {
 		}
 		return []Event{{Type: EventPorts, Ports: f.Ports}}
 	case frame.TypeStream:
-		return []Event{{Type: EventStream, Data: append([]byte(nil), f.Data...), Token: f.Token}}
+		return []Event{{Type: EventStream, Data: f.Data, Token: f.Token}}
 	case frame.TypeFecData:
 		l.diag.GenSeen(f.FecGen)
 		if l.dec == nil {

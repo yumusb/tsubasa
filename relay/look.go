@@ -68,16 +68,31 @@ type shapedWire struct {
 	s wireShaper // the QUIC look's shaper, or the record shaper of a wire of segments
 }
 
+type inPlaceUnwrapper interface {
+	UnwrapInPlace(pkt []byte) ([]byte, error)
+}
+
+type bufWrapper interface {
+	WrapTo(dst, pkt []byte) []byte
+}
+
 func (w *shapedWire) Read(p []byte) (int, error) {
 	bp := obfsReadPool.Get().(*[]byte)
 	defer obfsReadPool.Put(bp)
 	buf := *bp
+	ip, hasInPlace := w.s.(inPlaceUnwrapper)
 	for {
 		n, err := w.c.Read(buf)
 		if err != nil {
 			return 0, err
 		}
-		inner, derr := w.s.Unwrap(buf[:n])
+		var inner []byte
+		var derr error
+		if hasInPlace {
+			inner, derr = ip.UnwrapInPlace(buf[:n])
+		} else {
+			inner, derr = w.s.Unwrap(buf[:n])
+		}
 		if derr != nil {
 			continue
 		}
@@ -86,6 +101,16 @@ func (w *shapedWire) Read(p []byte) (int, error) {
 }
 
 func (w *shapedWire) Write(p []byte) (int, error) {
+	if bw, ok := w.s.(bufWrapper); ok {
+		bp := obfsReadPool.Get().(*[]byte)
+		wire := bw.WrapTo((*bp)[:0], p)
+		_, err := w.c.Write(wire)
+		obfsReadPool.Put(bp)
+		if err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
 	if _, err := w.c.Write(w.s.Wrap(p)); err != nil {
 		return 0, err
 	}

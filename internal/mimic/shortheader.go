@@ -6,10 +6,10 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	mrand "math/rand/v2"
 )
 
 // After the handshake a QUIC connection sends packets with a short header: a
@@ -120,15 +120,17 @@ func (d *DataShaper) mask(sample []byte) [aes.BlockSize]byte {
 // Wrap returns pkt as it goes on the wire. pkt must be a data packet: twelve
 // bytes of header and at least sixteen sealed.
 func (d *DataShaper) Wrap(pkt []byte) []byte {
+	return d.WrapTo(make([]byte, 0, DataOverheadClient+len(pkt)), pkt)
+}
+
+// WrapTo appends pkt's wire form onto dst[:0] and returns it, avoiding heap
+// allocations when callers pass a pooled buffer.
+func (d *DataShaper) WrapTo(dst, pkt []byte) []byte {
 	if len(pkt) < shortHdrInner+shortSample {
 		panic("mimic: a data packet shorter than its header and tag")
 	}
-	out := make([]byte, 0, DataOverheadClient+len(pkt))
-	var first [1]byte
-	if _, err := rand.Read(first[:]); err != nil {
-		panic("mimic: random bytes: " + err.Error())
-	}
-	out = append(out, 0x40|first[0]&0x3f) // short header, fixed bit; the rest as if masked
+	out := dst[:0]
+	out = append(out, 0x40|byte(mrand.Uint32())&0x3f) // short header, fixed bit; the rest as if masked
 	if d.client {
 		id := d.connID(pkt)
 		out = append(out, id[:]...)
@@ -161,6 +163,27 @@ func (d *DataShaper) Unwrap(b []byte) ([]byte, error) {
 	}
 	out := make([]byte, len(b)-at)
 	copy(out, b[at:])
+	m := d.mask(out[shortHdrInner:])
+	for i := 0; i < shortHdrInner; i++ {
+		out[i] ^= m[i]
+	}
+	if !d.client {
+		id := d.connID(out)
+		if subtle.ConstantTimeCompare(id[:], b[1:1+connIDLen]) != 1 {
+			return nil, ErrNotData
+		}
+	}
+	return out, nil
+}
+
+// UnwrapInPlace unmasks b in place and returns b[at:], avoiding per-packet
+// allocations when the caller owns b.
+func (d *DataShaper) UnwrapInPlace(b []byte) ([]byte, error) {
+	at := d.headerAt()
+	if len(b) < at+shortHdrInner+shortSample || b[0]&0xc0 != 0x40 {
+		return nil, ErrNotData
+	}
+	out := b[at:]
 	m := d.mask(out[shortHdrInner:])
 	for i := 0; i < shortHdrInner; i++ {
 		out[i] ^= m[i]

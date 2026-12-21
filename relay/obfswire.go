@@ -107,6 +107,7 @@ func wrapWire(c wireConn, cfg Config, obf *obfs.Obfuscator) wireConn {
 	if cfg.lookSegments() {
 		return &shapedWire{c: c, s: mimic.NewRecordShaper(cfg.PSK)}
 	}
+	c = wrapBatchRead(c)
 	if cfg.lookQUIC() {
 		return &shapedWire{c: c, s: mimic.NewDataShaper(cfg.PSK, true)}
 	}

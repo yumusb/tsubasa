@@ -225,6 +225,8 @@ type Conn struct {
 	trace        [24]string // the latest notable events, for Dump
 	traceN       int
 	outq         [][]byte  // packets built and waiting for SendBatch
+	parseBuf     []frame   // reusable scratch slice for onPacket
+	rebuiltBuf   []frame   // reusable scratch slice for onRebuilt (avoids aliasing during recursive onRepair)
 	headLen      int       // the bytes of the packet being built that every packet begins with
 	sendErrAt    time.Time // when a failed Send was last logged
 	sendErrCount int
@@ -652,10 +654,11 @@ func (c *Conn) run() {
 // ---- receiving ----
 
 func (c *Conn) onPacket(p []byte, now time.Time) {
-	pn, below, frames, err := parsePacket(p)
+	pn, below, frames, err := parsePacketInto(p, c.parseBuf)
 	if err != nil || below > pn {
 		return
 	}
+	c.parseBuf = frames[:0]
 	c.lastRecv = now
 	// What the peer reports of what arrived there comes first, and by itself
 	// when it has nothing else to send: it has no number, and none of what
@@ -748,10 +751,11 @@ func memberOf(pn uint64, frames []frame) (first uint64, index int) {
 // onRebuilt takes a packet rebuilt from repairs. It has reached this end,
 // but the path lost it: it is not acknowledged as one that arrived.
 func (c *Conn) onRebuilt(b []byte, now time.Time) {
-	pn, _, frames, err := parsePacket(b)
+	pn, _, frames, err := parsePacketInto(b, c.rebuiltBuf)
 	if err != nil || c.store.got(pn) || !c.store.put(pn, nil, 0, 0) { // its stripe is whole: where it was in it no longer matters
 		return
 	}
+	c.rebuiltBuf = frames[:0]
 	c.rebuilt++
 	c.onFrames(frames, now)
 }

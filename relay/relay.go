@@ -752,6 +752,10 @@ func NewServer(conn packetWire, upstream *net.UDPAddr, cfg Config) *Server {
 func (s *Server) unwrap(pkt []byte, addr *net.UDPAddr) (inner []byte, key int, ok bool) {
 	ks := s.keys.keys
 	if len(ks) == 1 {
+		if ip, ok := ks[0].obf.(inPlaceUnwrapper); ok {
+			inner, err := ip.UnwrapInPlace(pkt)
+			return inner, 0, err == nil
+		}
 		inner, err := ks[0].obf.Unwrap(pkt)
 		return inner, 0, err == nil
 	}
@@ -800,6 +804,10 @@ func (s *Server) unwrap(pkt []byte, addr *net.UDPAddr) (inner []byte, key int, o
 		}
 		s.hints[from] = key
 		s.mu.Unlock()
+	}
+	if ip, ok := ks[key].obf.(inPlaceUnwrapper); ok {
+		inner, err := ip.UnwrapInPlace(pkt)
+		return inner, key, err == nil
 	}
 	inner, err := ks[key].obf.Unwrap(pkt)
 	return inner, key, err == nil
