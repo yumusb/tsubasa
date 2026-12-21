@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -199,6 +200,11 @@ type batchReadUDP struct {
 	bufs  [batchReadSize][maxDatagram]byte
 	idx   int
 	count int
+
+	lastDeadline atomic.Int64 // unix nanos of the last deadline applied to uc
+
+	wmu   sync.Mutex
+	wmsgs []ipv4.Message
 }
 
 func wrapBatchRead(c wireConn) wireConn {
@@ -244,6 +250,114 @@ func (b *batchReadUDP) Read(p []byte) (int, error) {
 	return 0, err
 }
 
-func (b *batchReadUDP) Write(p []byte) (int, error)        { return b.uc.Write(p) }
-func (b *batchReadUDP) SetReadDeadline(t time.Time) error  { return b.uc.SetReadDeadline(t) }
-func (b *batchReadUDP) Close() error                       { return b.uc.Close() }
+func (b *batchReadUDP) Write(p []byte) (int, error) { return b.uc.Write(p) }
+
+// WriteBatch sends multiple datagrams on the connected UDP socket in one
+// sendmmsg syscall.
+func (b *batchReadUDP) WriteBatch(pkts [][]byte) error {
+	if len(pkts) == 0 {
+		return nil
+	}
+	if len(pkts) == 1 {
+		_, err := b.uc.Write(pkts[0])
+		return err
+	}
+	b.wmu.Lock()
+	defer b.wmu.Unlock()
+	if cap(b.wmsgs) < len(pkts) {
+		b.wmsgs = make([]ipv4.Message, len(pkts))
+	} else {
+		b.wmsgs = b.wmsgs[:len(pkts)]
+	}
+	for i, p := range pkts {
+		if len(b.wmsgs[i].Buffers) == 1 {
+			b.wmsgs[i].Buffers[0] = p
+		} else {
+			b.wmsgs[i].Buffers = [][]byte{p}
+		}
+		b.wmsgs[i].Addr = nil
+		b.wmsgs[i].OOB = nil
+	}
+	ms := b.wmsgs
+	for len(ms) > 0 {
+		var n int
+		var err error
+		if b.v6 != nil {
+			n, err = b.v6.WriteBatch(ms, 0)
+		} else {
+			n, err = b.v4.WriteBatch(ms, 0)
+		}
+		if err != nil {
+			for i := range b.wmsgs {
+				b.wmsgs[i].Buffers[0] = nil
+			}
+			return err
+		}
+		ms = ms[n:]
+	}
+	for i := range b.wmsgs {
+		b.wmsgs[i].Buffers[0] = nil
+	}
+	return nil
+}
+
+// SetReadDeadline throttles redundant rolling-deadline updates (e.g. 1s ahead
+// on every packet in pumpWire) while applying interrupts or tighter deadlines
+// immediately so reconnect/shutdown wakeups are never delayed.
+func (b *batchReadUDP) SetReadDeadline(t time.Time) error {
+	if t.IsZero() {
+		b.lastDeadline.Store(0)
+		return b.uc.SetReadDeadline(t)
+	}
+	tn := t.UnixNano()
+	prev := b.lastDeadline.Load()
+	if prev != 0 && tn >= prev && tn-prev < int64(250*time.Millisecond) {
+		return nil
+	}
+	b.lastDeadline.Store(tn)
+	return b.uc.SetReadDeadline(t)
+}
+
+func (b *batchReadUDP) Close() error { return b.uc.Close() }
+
+// serverBatchReader drains up to batchReadSize datagrams per recvmmsg syscall
+// on a server's *net.UDPConn.
+type serverBatchReader struct {
+	v4   *ipv4.PacketConn
+	v6   *ipv6.PacketConn
+	msgs []ipv4.Message
+	bufs [batchReadSize][maxDatagram]byte
+}
+
+func newServerBatchReader(w packetWire) *serverBatchReader {
+	uc, ok := w.(*net.UDPConn)
+	if !ok {
+		return nil
+	}
+	r := &serverBatchReader{
+		msgs: make([]ipv4.Message, batchReadSize),
+	}
+	for i := range r.msgs {
+		r.msgs[i].Buffers = [][]byte{r.bufs[i][:]}
+	}
+	if la, ok := uc.LocalAddr().(*net.UDPAddr); ok && la.IP != nil && la.IP.To4() == nil {
+		r.v6 = ipv6.NewPacketConn(uc)
+	} else {
+		r.v4 = ipv4.NewPacketConn(uc)
+	}
+	return r
+}
+
+func (r *serverBatchReader) readBatch() ([]ipv4.Message, error) {
+	var n int
+	var err error
+	if r.v6 != nil {
+		n, err = r.v6.ReadBatch(r.msgs, unix.MSG_WAITFORONE)
+	} else {
+		n, err = r.v4.ReadBatch(r.msgs, unix.MSG_WAITFORONE)
+	}
+	if n > 0 {
+		return r.msgs[:n], nil
+	}
+	return nil, err
+}

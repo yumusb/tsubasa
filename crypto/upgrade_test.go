@@ -93,7 +93,7 @@ func TestPathInTheHeaderIsAuthenticated(t *testing.T) {
 	beyond := make([]byte, 12)
 	binary.BigEndian.PutUint32(beyond[0:4], c.id)
 	binary.BigEndian.PutUint64(beyond[4:12], ctr)
-	beyond = c.phase[0].send.Seal(beyond, nonceFor(ctr), []byte("x"), beyond[0:12])
+	beyond = c.phase[0].Load().send.Seal(beyond, nonceFor(ctr), []byte("x"), beyond[0:12])
 	if _, _, err := s.OpenPacket(beyond); !errors.Is(err, ErrAuth) {
 		t.Fatalf("a path past the last: %v", err)
 	}

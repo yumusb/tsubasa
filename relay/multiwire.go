@@ -216,10 +216,7 @@ func (m *multiWire) take(p, b []byte) int {
 	return n
 }
 
-// Write sends a sealed packet on the wire of the path in its header. Anything
-// that is not one -- a handshake -- goes on the first, as does a packet for a
-// path that has no wire.
-func (m *multiWire) Write(p []byte) (int, error) {
+func (m *multiWire) pathWireFor(p []byte) *pathWire {
 	pw := m.paths[0].Load()
 	if len(p) >= 12 && p[0]|p[1]|p[2]|p[3] != 0 {
 		if q := int(p[4] & 0x7f); q < len(m.paths) {
@@ -228,7 +225,39 @@ func (m *multiWire) Write(p []byte) (int, error) {
 			}
 		}
 	}
-	return pw.w.Write(p)
+	return pw
+}
+
+// Write sends a sealed packet on the wire of the path in its header. Anything
+// that is not one -- a handshake -- goes on the first, as does a packet for a
+// path that has no wire.
+func (m *multiWire) Write(p []byte) (int, error) {
+	return m.pathWireFor(p).w.Write(p)
+}
+
+// WriteBatch groups consecutive packets for the same path wire and hands each
+// run to batchWire.WriteBatch (sendmmsg on Linux).
+func (m *multiWire) WriteBatch(pkts [][]byte) error {
+	for i := 0; i < len(pkts); {
+		pw := m.pathWireFor(pkts[i])
+		j := i + 1
+		for j < len(pkts) && m.pathWireFor(pkts[j]) == pw {
+			j++
+		}
+		if bw, ok := pw.w.(batchWire); ok && j-i > 1 {
+			if err := bw.WriteBatch(pkts[i:j]); err != nil {
+				return err
+			}
+		} else {
+			for k := i; k < j; k++ {
+				if _, err := pw.w.Write(pkts[k]); err != nil {
+					return err
+				}
+			}
+		}
+		i = j
+	}
+	return nil
 }
 
 func (m *multiWire) SetReadDeadline(t time.Time) error {

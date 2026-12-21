@@ -97,9 +97,7 @@ func hybridSession(psk, dh, ephC, ephS []byte, sid uint32, initiator bool, versi
 	// exchange to carry under them -- so it does not keep them: a packet under
 	// them, which someone who broke X25519 and held the password could forge,
 	// does not open.
-	s.mu.Lock()
-	s.phase[0] = nil
-	s.mu.Unlock()
+	s.phase[0].Store(nil)
 	return s, nil
 }
 

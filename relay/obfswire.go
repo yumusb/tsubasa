@@ -20,6 +20,12 @@ type wireConn interface {
 	Close() error
 }
 
+// batchWire is an optional wireConn capability for sending multiple datagrams
+// in one system call (sendmmsg on Linux).
+type batchWire interface {
+	WriteBatch(pkts [][]byte) error
+}
+
 // plainWire is a wireConn over a connected datagram socket (UDP or fake-TCP) with
 // no obfuscation.
 type plainWire struct{ c wireConn }
@@ -28,6 +34,18 @@ func (w plainWire) Read(p []byte) (int, error)        { return w.c.Read(p) }
 func (w plainWire) Write(p []byte) (int, error)       { return w.c.Write(p) }
 func (w plainWire) SetReadDeadline(t time.Time) error { return w.c.SetReadDeadline(t) }
 func (w plainWire) Close() error                      { return w.c.Close() }
+
+func (w plainWire) WriteBatch(pkts [][]byte) error {
+	if bw, ok := w.c.(batchWire); ok {
+		return bw.WriteBatch(pkts)
+	}
+	for _, p := range pkts {
+		if _, err := w.c.Write(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // writeBare sends b bare where the wire is a chain's channel, and as Write
 // does elsewhere.

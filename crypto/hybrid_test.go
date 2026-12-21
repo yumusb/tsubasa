@@ -69,8 +69,8 @@ func TestHybridHandshakeGivesAnUpgradedSession(t *testing.T) {
 	// Neither end keeps the first keys: nothing is sent under them, and a packet
 	// that claims to be (phase bit clear) does not open.
 	for name, s := range map[string]*Session{"initiator": cli, "responder": srv} {
-		if s.phase[0] != nil || s.phase[1] == nil {
-			t.Fatalf("%s: first keys kept %v, second keys present %v", name, s.phase[0] != nil, s.phase[1] != nil)
+		if s.phase[0].Load() != nil || s.phase[1].Load() == nil {
+			t.Fatalf("%s: first keys kept %v, second keys present %v", name, s.phase[0].Load() != nil, s.phase[1].Load() != nil)
 		}
 		pkt := make([]byte, 12+40)
 		binary.BigEndian.PutUint32(pkt[0:4], s.ID())

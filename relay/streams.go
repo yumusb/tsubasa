@@ -413,6 +413,16 @@ type clientStreams struct {
 	conn   *rstream.Conn
 	token  uint32
 	server string
+
+	// Used by the connection's send goroutine alone for zero-alloc Send/SendBatch.
+	sealBufs [][]byte
+	wires    [][]byte
+}
+
+func (cs *clientStreams) ensureSealBufs(n int) {
+	for len(cs.sealBufs) < n {
+		cs.sealBufs = append(cs.sealBufs, make([]byte, 0, maxDatagram))
+	}
 }
 
 // StreamsAvailable says whether the current session carries streams.
@@ -523,7 +533,8 @@ func (c *Client) streamConn() *clientStreams {
 	c.mu.Unlock()
 	cs.conn = rstream.New(rstream.Config{
 		Client:       true,
-		Send:         func(p []byte) error { return c.sendStream(cs.token, p) },
+		Send:         func(p []byte) error { return c.sendStream(cs, p) },
+		SendBatch:    func(pkts [][]byte) error { return c.sendStreamBatch(cs, pkts) },
 		MaxPacket:    c.maxStreamPacket,
 		InitialRTT:   initRTT,
 		Reserve:      c.streamReserve(),
@@ -562,7 +573,7 @@ func (c *Client) maxStreamPacket() int {
 	return l.MaxStreamPayload()
 }
 
-func (c *Client) sendStream(token uint32, p []byte) error {
+func (c *Client) sendStream(cs *clientStreams, p []byte) error {
 	c.mu.Lock()
 	l, tun := c.link, c.tun
 	c.lastTX = time.Now()
@@ -570,7 +581,8 @@ func (c *Client) sendStream(token uint32, p []byte) error {
 	if l == nil {
 		return ErrNoStreams
 	}
-	w, err := l.EncodeStream(token, p)
+	cs.ensureSealBufs(1)
+	w, err := l.EncodeStreamTo(cs.sealBufs[0], cs.token, p)
 	if err != nil {
 		return err
 	}
@@ -581,6 +593,64 @@ func (c *Client) sendStream(token uint32, p []byte) error {
 	}
 	_, err = tun.Write(w)
 	return err
+}
+
+func (c *Client) sendStreamBatch(cs *clientStreams, pkts [][]byte) error {
+	if len(pkts) == 0 {
+		return nil
+	}
+	if len(pkts) == 1 {
+		return c.sendStream(cs, pkts[0])
+	}
+	c.mu.Lock()
+	l, tun := c.link, c.tun
+	c.lastTX = time.Now()
+	c.mu.Unlock()
+	if l == nil {
+		return ErrNoStreams
+	}
+	cs.ensureSealBufs(len(pkts))
+	cs.wires = cs.wires[:0]
+	var totalBytes uint64
+	var firstErr error
+	for i, p := range pkts {
+		w, err := l.EncodeStreamTo(cs.sealBufs[i], cs.token, p)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		totalBytes += uint64(len(p))
+		cs.wires = append(cs.wires, w)
+	}
+	c.up.Add(totalBytes)
+	if bw, ok := tun.(bareWire); ok {
+		for _, w := range cs.wires {
+			if _, err := bw.writeBare(w); err != nil {
+				clear(cs.wires)
+				return err
+			}
+		}
+		clear(cs.wires)
+		return firstErr
+	}
+	if bw, ok := tun.(batchWire); ok {
+		err := bw.WriteBatch(cs.wires)
+		clear(cs.wires)
+		if err != nil {
+			return err
+		}
+		return firstErr
+	}
+	for _, w := range cs.wires {
+		if _, err := tun.Write(w); err != nil {
+			clear(cs.wires)
+			return err
+		}
+	}
+	clear(cs.wires)
+	return firstErr
 }
 
 // onStream hands a stream packet from the server to the stream connection.

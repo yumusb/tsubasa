@@ -919,27 +919,11 @@ func (s *Server) Run(ctx context.Context) error {
 
 // recvLoop reads datagrams from one socket and dispatches each to handle.
 func (s *Server) recvLoop(ctx context.Context, conn packetWire) error {
-	buf := make([]byte, maxDatagram)
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-		n, addr, err := conn.ReadFromUDP(buf)
-		if err != nil {
-			if isTimeout(err) {
-				continue
-			}
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		pkt := buf[:n]
+	dispatch := func(pkt []byte, addr *net.UDPAddr) {
 		key := -1 // which key the datagram is under, when the wire says
-		if s.look != nil && n > 0 && pkt[0]&0x80 != 0 {
+		if s.look != nil && len(pkt) > 0 && pkt[0]&0x80 != 0 {
 			s.lookLong(ctx, pkt, addr) // a long header: a handshake flight, or a stranger's
-			continue
+			return
 		}
 		if s.cfg.shaped() { // unwrap before demux (the session id is inside)
 			inner, k, ok := s.unwrap(pkt, addr)
@@ -950,11 +934,64 @@ func (s *Server) recvLoop(ctx context.Context, conn packetWire) error {
 				if s.segLook != nil {
 					s.lookSegment(ctx, pkt, addr)
 				}
-				continue // stray/garbled datagram
+				return // stray/garbled datagram
 			}
 			pkt, key = inner, k
 		}
-		s.handle(ctx, append([]byte(nil), pkt...), addr, key, conn)
+		s.handle(ctx, pkt, addr, key, conn)
+	}
+	var nextDeadline time.Time
+	refreshDeadline := func() {
+		now := time.Now()
+		if now.After(nextDeadline) {
+			_ = conn.SetReadDeadline(now.Add(time.Second))
+			nextDeadline = now.Add(250 * time.Millisecond)
+		}
+	}
+	if br := newServerBatchReader(conn); br != nil {
+		for {
+			if ctx.Err() != nil {
+				return nil
+			}
+			refreshDeadline()
+			msgs, err := br.readBatch()
+			if err != nil {
+				if isTimeout(err) {
+					nextDeadline = time.Time{}
+					continue
+				}
+				if ctx.Err() != nil {
+					return nil
+				}
+				return err
+			}
+			for i := range msgs {
+				addr, ok := msgs[i].Addr.(*net.UDPAddr)
+				if !ok {
+					continue
+				}
+				dispatch(msgs[i].Buffers[0][:msgs[i].N], addr)
+			}
+		}
+	}
+	buf := make([]byte, maxDatagram)
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		refreshDeadline()
+		n, addr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			if isTimeout(err) {
+				nextDeadline = time.Time{}
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		dispatch(buf[:n], addr)
 	}
 }
 

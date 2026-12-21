@@ -120,6 +120,39 @@ func (w *shapedWire) Write(p []byte) (int, error) {
 func (w *shapedWire) SetReadDeadline(t time.Time) error { return w.c.SetReadDeadline(t) }
 func (w *shapedWire) Close() error                      { return w.c.Close() }
 
+// WriteBatch wraps a slice of inner datagrams and hands them to the underlying
+// socket in one sendmmsg call when supported.
+func (w *shapedWire) WriteBatch(pkts [][]byte) error {
+	bw, ok := w.c.(batchWire)
+	if !ok || len(pkts) <= 1 {
+		for _, p := range pkts {
+			if _, err := w.Write(p); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if wrapTo, ok := w.s.(bufWrapper); ok {
+		out := make([][]byte, len(pkts))
+		bps := make([]*[]byte, len(pkts))
+		for i, p := range pkts {
+			bp := obfsReadPool.Get().(*[]byte)
+			bps[i] = bp
+			out[i] = wrapTo.WrapTo((*bp)[:0], p)
+		}
+		err := bw.WriteBatch(out)
+		for _, bp := range bps {
+			obfsReadPool.Put(bp)
+		}
+		return err
+	}
+	out := make([][]byte, len(pkts))
+	for i, p := range pkts {
+		out[i] = w.s.Wrap(p)
+	}
+	return bw.WriteBatch(out)
+}
+
 // The client sends its flight again when it has had no answer for lookResend,
 // and then after twice as long each time, as the browser it takes after does
 // (which sent again 300, 600, 1200 and 2400 ms after its first flight).
