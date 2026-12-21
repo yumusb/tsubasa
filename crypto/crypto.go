@@ -342,14 +342,24 @@ func (s *Session) Upgraded() bool {
 func (s *Session) Seal(frame []byte) []byte { return s.seal(0, false, frame) }
 
 // SealPath is Seal on a path of the caller's choosing, below MaxPaths.
-func (s *Session) SealPath(path uint8, frame []byte) []byte { return s.seal(path, false, frame) }
+func (s *Session) SealPath(path uint8, frame []byte) []byte { return s.sealTo(nil, path, false, frame) }
+
+// SealPathTo seals frame onto dst[:0] and returns it, avoiding heap allocations
+// when callers pass a reusable buffer with enough capacity (12 + len(frame) + 16).
+func (s *Session) SealPathTo(dst []byte, path uint8, frame []byte) []byte {
+	return s.sealTo(dst, path, false, frame)
+}
 
 // SealInitial is Seal under the keys the handshake made, whether or not the
 // session has been upgraded since: for the frames of the exchange that leads to
 // Upgrade, which a peer that has not finished it must still be able to read.
-func (s *Session) SealInitial(frame []byte) []byte { return s.seal(0, true, frame) }
+func (s *Session) SealInitial(frame []byte) []byte { return s.sealTo(nil, 0, true, frame) }
 
 func (s *Session) seal(path uint8, initial bool, frame []byte) []byte {
+	return s.sealTo(nil, path, initial, frame)
+}
+
+func (s *Session) sealTo(dst []byte, path uint8, initial bool, frame []byte) []byte {
 	if path >= MaxPaths {
 		panic("crypto: path out of range")
 	}
@@ -370,7 +380,13 @@ func (s *Session) seal(path uint8, initial bool, frame []byte) []byte {
 	}
 	ctr := uint64(ph)<<63 | uint64(path)<<pathShift | num
 
-	out := make([]byte, 12, 12+len(frame)+tagSize)
+	need := 12 + len(frame) + tagSize
+	var out []byte
+	if cap(dst) >= need {
+		out = dst[:12]
+	} else {
+		out = make([]byte, 12, need)
+	}
 	binary.BigEndian.PutUint32(out[0:4], s.id)
 	binary.BigEndian.PutUint64(out[4:12], ctr)
 	// AAD = the cleartext header, so id+counter are authenticated.

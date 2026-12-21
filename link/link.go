@@ -456,8 +456,19 @@ func (l *Link) seal(pl []byte) []byte {
 }
 
 // sealOn is seal on a path of the caller's choosing.
+var streamFramePool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 2048)
+		return &b
+	},
+}
+
 func (l *Link) sealOn(path uint8, pl []byte) []byte {
-	wire := l.sess.SealPath(path, pl)
+	return l.sealOnTo(nil, path, pl)
+}
+
+func (l *Link) sealOnTo(dst []byte, path uint8, pl []byte) []byte {
+	wire := l.sess.SealPathTo(dst, path, pl)
 	if !l.timed.Load() {
 		// No report has come of what this end sends, and none is expected:
 		// a record of when each packet went would be kept for nobody, at a
@@ -731,6 +742,10 @@ func (l *Link) MaxStreamPayload() int {
 // clear of the forbidden window. It bypasses FEC and the resequencing of
 // application datagrams: the stream layer repairs and orders its own.
 func (l *Link) EncodeStream(token uint32, pkt []byte) ([]byte, error) {
+	return l.EncodeStreamTo(nil, token, pkt)
+}
+
+func (l *Link) EncodeStreamTo(dst []byte, token uint32, pkt []byte) ([]byte, error) {
 	if l.PQPending() {
 		return nil, ErrNotReady
 	}
@@ -742,14 +757,19 @@ func (l *Link) EncodeStream(token uint32, pkt []byte) ([]byte, error) {
 	if len(chunks) != 1 || chunks[0].Frag {
 		return nil, fmt.Errorf("link: stream packet of %d B does not fit one datagram", len(pkt))
 	}
-	f, err := frame.BuildStream(token, pkt, chunks[0].PadTo)
+	bp := streamFramePool.Get().(*[]byte)
+	f, err := frame.BuildStreamTo((*bp)[:0], token, pkt, chunks[0].PadTo)
 	if err != nil {
+		streamFramePool.Put(bp)
 		return nil, err
 	}
 	if l.ps.watched() {
 		l.ps.lastData.Store(time.Now().UnixNano())
 	}
-	return l.sealOn(l.ps.pickSteady(), f), nil
+	wire := l.sealOnTo(dst, l.ps.pickSteady(), f)
+	*bp = f[:0]
+	streamFramePool.Put(bp)
+	return wire, nil
 }
 
 // tryEmbedLocked attaches the front pending repair to a source as a FECDATAR,

@@ -428,10 +428,25 @@ func BuildStream(token uint32, data []byte, padTo int) ([]byte, error) {
 	if padTo < need {
 		padTo = need
 	}
+	return BuildStreamTo(make([]byte, 0, padTo), token, data, padTo)
+}
+
+// BuildStreamTo appends a stream frame onto dst[:0] and returns it, avoiding
+// per-packet allocations when callers pass a pooled buffer.
+func BuildStreamTo(dst []byte, token uint32, data []byte, padTo int) ([]byte, error) {
+	need := StreamHdr + len(data)
+	if padTo < need {
+		padTo = need
+	}
 	if len(data) > 0xFFFF {
 		return nil, ErrBounds
 	}
-	b := make([]byte, StreamHdr, padTo)
+	b := dst[:0]
+	if cap(b) < padTo {
+		b = make([]byte, StreamHdr, padTo)
+	} else {
+		b = b[:StreamHdr]
+	}
 	b[0] = byte(TypeStream)
 	binary.BigEndian.PutUint16(b[1:3], uint16(len(data)))
 	binary.BigEndian.PutUint32(b[3:7], token)

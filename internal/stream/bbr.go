@@ -111,7 +111,7 @@ const (
 	minRTTWindow       = 10 * time.Second
 	probeRTTTime       = 200 * time.Millisecond
 	minCwndPackets     = 4
-	initCwndPackets    = 32
+	initCwndPackets    = 64
 )
 
 func (m bbrMode) String() string {

@@ -592,6 +592,10 @@ func (s *Server) writeTo(ss *serverSession, b []byte, addr *net.UDPAddr) (int, e
 // the session sealed for another path than the first goes to that path's
 // address (the client's other socket), and the outer obfuscation wraps it.
 func (s *Server) outbound(ss *serverSession, b []byte, addr *net.UDPAddr) ([]byte, *net.UDPAddr) {
+	return s.outboundTo(ss, b, addr, nil)
+}
+
+func (s *Server) outboundTo(ss *serverSession, b []byte, addr *net.UDPAddr, dst []byte) ([]byte, *net.UDPAddr) {
 	if ss.link != nil && len(b) >= 12 && binary.BigEndian.Uint32(b[0:4]) == ss.link.ID() {
 		if path := b[4] & 0x7f; path != 0 && path < crypto.MaxPaths {
 			if a := ss.pathAddr(path); a != nil {
@@ -600,6 +604,11 @@ func (s *Server) outbound(ss *serverSession, b []byte, addr *net.UDPAddr) ([]byt
 		}
 	}
 	if ss.key != nil && ss.key.obf != nil {
+		if dst != nil {
+			if bw, ok := ss.key.obf.(bufWrapper); ok {
+				return bw.WrapTo(dst[:0], b), addr
+			}
+		}
 		b = ss.key.obf.Wrap(b)
 	}
 	return b, addr

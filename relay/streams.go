@@ -79,9 +79,18 @@ type serverStreams struct {
 	cur  atomic.Pointer[serverSession] // the session the client last sent a stream packet on
 
 	// Used by the connection's goroutine alone, for SendBatch.
-	batch *batchWriter
-	wires [][]byte
-	addrs []*net.UDPAddr
+	batch    *batchWriter
+	wires    [][]byte
+	addrs    []*net.UDPAddr
+	sealBufs [][]byte
+	wrapBufs [][]byte
+}
+
+func (st *serverStreams) ensureBatchBufs(n int) {
+	for len(st.sealBufs) < n {
+		st.sealBufs = append(st.sealBufs, make([]byte, 0, maxDatagram))
+		st.wrapBufs = append(st.wrapBufs, make([]byte, 0, maxDatagram))
+	}
 }
 
 // onStream hands a stream packet to its client's stream connection, starting
@@ -172,16 +181,17 @@ func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte)
 	ss.sent.Add(1)
 	peer, _ := ss.snapshot()
 	st.wires, st.addrs = st.wires[:0], st.addrs[:0]
+	st.ensureBatchBufs(len(pkts))
 	var firstErr error
-	for _, p := range pkts {
-		w, err := ss.link.EncodeStream(token, p)
+	for i, p := range pkts {
+		w, err := ss.link.EncodeStreamTo(st.sealBufs[i], token, p)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		w, a := s.outbound(ss, w, peer)
+		w, a := s.outboundTo(ss, w, peer, st.wrapBufs[i])
 		st.wires = append(st.wires, w)
 		st.addrs = append(st.addrs, a)
 	}
