@@ -727,7 +727,7 @@ func (c *Conn) onPacketPooled(p []byte, buf *RecvBuf, now time.Time) {
 			}
 		}()
 	}
-	pn, below, frames, err := parsePacketInto(p, c.parseBuf, &c.tallyScratch)
+	pn, below, frames, err := parsePacketIntoWithTally(p, c.parseBuf, &c.tallyScratch)
 	if err != nil || below > pn {
 		return
 	}
@@ -829,7 +829,7 @@ func memberOf(pn uint64, frames []frame) (first uint64, index int) {
 // onRebuilt takes a packet rebuilt from repairs. It has reached this end,
 // but the path lost it: it is not acknowledged as one that arrived.
 func (c *Conn) onRebuilt(b []byte, now time.Time) {
-	pn, _, frames, err := parsePacketInto(b, c.rebuiltBuf, nil)
+	pn, _, frames, err := parsePacketIntoWithTally(b, c.rebuiltBuf, nil)
 	if err != nil || c.store.got(pn) || !c.store.put(pn, nil, nil, 0, 0) { // its stripe is whole: where it was in it no longer matters
 		return
 	}

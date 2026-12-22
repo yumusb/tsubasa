@@ -180,13 +180,15 @@ func appendReset(b []byte, id uint64, code byte) []byte {
 	return append(b, code)
 }
 
-// parsePacket splits a packet into its number, how far below that the
-// sender's watermark is, and its frames.
-func parsePacket(p []byte) (pn, below uint64, frames []frame, err error) {
-	return parsePacketInto(p, nil, nil)
+const inlineFrames = 4
+
+// parsePacketInto splits a packet into its number, how far below that the
+// sender's watermark is, and its frames. The frames may alias out.
+func parsePacketInto(p []byte, out []frame) (pn, below uint64, frames []frame, err error) {
+	return parsePacketIntoWithTally(p, out, nil)
 }
 
-func parsePacketInto(p []byte, out []frame, tallyDst *tally) (pn, below uint64, frames []frame, err error) {
+func parsePacketIntoWithTally(p []byte, out []frame, tallyDst *tally) (pn, below uint64, frames []frame, err error) {
 	r := &reader{b: p}
 	out = out[:0]
 	if len(p) > 0 && p[0] == 0 {
@@ -199,6 +201,9 @@ func parsePacketInto(p []byte, out []frame, tallyDst *tally) (pn, below uint64, 
 			return 0, 0, nil, err
 		}
 		if r.b = r.b[n:]; len(r.b) == 0 {
+			if len(out) == 0 {
+				return 0, 0, nil, nil
+			}
 			return 0, 0, out, nil // reports alone
 		}
 	}
@@ -209,6 +214,9 @@ func parsePacketInto(p []byte, out []frame, tallyDst *tally) (pn, below uint64, 
 	}
 	if out, err = parseFrames(r, out, false, nil); err != nil {
 		return 0, 0, nil, err
+	}
+	if len(out) == 0 {
+		return pn, below, nil, nil
 	}
 	return pn, below, out, nil
 }

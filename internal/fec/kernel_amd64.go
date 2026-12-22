@@ -117,7 +117,7 @@ var kernels = func() []kernel {
 			mul: func(dst, src []byte, c byte) {
 				mulGFNI512(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},
-			sum: true},
+			group: 4},
 		{name: "gfni", block: 32, usable: cpu.X86.HasAVX2 && gfni, why: "no GFNI with AVX2",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddGFNI(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))

@@ -962,7 +962,7 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 		return nil
 	}
 	var b [][]byte
-	if k := best; k != nil && k.sum {
+	if k := best; k != nil && k.group > 0 {
 		b = solveWide(have, picked, rows, a, e)
 	} else {
 		b = solveEach(have, picked, rows, a, e)

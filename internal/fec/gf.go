@@ -84,13 +84,13 @@ func addMul(dst, src []byte, c byte) {
 // destination j and source i: the destinations of one length, the sources at
 // least as long, and all of them with room for whole runs of 64 bytes (laid
 // out by wideBuf and layOut), which a kernel that has sum reads and writes up
-// to. It keeps up to four destinations in registers while every source is
-// read once and added into all of them.
+// to. It adds every source, read once, into as many destinations at once as
+// the kernel takes.
 func addSum(dsts, srcs, coeffs [][]byte) {
 	if len(dsts) == 0 || len(dsts[0]) == 0 || len(srcs) == 0 {
 		return
 	}
-	if k := best; k == nil || !k.sum {
+	if k := best; k == nil || k.group == 0 {
 		for j, d := range dsts {
 			for i, s := range srcs {
 				addMul(d, s[:len(d)], coeffs[j][i])
@@ -101,17 +101,17 @@ func addSum(dsts, srcs, coeffs [][]byte) {
 	sumBy(dsts, srcs, coeffs, wide(len(dsts[0])), 0)
 }
 
-// sumBy hands the destinations to the kernel that has sum four, two or one
-// at a time, cut to n bytes: the sources laid out where l is 0, else those of
-// length l among them where they are, each taken as the symbol layOut would
-// make of it, and the rest passed over (n is then wide(l+symLenHdr), and the
-// coefficients are of every source).
+// sumBy hands the destinations to the kernel that has sum as many at a time
+// as it takes (group), else two or one, cut to n bytes: the sources laid out
+// where l is 0, else those of length l among them where they are, each taken
+// as the symbol layOut would make of it, and the rest passed over (n is then
+// wide(l+symLenHdr), and the coefficients are of every source).
 func sumBy(dsts, srcs, coeffs [][]byte, n, l int) {
 	var group [4][]byte
 	for len(dsts) > 0 {
 		r := 1
-		if len(dsts) >= 4 {
-			r = 4
+		if g := best.group; len(dsts) >= g {
+			r = g
 		} else if len(dsts) >= 2 {
 			r = 2
 		}

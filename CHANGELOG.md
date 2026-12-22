@@ -12,6 +12,37 @@ What two ends of a tunnel settle in the handshake is still the **wire
 protocol version** and what each can do; `-version` on any command prints
 the release and that version both.
 
+## 301.01 — 2026-12-21
+
+Nothing on the wire changed: 301.01 and 300.07, 300.05, 300.04 or
+1.0.0-rc.3 work together as those do.
+
+### Changed
+
+- **Error correction on a Mac with an Apple processor uses the processor's
+  matrix unit (AMX).** The stream layer's repairs and the rebuilding of
+  what was lost add every packet into up to three repairs or lost pieces at
+  once. Apple does not document the unit and it has no exclusive-or, but
+  one of its instructions counts the bits that two vectors share, and a
+  product over GF(2) is the parity of those bits. Whether a Mac has the
+  unit is found by trying it once at start; where it has none, NEON does
+  the work as before. With fewer than 16 packets NEON does it too, as fast
+  there. On an M1 (GitHub's virtual machines), a stripe of 256 packets of
+  1398 bytes:
+
+  | | 300.07 (NEON) | 301.01 (AMX) |
+  |---|---|---|
+  | a repair, three made at a time | 19–22 µs | 7–9 µs |
+  | a repair made alone | about 20 µs | 14–15 µs |
+
+- **Error correction on arm64 with NEON adds two runs of 16 bytes a turn.**
+  A symbol of 1200 bytes times a coefficient added to another in 64.9 ns,
+  not 70.7, on a Neoverse-V3; more on a core that does not reorder, as a
+  Cortex-A53 or A55.
+- **A packet's frames, up to four, take no allocation** in the stream
+  layer: a packet of data and its MEMBER no longer cost two as they arrive
+  or are rebuilt. (By PatchouliTC, pull request 22.)
+
 ## 300.07 — 2026-12-20
 
 Nothing on the wire changed: 300.07 and 300.05, 300.04 or 1.0.0-rc.3 work

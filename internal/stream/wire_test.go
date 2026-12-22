@@ -9,6 +9,67 @@ import (
 	"testing"
 )
 
+func parsePacket(p []byte) (uint64, uint64, []frame, error) {
+	return parsePacketInto(p, nil)
+}
+
+func TestPacketFrameScratch(t *testing.T) {
+	var scratch [inlineFrames]frame
+	for _, empty := range [][]byte{{0, 0}, {1, 0}} {
+		if _, _, fs, err := parsePacketInto(empty, scratch[:]); err != nil || fs != nil {
+			t.Fatalf("empty packet %x: frames=%v err=%v", empty, fs, err)
+		}
+	}
+	p := reportPart(nil, appendSeen(nil, 1, 2))
+	p = append(p, 7, 1) // packet number and distance to the watermark
+	for i := 1; i <= 16; i++ {
+		p = appendDatagram(p, 3, []byte{byte(i)})
+		pn, below, got, err := parsePacketInto(p, scratch[:])
+		if err != nil || pn != 7 || below != 1 || len(got) != i+1 {
+			t.Fatalf("%d datagrams: pn=%d below=%d frames=%d err=%v", i, pn, below, len(got), err)
+		}
+		if len(got) <= len(scratch) && &got[0] != &scratch[0] {
+			t.Fatal("short frame list did not use scratch")
+		}
+		_, _, want, _ := parsePacket(p)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("scratch changed the frames for %d datagrams", i)
+		}
+	}
+}
+
+func BenchmarkParsePacket(b *testing.B) {
+	data := appendMember(appendStream([]byte{7, 1}, 3, 0, make([]byte, 1200), false), 1, 1)
+	mixed := append(reportPart(nil, appendSeen(nil, 1, 2)), data...)
+	batch := []byte{7, 1}
+	for range 16 {
+		batch = appendDatagram(batch, 3, make([]byte, 64))
+	}
+	batch = appendMember(batch, 1, 1)
+	for _, tc := range []struct {
+		name string
+		p    []byte
+	}{{"data", data}, {"mixed", mixed}, {"batch", batch}} {
+		b.Run(tc.name+"/nil", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, _, err := parsePacket(tc.p); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(tc.name+"/scratch", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var scratch [inlineFrames]frame
+				if _, _, _, err := parsePacketInto(tc.p, scratch[:]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestPacketRoundTrip(t *testing.T) {
 	told := &tally{largest: 1200, delay: 2500, settled: 1190, next: 1100, missing: 41, bytes: 1 << 31, ahead: 9000, more: true,
 		stripes: []heldStripe{{first: 936, packets: 60, repairs: 3}, {first: 1000, whole: true}, {first: 1064, repairs: 1}}}

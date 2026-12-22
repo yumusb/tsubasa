@@ -67,7 +67,7 @@ func layOut(all []byte, src [][]byte, e int) [][]byte {
 // while it is in use.
 func NewBlock(src [][]byte) *Block {
 	b := &Block{k: len(src), e: symbolSize(src)}
-	if best != nil && best.sum {
+	if best != nil && best.group > 0 {
 		if lens, rest := lengths(src, b.e); !rest {
 			b.src, b.lens = src, lens
 			return b
@@ -111,12 +111,12 @@ func (b *Block) Repairs(r0, n int) []Repair {
 	return reps
 }
 
-// Together is how many repairs of a Block are best made at once: four
-// where the kernel adds a source into four at once (the four cost about
-// what two made one by one do), else one.
+// Together is how many repairs of a Block are best made at once: as many as
+// the kernel adds a source into at once (four cost about what two made one
+// by one do), else one.
 func Together() int {
-	if best != nil && best.sum {
-		return 4
+	if best != nil && best.group > 0 {
+		return best.group
 	}
 	return 1
 }

@@ -158,7 +158,7 @@ func TestBlockOfFewLengthsRepairsAsTheFieldDoes(t *testing.T) {
 				src[i] = b[off : off+len(b)-64 : off+len(b)-64]
 			}
 			blk := NewBlock(src)
-			if inPlace := blk.syms == nil; inPlace != (best != nil && best.sum && len(sizes) <= 4) {
+			if inPlace := blk.syms == nil; inPlace != (best != nil && best.group > 0 && len(sizes) <= 4) {
 				t.Fatalf("%s, sources of %v bytes: kept where they are %v", name, sizes, inPlace)
 			}
 			for i, rep := range blk.Repairs(5, 6) {

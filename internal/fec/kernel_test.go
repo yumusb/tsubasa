@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -346,7 +348,7 @@ func benchSeal(b *testing.B, reuse bool) {
 
 // Every source added into every destination at once gives what the field
 // does, with each kernel: for every count of destinations the kernels group
-// them by (four, two, one), for lengths on and around every step of theirs (a
+// them by (as many as the kernel takes, two, one), for lengths on and around every step of theirs (a
 // run of 64 bytes; the runs of a pass), coefficients of 0 among them. What
 // the room after the sources holds changes nothing, and nothing is written
 // past the room after the destinations.
@@ -410,7 +412,7 @@ func TestSumsAddAsTheFieldDoes(t *testing.T) {
 // anywhere, between bytes that are not theirs (which change nothing), and
 // nothing written past the runs of their symbols.
 func TestSumsWhereTheSourcesAre(t *testing.T) {
-	if best == nil || !best.sum {
+	if best == nil || best.group == 0 {
 		t.Skipf("%s has no kernel that adds many sources", Kernel())
 	}
 	rng := rand.New(rand.NewSource(14))
@@ -502,5 +504,173 @@ func TestMixedCoefficientsAreTheLoopsOwn(t *testing.T) {
 	}
 	if zeros == 0 {
 		t.Fatal("no coefficient of 1 came up: the replacement of 0 went untried")
+	}
+}
+
+// Many sources at once, as a stripe has them, laid out and where they are,
+// among sources of other lengths: for every count of destinations, and
+// lengths around the steps of a block of 64 and the shortest a kernel reads
+// whole, the kernel that has sum gives what the field does.
+func TestManySourcesAddAsTheFieldDoes(t *testing.T) {
+	rng := rand.New(rand.NewSource(16))
+	const e = 1500
+	with(t, func(name string) {
+		if best == nil || best.group == 0 {
+			return
+		}
+		for _, k := range []int{15, 16, 17, 64, 255, 300} {
+			for _, l := range []int{1, 62, 63, 64, 65, 126, 127, 128, 190, 600, 601, e - symLenHdr} {
+				ndst := 1 + rng.Intn(5)
+				have := make([][]byte, k)
+				for i := range have {
+					n := l
+					if rng.Intn(8) == 0 {
+						n = rng.Intn(e - symLenHdr)
+					}
+					b := everyByte(rng, n+64)
+					off := rng.Intn(64)
+					have[i] = b[off : off+n : off+n]
+				}
+				n := wide(l + symLenHdr)
+				dsts, rows, want := make([][]byte, ndst), make([][]byte, ndst), make([][]byte, ndst)
+				for j := range dsts {
+					dsts[j] = wideBuf(e)
+					rng.Read(dsts[j][:cap(dsts[j])])
+					want[j] = bytes.Clone(dsts[j][:cap(dsts[j])])
+					rows[j] = make([]byte, k)
+					rng.Read(rows[j])
+					for i, src := range have {
+						if len(src) != l {
+							continue
+						}
+						for x, v := range padded([][]byte{src}, l+symLenHdr)[0] {
+							want[j][x] ^= product(rows[j][i], v)
+						}
+					}
+				}
+				laid := make([][]byte, ndst)
+				for j := range laid {
+					laid[j] = bytes.Clone(dsts[j][:cap(dsts[j])])[:n]
+				}
+				var same [][]byte
+				var cs [][]byte = make([][]byte, ndst)
+				for i, src := range have {
+					if len(src) == l {
+						same = append(same, src)
+						for j := range cs {
+							cs[j] = append(cs[j], rows[j][i])
+						}
+					}
+				}
+				sumBy(dsts, have, rows, n, l)
+				addSum(laid, padded(same, n), cs)
+				for j := range dsts {
+					for what, got := range map[string][]byte{"where they are": dsts[j][:cap(dsts[j])], "laid out": laid[j][:n]} {
+						w := want[j][:len(got)]
+						if !bytes.Equal(got, w) {
+							x := 0
+							for got[x] == w[x] {
+								x++
+							}
+							t.Fatalf("%s, %d sources of %d bytes %s, %d destinations: destination %d, byte %d is %#02x, want %#02x", name, len(same), l, what, ndst, j, x, got[x], w[x])
+						}
+					}
+				}
+			}
+		}
+	})
+}
+
+// The kernel that has sum gives the same sums on many goroutines at once
+// while the collector runs and the scheduler preempts them: a kernel that
+// keeps state of its own on the processor (AMX) keeps it across all that.
+func TestSumsHoldOnManyGoroutines(t *testing.T) {
+	if best == nil || best.group == 0 {
+		t.Skipf("%s has no kernel that adds many sources", Kernel())
+	}
+	rng := rand.New(rand.NewSource(17))
+	src := make([][]byte, 200)
+	for i := range src {
+		src[i] = everyByte(rng, 600)
+	}
+	rows := make([][]byte, best.group)
+	for j := range rows {
+		rows[j] = make([]byte, len(src))
+		rng.Read(rows[j])
+	}
+	sum := func() [][]byte {
+		d := make([][]byte, len(rows))
+		for j := range d {
+			d[j] = wideBuf(wide(600 + symLenHdr))
+		}
+		sumBy(d, src, rows, wide(600+symLenHdr), 600)
+		return d
+	}
+	want := sum()
+	stop := time.Now().Add(time.Second)
+	errs := make(chan error, 8)
+	for g := 0; g < cap(errs); g++ {
+		go func() {
+			for time.Now().Before(stop) {
+				for j, d := range sum() {
+					if !bytes.Equal(d, want[j]) {
+						errs <- fmt.Errorf("destination %d differs", j)
+						return
+					}
+				}
+			}
+			errs <- nil
+		}()
+	}
+	for time.Now().Before(stop) {
+		runtime.GC()
+	}
+	for g := 0; g < cap(errs); g++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkBlockRepairs is a stripe's repairs as many at once as the kernel
+// makes them, and one, with each kernel: the halves of 256 packets of 1200
+// bytes, and 64 and 256 sources of 1398.
+func BenchmarkBlockRepairs(b *testing.B) {
+	old := best
+	defer func() { best = old }()
+	for i := range kernels {
+		k := &kernels[i]
+		if !k.usable {
+			continue
+		}
+		for _, shape := range []struct {
+			name   string
+			n, l   int
+			halves bool
+		}{{"256x1200-halves", 256, 1200, true}, {"256x1398", 256, 1398, false}, {"64x1398", 64, 1398, false}} {
+			best = k
+			for _, r := range []int{Together(), 1} {
+				b.Run(fmt.Sprintf("%s/%s/R%d", k.name, shape.name, r), func(b *testing.B) {
+					best = k
+					rng := rand.New(rand.NewSource(1))
+					var src [][]byte
+					for p := 0; p < shape.n; p++ {
+						pkt := make([]byte, shape.l)
+						rng.Read(pkt)
+						if shape.halves {
+							h := (len(pkt) + 1) / 2
+							src = append(src, pkt[:h], pkt[h:])
+						} else {
+							src = append(src, pkt)
+						}
+					}
+					blk := NewBlock(src)
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						blk.Repairs(0, r)
+					}
+				})
+			}
+		}
 	}
 }
