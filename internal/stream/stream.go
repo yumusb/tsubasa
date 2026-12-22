@@ -19,8 +19,9 @@ type Stream struct {
 	id    uint64
 	local bool // this end opened it
 
-	mu   sync.Mutex
-	cond *sync.Cond
+	mu      sync.Mutex
+	cond    *sync.Cond
+	waiters int // goroutines currently blocked in cond.Wait()
 
 	addr     string // where the opener asked to go
 	accepted bool
@@ -77,6 +78,12 @@ func newStream(c *Conn, id uint64, addr string, local bool) *Stream {
 	return s
 }
 
+func (s *Stream) wakeLocked() {
+	if s.waiters > 0 {
+		s.cond.Broadcast()
+	}
+}
+
 // Addr is where the stream's opener asked to go.
 func (s *Stream) Addr() string {
 	s.mu.Lock()
@@ -95,7 +102,9 @@ func (s *Stream) Write(p []byte) (int, error) {
 	defer s.mu.Unlock()
 	for len(p) > 0 {
 		for s.err == nil && !s.writeClosed && s.sendQ.len() >= s.c.cfg.SendBuffer {
+			s.waiters++
 			s.cond.Wait()
+			s.waiters--
 		}
 		if s.err != nil {
 			return n, s.err
@@ -148,7 +157,9 @@ func (s *Stream) Read(p []byte) (int, error) {
 		if !s.readDeadline.IsZero() && !time.Now().Before(s.readDeadline) {
 			return 0, os.ErrDeadlineExceeded
 		}
+		s.waiters++
 		s.cond.Wait()
+		s.waiters--
 	}
 }
 
@@ -156,7 +167,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 func (s *Stream) CloseWrite() error {
 	s.mu.Lock()
 	s.writeClosed = true
-	s.cond.Broadcast()
+	s.wakeLocked()
 	s.mu.Unlock()
 	s.c.signal()
 	return nil
@@ -172,7 +183,7 @@ func (s *Stream) Close() error {
 		s.consumed += uint64(s.readQ.len())
 	}
 	s.readQ.reset()
-	s.cond.Broadcast()
+	s.wakeLocked()
 	s.mu.Unlock()
 	s.c.signal()
 	return nil
@@ -187,7 +198,7 @@ func (s *Stream) Reset(code byte) {
 	if s.err == nil {
 		s.err = ErrReset
 	}
-	s.cond.Broadcast()
+	s.wakeLocked()
 	s.mu.Unlock()
 	s.c.signal()
 }
@@ -197,7 +208,7 @@ func (s *Stream) fail(err error) {
 	if s.err == nil {
 		s.err = err
 	}
-	s.cond.Broadcast()
+	s.wakeLocked()
 	s.mu.Unlock()
 }
 
@@ -213,7 +224,7 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 	if !t.IsZero() {
 		s.deadlineTimer = time.AfterFunc(time.Until(t), func() {
 			s.mu.Lock()
-			s.cond.Broadcast()
+			s.wakeLocked()
 			s.mu.Unlock()
 		})
 	}

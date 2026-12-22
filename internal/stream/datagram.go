@@ -100,7 +100,9 @@ func (s *Stream) ReadDatagram() ([]byte, error) {
 		if !s.readDeadline.IsZero() && !time.Now().Before(s.readDeadline) {
 			return nil, os.ErrDeadlineExceeded
 		}
+		s.waiters++
 		s.cond.Wait()
+		s.waiters--
 	}
 }
 
@@ -114,8 +116,8 @@ func (s *Stream) pushDatagram(p []byte) (overrun bool) {
 			s.dgIn = s.dgIn[1:]
 			overrun = true
 		}
-		s.dgIn = append(s.dgIn, p)
-		s.cond.Broadcast()
+		s.dgIn = append(s.dgIn, append([]byte(nil), p...))
+		s.wakeLocked()
 	}
 	s.mu.Unlock()
 	return overrun

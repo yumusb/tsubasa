@@ -369,11 +369,12 @@ func newHand(t *testing.T, ahead bool) *hand {
 	}
 	h.a = newConn(Config{Client: true, TailRepair: ahead, Send: func(p []byte) error {
 		fits(p)
-		h.ab = append(h.ab, p)
-		h.sent = append(h.sent, p)
+		cp := append([]byte(nil), p...)
+		h.ab = append(h.ab, cp)
+		h.sent = append(h.sent, cp)
 		return nil
 	}})
-	h.b = newConn(Config{TailRepair: ahead, Send: func(p []byte) error { fits(p); h.ba = append(h.ba, p); return nil }})
+	h.b = newConn(Config{TailRepair: ahead, Send: func(p []byte) error { fits(p); h.ba = append(h.ba, append([]byte(nil), p...)); return nil }})
 	return h
 }
 

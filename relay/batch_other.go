@@ -4,19 +4,20 @@
 
 package relay
 
-import (
-	"net"
-
-	"golang.org/x/net/ipv4"
-)
+import "net"
 
 // batchWriter is Linux's sendmmsg; elsewhere there is none and datagrams go
 // one at a time.
 type batchWriter struct{}
 
+const (
+	gsoMaxSegments      = 8
+	gsoMaxSegmentsClean = 32
+)
+
 func newBatchWriter(packetWire) *batchWriter { return nil }
 
-func (b *batchWriter) write([][]byte, []*net.UDPAddr, bool) error { return nil }
+func (b *batchWriter) write([][]byte, []*net.UDPAddr, int) error { return nil }
 
 func (b *batchWriter) takeRefusal() error { return nil }
 
@@ -26,4 +27,4 @@ type serverBatchReader struct{}
 
 func newServerBatchReader(packetWire) *serverBatchReader { return nil }
 
-func (r *serverBatchReader) readBatch() ([]ipv4.Message, error) { return nil, nil }
+func (r *serverBatchReader) readEach(func([]byte, *net.UDPAddr)) error { return nil }

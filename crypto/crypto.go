@@ -239,6 +239,8 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
+var noncePool = sync.Pool{New: func() any { return new([nonceSize]byte) }}
+
 func nonceFor(ctr uint64) []byte {
 	var n [nonceSize]byte
 	binary.BigEndian.PutUint64(n[4:], ctr)
@@ -391,7 +393,11 @@ func (s *Session) sealTo(dst []byte, path uint8, initial bool, frame []byte) []b
 	binary.BigEndian.PutUint32(out[0:4], s.id)
 	binary.BigEndian.PutUint64(out[4:12], ctr)
 	// AAD = the cleartext header, so id+counter are authenticated.
-	return k.send.Seal(out, nonceFor(ctr), frame, out[0:12])
+	np := noncePool.Get().(*[nonceSize]byte)
+	binary.BigEndian.PutUint64(np[4:], ctr)
+	out = k.send.Seal(out, np[:], frame, out[0:12])
+	noncePool.Put(np)
+	return out
 }
 
 // Open authenticates and decrypts a wire data packet into its inner frame.
@@ -406,6 +412,12 @@ func (s *Session) Open(wire []byte) ([]byte, error) {
 // keys it was under. A packet under the second phase's keys before Upgrade has
 // run does not authenticate: there is nothing to open it with yet.
 func (s *Session) OpenPacket(wire []byte) ([]byte, Packet, error) {
+	return s.OpenPacketTo(nil, wire)
+}
+
+// OpenPacketTo authenticates and decrypts wire onto dst[:0] (avoiding heap
+// allocation when dst has capacity >= len(wire)-Overhead).
+func (s *Session) OpenPacketTo(dst, wire []byte) ([]byte, Packet, error) {
 	if len(wire) < 12+tagSize {
 		return nil, Packet{}, ErrShort
 	}
@@ -422,7 +434,14 @@ func (s *Session) OpenPacket(wire []byte) ([]byte, Packet, error) {
 	if k == nil || pk.Path >= MaxPaths {
 		return nil, Packet{}, ErrAuth
 	}
-	pt, err := k.recv.Open(nil, nonceFor(ctr), wire[12:], wire[0:12])
+	var outDst []byte
+	if dst != nil {
+		outDst = dst[:0]
+	}
+	np := noncePool.Get().(*[nonceSize]byte)
+	binary.BigEndian.PutUint64(np[4:], ctr)
+	pt, err := k.recv.Open(outDst, np[:], wire[12:], wire[0:12])
+	noncePool.Put(np)
 	if err != nil {
 		return nil, Packet{}, ErrAuth
 	}

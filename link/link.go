@@ -750,15 +750,12 @@ func (l *Link) EncodeStreamTo(dst []byte, token uint32, pkt []byte) ([]byte, err
 		return nil, ErrNotReady
 	}
 	p := l.streamParams()
-	chunks, err := p.Plan(len(pkt))
-	if err != nil {
-		return nil, err
-	}
-	if len(chunks) != 1 || chunks[0].Frag {
+	padTo, ok := p.PlanSingle(len(pkt))
+	if !ok {
 		return nil, fmt.Errorf("link: stream packet of %d B does not fit one datagram", len(pkt))
 	}
 	bp := streamFramePool.Get().(*[]byte)
-	f, err := frame.BuildStreamTo((*bp)[:0], token, pkt, chunks[0].PadTo)
+	f, err := frame.BuildStreamTo((*bp)[:0], token, pkt, padTo)
 	if err != nil {
 		streamFramePool.Put(bp)
 		return nil, err
@@ -1287,7 +1284,20 @@ func (l *Link) sealNack(entries []frame.NackEntry) []byte {
 
 // Decode authenticates one wire datagram and returns the resulting events.
 func (l *Link) Decode(wire []byte) ([]Event, error) {
-	evs, _, err := l.decode(wire)
+	evs, _, err := l.decode(wire, nil, nil)
+	return evs, err
+}
+
+// DecodeInto is Decode that appends single-event results (such as EventStream)
+// onto evBuf[:0] to avoid per-packet []Event heap allocations.
+func (l *Link) DecodeInto(wire []byte, evBuf []Event) ([]Event, error) {
+	evs, _, err := l.decode(wire, nil, evBuf[:0])
+	return evs, err
+}
+
+// DecodeIntoTo decrypts wire into dst[:0] and reuses evBuf[:0].
+func (l *Link) DecodeIntoTo(wire, dst []byte, evBuf []Event) ([]Event, error) {
+	evs, _, err := l.decode(wire, dst, evBuf[:0])
 	return evs, err
 }
 
@@ -1296,7 +1306,20 @@ func (l *Link) Decode(wire []byte) ([]Event, error) {
 // come from is taken from the newest, so that one that was overtaken on the
 // way does not move the path back to a flow it has left.
 func (l *Link) DecodeOn(wire []byte) (evs []Event, path uint8, newest bool, err error) {
-	evs, pk, err := l.decode(wire)
+	evs, pk, err := l.decode(wire, nil, nil)
+	return evs, pk.Path, pk.newest, err
+}
+
+// DecodeOnInto is DecodeOn that reuses evBuf[:0] to avoid per-packet []Event
+// allocations.
+func (l *Link) DecodeOnInto(wire []byte, evBuf []Event) (evs []Event, path uint8, newest bool, err error) {
+	evs, pk, err := l.decode(wire, nil, evBuf[:0])
+	return evs, pk.Path, pk.newest, err
+}
+
+// DecodeOnIntoTo decrypts wire into dst[:0] and reuses evBuf[:0].
+func (l *Link) DecodeOnIntoTo(wire, dst []byte, evBuf []Event) (evs []Event, path uint8, newest bool, err error) {
+	evs, pk, err := l.decode(wire, dst, evBuf[:0])
 	return evs, pk.Path, pk.newest, err
 }
 
@@ -1306,10 +1329,10 @@ type arrival struct {
 	newest bool // no later packet of its path had arrived
 }
 
-func (l *Link) decode(wire []byte) ([]Event, arrival, error) {
+func (l *Link) decode(wire, dst []byte, evBuf []Event) ([]Event, arrival, error) {
 	l.decodeMu.Lock()
 	defer l.decodeMu.Unlock()
-	pl, opened, err := l.sess.OpenPacket(wire)
+	pl, opened, err := l.sess.OpenPacketTo(dst, wire)
 	pk := arrival{Packet: opened}
 	if err != nil {
 		if errors.Is(err, crypto.ErrReplay) {
@@ -1392,10 +1415,10 @@ func (l *Link) decode(wire []byte) ([]Event, arrival, error) {
 	if perr != nil {
 		return nil, pk, perr
 	}
-	return l.route(f), pk, nil
+	return l.route(f, evBuf), pk, nil
 }
 
-func (l *Link) route(f frame.Frame) []Event {
+func (l *Link) route(f frame.Frame, evBuf []Event) []Event {
 	switch f.Type {
 	case frame.TypeData, frame.TypeFrag:
 		evs := l.routeData(f)
@@ -1472,7 +1495,7 @@ func (l *Link) route(f frame.Frame) []Event {
 		}
 		return []Event{{Type: EventPorts, Ports: f.Ports}}
 	case frame.TypeStream:
-		return []Event{{Type: EventStream, Data: f.Data, Token: f.Token}}
+		return append(evBuf, Event{Type: EventStream, Data: f.Data, Token: f.Token})
 	case frame.TypeFecData:
 		l.diag.GenSeen(f.FecGen)
 		if l.dec == nil {

@@ -183,10 +183,10 @@ func appendReset(b []byte, id uint64, code byte) []byte {
 // parsePacket splits a packet into its number, how far below that the
 // sender's watermark is, and its frames.
 func parsePacket(p []byte) (pn, below uint64, frames []frame, err error) {
-	return parsePacketInto(p, nil)
+	return parsePacketInto(p, nil, nil)
 }
 
-func parsePacketInto(p []byte, out []frame) (pn, below uint64, frames []frame, err error) {
+func parsePacketInto(p []byte, out []frame, tallyDst *tally) (pn, below uint64, frames []frame, err error) {
 	r := &reader{b: p}
 	out = out[:0]
 	if len(p) > 0 && p[0] == 0 {
@@ -195,7 +195,7 @@ func parsePacketInto(p []byte, out []frame) (pn, below uint64, frames []frame, e
 		if r.err != nil || n > uint64(len(r.b)) {
 			return 0, 0, nil, errShort
 		}
-		if out, err = parseFrames(&reader{b: r.b[:n]}, out, true); err != nil {
+		if out, err = parseFrames(&reader{b: r.b[:n]}, out, true, tallyDst); err != nil {
 			return 0, 0, nil, err
 		}
 		if r.b = r.b[n:]; len(r.b) == 0 {
@@ -207,7 +207,7 @@ func parsePacketInto(p []byte, out []frame) (pn, below uint64, frames []frame, e
 	if r.err != nil || pn == 0 {
 		return 0, 0, nil, errShort
 	}
-	if out, err = parseFrames(r, out, false); err != nil {
+	if out, err = parseFrames(r, out, false, nil); err != nil {
 		return 0, 0, nil, err
 	}
 	return pn, below, out, nil
@@ -241,7 +241,8 @@ func isReport(typ byte) bool { return typ == fTally || typ == fSeen || typ == fG
 
 // parseFrames reads frames to the end of r, onto out: reports and nothing
 // else in a packet's reports, and none of them in the rest.
-func parseFrames(r *reader, out []frame, reports bool) ([]frame, error) {
+func parseFrames(r *reader, out []frame, reports bool, tallyDst *tally) ([]frame, error) {
+	tallyUsed := false
 	for len(r.b) > 0 && r.err == nil {
 		f := frame{typ: r.byte()}
 		if isReport(f.typ) != reports {
@@ -270,7 +271,12 @@ func parseFrames(r *reader, out []frame, reports bool) ([]frame, error) {
 			f.addr = string(r.bytes(n))
 		case fPing, fGone:
 		case fTally:
-			if f.tally = readTally(r); f.tally == nil {
+			var dst *tally
+			if !tallyUsed && tallyDst != nil {
+				dst = tallyDst
+				tallyUsed = true
+			}
+			if f.tally = readTallyInto(r, dst); f.tally == nil {
 				return nil, errShort
 			}
 		case fSeen:

@@ -96,7 +96,12 @@ func (st *serverStreams) ensureBatchBufs(n int) {
 // onStream hands a stream packet to its client's stream connection, starting
 // one for a token not seen before.
 func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event) {
+	s.onStreamPooled(ctx, ss, ev, nil)
+}
+
+func (s *Server) onStreamPooled(ctx context.Context, ss *serverSession, ev link.Event, buf *rstream.RecvBuf) {
 	if !s.cfg.Streams {
+		rstream.PutRecvBuf(buf)
 		if up, ok := ss.upstream().(bareUpstream); ok {
 			up.bareUp(ev.Token, ev.Data) // not a stream of this server's: payload it carries, sent bare
 		}
@@ -110,7 +115,7 @@ func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event)
 		st = s.newServerStreams(ctx, k, ss, ev.Token)
 	}
 	st.cur.Store(ss)
-	st.conn.Receive(ev.Data)
+	st.conn.ReceivePooled(ev.Data, buf)
 }
 
 // newServerStreams starts the stream connection for a token not seen before
@@ -160,13 +165,14 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 
 func (s *Server) sendStream(st *serverStreams, token uint32, p []byte) error {
 	ss := st.cur.Load()
-	w, err := ss.link.EncodeStream(token, p)
+	st.ensureBatchBufs(1)
+	w, err := ss.link.EncodeStreamTo(st.sealBufs[0], token, p)
 	if err != nil {
 		return err
 	}
 	ss.sent.Add(1)
 	peer, _ := ss.snapshot()
-	w, peer = s.outbound(ss, w, peer)
+	w, peer = s.outboundTo(ss, w, peer, st.wrapBufs[0])
 	if bw, ok := s.conn.(bareWriter); ok {
 		_, err = bw.writeBareToUDP(w, peer) // the wire is a chain's: its hops repair no stream packet
 		return err
@@ -201,7 +207,14 @@ func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte)
 	// lost one by one (on a netem path losing a fifth, runs of 8 cost a tenth
 	// of the rate and 64 kB responses' p90 went from 510 to 800 ms; at 1 %
 	// they cost nothing measurable).
-	if err := st.batch.write(st.wires, st.addrs, st.conn.PacketLoss() < segmentMaxLoss); err != nil {
+	loss := st.conn.PacketLoss()
+	maxSeg := 0
+	if loss < 0.005 {
+		maxSeg = gsoMaxSegmentsClean
+	} else if loss < segmentMaxLoss {
+		maxSeg = gsoMaxSegments
+	}
+	if err := st.batch.write(st.wires, st.addrs, maxSeg); err != nil {
 		return err
 	}
 	if err := st.batch.takeRefusal(); err != nil {
@@ -655,7 +668,12 @@ func (c *Client) sendStreamBatch(cs *clientStreams, pkts [][]byte) error {
 
 // onStream hands a stream packet from the server to the stream connection.
 func (c *Client) onStream(ev link.Event) {
+	c.onStreamPooled(ev, nil)
+}
+
+func (c *Client) onStreamPooled(ev link.Event, buf *rstream.RecvBuf) {
 	if bare, ok := c.app.(barePort); ok {
+		rstream.PutRecvBuf(buf)
 		bare.bareIn(ev.Token, ev.Data) // not a stream of this client's: payload its application carries, sent bare
 		return
 	}
@@ -664,8 +682,10 @@ func (c *Client) onStream(ev link.Event) {
 	c.streamMu.Unlock()
 	if cs != nil && cs.token == ev.Token {
 		c.down.Add(uint64(len(ev.Data)))
-		cs.conn.Receive(ev.Data)
+		cs.conn.ReceivePooled(ev.Data, buf)
+		return
 	}
+	rstream.PutRecvBuf(buf)
 }
 
 // streamsAfterHandshake keeps the stream connection on the new session: a ping

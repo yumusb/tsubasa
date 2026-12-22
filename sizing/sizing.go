@@ -99,6 +99,29 @@ func (p Params) Validate() error {
 	return nil
 }
 
+// PlanSingle is a zero-allocation fast path for callers (such as stream frames)
+// that require the payload to fit in a single unfragmented datagram.
+func (p Params) PlanSingle(app int) (padTo int, ok bool) {
+	if app < 0 {
+		return 0, false
+	}
+	plain := p.DataHdr + app
+	wire := p.Wire(plain)
+	if wire <= p.MaxWire && !p.inWin(wire) {
+		return plain, true
+	}
+	padTargetWire := p.Win.Hi + 1
+	canPadUp := p.Win.active() && padTargetWire <= p.MaxWire
+	if p.inWin(wire) && wire <= p.MaxWire && p.Policy != Split && canPadUp {
+		padPlain := padTargetWire - p.Overhead
+		if padPlain < plain {
+			padPlain = plain
+		}
+		return padPlain, true
+	}
+	return 0, false
+}
+
 // Plan returns the datagrams needed to carry app bytes of application payload.
 // Every returned chunk is guaranteed to produce a wire length that is both
 // <= MaxWire and outside the forbidden window (assuming Validate passes).

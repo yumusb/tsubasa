@@ -652,8 +652,14 @@ func (c *Conn) stripeDone(s *stripe) {
 	s.done = true
 	c.live--
 	s.aim, s.poke = 0, 0
-	for _, p := range s.members {
+	for i, p := range s.members {
 		p.b = nil
+		s.members[i] = nil
+		p.release()
+	}
+	for i, p := range s.reps {
+		s.reps[i] = nil
+		p.release()
 	}
 	s.members, s.reps, s.block, s.ready = nil, nil, nil, nil
 }
@@ -866,6 +872,7 @@ type recvStore struct {
 type recvSlot struct {
 	got   bool
 	b     []byte
+	buf   *RecvBuf
 	first uint64 // the first packet of the stripe it is of, if it is of one (packets are numbered from 1)
 	index int    // and its index there
 }
@@ -878,6 +885,9 @@ func (r *recvStore) advance(w uint64) {
 	n := min(w-r.base, uint64(len(r.slots)))
 	for i := range r.slots[:n] {
 		r.held -= len(r.slots[i].b)
+		if r.slots[i].buf != nil {
+			PutRecvBuf(r.slots[i].buf)
+		}
 		r.slots[i] = recvSlot{}
 	}
 	r.slots = r.slots[n:]
@@ -893,7 +903,7 @@ func (r *recvStore) got(pn uint64) bool {
 // put records packet pn: with first not zero, as packet index of the stripe
 // beginning at first, and with its bytes if they are to be kept. It refuses
 // one too far above the watermark to keep track of.
-func (r *recvStore) put(pn uint64, b []byte, first uint64, index int) bool {
+func (r *recvStore) put(pn uint64, b []byte, buf *RecvBuf, first uint64, index int) bool {
 	if pn < r.base {
 		return true
 	}
@@ -905,7 +915,7 @@ func (r *recvStore) put(pn uint64, b []byte, first uint64, index int) bool {
 		r.slots = append(r.slots, recvSlot{})
 	}
 	if !r.slots[i].got {
-		r.slots[i] = recvSlot{true, b, first, index}
+		r.slots[i] = recvSlot{true, b, buf, first, index}
 		r.held += len(b)
 	}
 	return true
@@ -1105,6 +1115,10 @@ func (c *Conn) setWhole(set *recvSet) {
 	for pn := set.first; pn <= set.first+set.span; pn++ {
 		if sl := c.store.slot(pn); sl != nil && sl.first == set.first {
 			c.store.held -= len(sl.b)
+			if sl.buf != nil {
+				PutRecvBuf(sl.buf)
+				sl.buf = nil
+			}
 			sl.b = nil
 		}
 	}

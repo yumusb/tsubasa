@@ -39,6 +39,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/internal/reorder"
 	"github.com/AFK-in-RL/tsubasa/internal/report"
 	"github.com/AFK-in-RL/tsubasa/internal/sitestack"
+	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
 	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 )
@@ -954,8 +955,7 @@ func (s *Server) recvLoop(ctx context.Context, conn packetWire) error {
 				return nil
 			}
 			refreshDeadline()
-			msgs, err := br.readBatch()
-			if err != nil {
+			if err := br.readEach(dispatch); err != nil {
 				if isTimeout(err) {
 					nextDeadline = time.Time{}
 					continue
@@ -964,13 +964,6 @@ func (s *Server) recvLoop(ctx context.Context, conn packetWire) error {
 					return nil
 				}
 				return err
-			}
-			for i := range msgs {
-				addr, ok := msgs[i].Addr.(*net.UDPAddr)
-				if !ok {
-					continue
-				}
-				dispatch(msgs[i].Buffers[0][:msgs[i].N], addr)
 			}
 		}
 	}
@@ -1016,9 +1009,21 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, key 
 	if ss == nil || (key >= 0 && ss.key != s.keys.keys[key]) {
 		return
 	}
-	evs, path, newest, err := ss.link.DecodeOn(pkt)
+	var evBuf [1]link.Event
+	var decBuf *rstream.RecvBuf
+	var decDst []byte
+	if len(pkt) <= rstream.RecvBufSize {
+		decBuf = rstream.GetRecvBuf()
+		decDst = decBuf.B[:0]
+	}
+	evs, path, newest, err := ss.link.DecodeOnIntoTo(pkt, decDst, evBuf[:0])
 	if err != nil {
+		rstream.PutRecvBuf(decBuf)
 		return
+	}
+	if len(evs) == 0 {
+		rstream.PutRecvBuf(decBuf)
+		decBuf = nil
 	}
 	// Roaming: the source is trusted only after the AEAD verified, and only
 	// of the newest packet of its path, so that one overtaken on the way does
@@ -1102,7 +1107,8 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, key 
 				}
 			}
 		case link.EventStream:
-			s.onStream(ctx, ss, ev)
+			s.onStreamPooled(ctx, ss, ev, decBuf)
+			decBuf = nil
 		}
 	}
 }
@@ -3074,7 +3080,8 @@ func (c *Client) drainOld(w wireConn, l *link.Link) {
 			}
 			break
 		}
-		evs, err := l.Decode(buf[:n])
+		var evBuf [1]link.Event
+		evs, err := l.DecodeInto(buf[:n], evBuf[:0])
 		if err != nil {
 			continue
 		}
@@ -3422,13 +3429,25 @@ func (c *Client) pumpWire(ctx context.Context) {
 			c.reconnect(false)
 			continue
 		}
-		evs, err := l.Decode(buf[:n])
+		var evBuf [1]link.Event
+		var decBuf *rstream.RecvBuf
+		var decDst []byte
+		if n <= rstream.RecvBufSize {
+			decBuf = rstream.GetRecvBuf()
+			decDst = decBuf.B[:0]
+		}
+		evs, err := l.DecodeIntoTo(buf[:n], decDst, evBuf[:0])
 		done()
 		if err != nil {
+			rstream.PutRecvBuf(decBuf)
 			if errors.Is(err, crypto.ErrAuth) || errors.Is(err, crypto.ErrWrongSession) {
 				c.strays.note(c.cfg, "tunnel", now)
 			}
 			continue
+		}
+		if len(evs) == 0 {
+			rstream.PutRecvBuf(decBuf)
+			decBuf = nil
 		}
 		c.mu.Lock()
 		c.lastRX = now // path is alive (used by failover health)
@@ -3474,7 +3493,8 @@ func (c *Client) pumpWire(ctx context.Context) {
 				// segment is one hop past our own (Hop 0), so it is absolute hop 1+.
 				c.recordHop(1+ev.Status.Hop, ev.Status)
 			case link.EventStream:
-				c.onStream(ev)
+				c.onStreamPooled(ev, decBuf)
+				decBuf = nil
 			}
 		}
 	}

@@ -931,7 +931,7 @@ func TestALonePacketIsFollowedByItsRepairs(t *testing.T) {
 		{0.30, 60, false, 0},
 	} {
 		var out [][]byte
-		conn := newConn(Config{Client: true, TailRepair: c.ahead, Send: func(p []byte) error { out = append(out, p); return nil }})
+		conn := newConn(Config{Client: true, TailRepair: c.ahead, Send: func(p []byte) error { out = append(out, append([]byte(nil), p...)); return nil }})
 		conn.loss.share, conn.loss.seen = c.loss, lossSpan
 		s, _ := conn.Open("x:1")
 		s.sendQ.push(randomBytes(c.bytes))

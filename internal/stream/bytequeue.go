@@ -9,15 +9,24 @@ import "sync"
 // whenever it outgrows its array: for a send buffer of megabytes, several
 // bytes copied for every byte written. Here a byte is copied in and copied
 // out, once each.
+type queueBuf struct {
+	b [queueChunk]byte
+}
+
+type queueEntry struct {
+	buf *queueBuf
+	n   int
+}
+
 type byteQueue struct {
-	chunks [][]byte // each queueChunk long but the last, which fills up
-	head   int      // bytes of chunks[0] already taken
+	chunks []queueEntry // each queueChunk long but the last, which fills up
+	head   int          // bytes of chunks[0] already taken
 	n      int
 }
 
 const queueChunk = 32 << 10
 
-var chunkPool = sync.Pool{New: func() any { b := make([]byte, 0, queueChunk); return &b }}
+var chunkPool = sync.Pool{New: func() any { return new(queueBuf) }}
 
 func (q *byteQueue) len() int { return q.n }
 
@@ -25,32 +34,35 @@ func (q *byteQueue) push(p []byte) {
 	q.n += len(p)
 	for len(p) > 0 {
 		if k := len(q.chunks); k > 0 {
-			last := q.chunks[k-1]
-			if room := cap(last) - len(last); room > 0 {
-				m := min(room, len(p))
-				q.chunks[k-1] = append(last, p[:m]...)
+			e := &q.chunks[k-1]
+			if room := queueChunk - e.n; room > 0 {
+				m := copy(e.buf.b[e.n:], p)
+				e.n += m
 				p = p[m:]
 				continue
 			}
 		}
-		c := chunkPool.Get().(*[]byte)
-		q.chunks = append(q.chunks, (*c)[:0])
+		buf := chunkPool.Get().(*queueBuf)
+		m := copy(buf.b[:], p)
+		q.chunks = append(q.chunks, queueEntry{buf: buf, n: m})
+		p = p[m:]
 	}
 }
 
 // appendAt appends n bytes starting off bytes from the front to dst.
 func (q *byteQueue) appendAt(dst []byte, off, n int) []byte {
 	off += q.head
-	for _, c := range q.chunks {
+	for i := range q.chunks {
 		if n == 0 {
 			break
 		}
-		if off >= len(c) {
-			off -= len(c)
+		e := &q.chunks[i]
+		if off >= e.n {
+			off -= e.n
 			continue
 		}
-		m := min(len(c)-off, n)
-		dst = append(dst, c[off:off+m]...)
+		m := min(e.n-off, n)
+		dst = append(dst, e.buf.b[off:off+m]...)
 		n -= m
 		off = 0
 	}
@@ -64,20 +76,19 @@ func (q *byteQueue) discard(n int) {
 	}
 	q.n -= n
 	for n > 0 {
-		c := q.chunks[0]
-		left := len(c) - q.head
+		e := q.chunks[0]
+		left := e.n - q.head
 		if n < left {
 			q.head += n
 			return
 		}
 		n -= left
 		q.head = 0
-		c = c[:0]
-		chunkPool.Put(&c)
-		q.chunks[0] = nil
+		chunkPool.Put(e.buf)
+		q.chunks[0] = queueEntry{}
 		q.chunks = q.chunks[1:]
 	}
-	if q.n == 0 && len(q.chunks) > 0 && q.head == len(q.chunks[0]) {
+	if q.n == 0 && len(q.chunks) > 0 && q.head == q.chunks[0].n {
 		q.reset()
 	}
 }
@@ -92,9 +103,11 @@ func (q *byteQueue) read(p []byte) int {
 
 // reset empties the queue, its chunks going back to the pool.
 func (q *byteQueue) reset() {
-	for _, c := range q.chunks {
-		c = c[:0]
-		chunkPool.Put(&c)
+	for i := range q.chunks {
+		if q.chunks[i].buf != nil {
+			chunkPool.Put(q.chunks[i].buf)
+			q.chunks[i] = queueEntry{}
+		}
 	}
-	q.chunks, q.head, q.n = nil, 0, 0
+	q.chunks, q.head, q.n = q.chunks[:0], 0, 0
 }

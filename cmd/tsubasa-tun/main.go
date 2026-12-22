@@ -32,6 +32,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -177,6 +178,9 @@ func main() {
 		cfg.ClientToClient = *clientToClient
 		cfg.NoTailRepair = !*tailRepair
 		cfg.LookTarget = *lookSite
+		if runtime.GOOS == "linux" {
+			cfg.Workers = min(runtime.NumCPU(), 4)
+		}
 		if cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {
 			log.Fatalf("tsubasa-tun: -max-rate: %v", err)
 		}

@@ -49,9 +49,10 @@ type batchWriter struct {
 }
 
 const (
-	gsoMaxSegments = 8     // the kernel takes 64 (UDP_MAX_SEGMENTS)
-	gsoMaxBytes    = 65000 // a message's payload, under the 64 kB a datagram may be
-	gsoMinSize     = 1000  // smaller datagrams go alone
+	gsoMaxSegments      = 8     // default on lossy paths (0.5%-5% loss)
+	gsoMaxSegmentsClean = 32    // clean paths (<0.5% loss): up to ~44 KB per GSO send
+	gsoMaxBytes         = 65000 // a message's payload, under the 64 kB a datagram may be
+	gsoMinSize          = 1000  // smaller datagrams go alone
 )
 
 // newBatchWriter returns a writer for a plain UDP socket, or nil for any
@@ -76,8 +77,8 @@ func newBatchWriter(w packetWire) *batchWriter {
 }
 
 // write sends bufs[i] to addrs[i], all of them unless the socket fails;
-// segmented runs only if segment says they may go.
-func (b *batchWriter) write(bufs [][]byte, addrs []*net.UDPAddr, segment bool) error {
+// maxSeg > 1 enables GSO runs up to maxSeg segments (0 or 1 disables GSO).
+func (b *batchWriter) write(bufs [][]byte, addrs []*net.UDPAddr, maxSeg int) error {
 	if b.set != nil {
 		for i := 0; i < len(bufs); {
 			j := i + 1
@@ -85,7 +86,7 @@ func (b *batchWriter) write(bufs [][]byte, addrs []*net.UDPAddr, segment bool) e
 				j++
 			}
 			w := b.per[b.set.sockFor(addrs[i])]
-			if err := w.write(bufs[i:j], addrs[i:j], segment); err != nil {
+			if err := w.write(bufs[i:j], addrs[i:j], maxSeg); err != nil {
 				return err
 			}
 			if w.refused != nil {
@@ -95,14 +96,14 @@ func (b *batchWriter) write(bufs [][]byte, addrs []*net.UDPAddr, segment bool) e
 		}
 		return nil
 	}
-	if !segment || b.noGSO {
-		return b.send(bufs, addrs, false)
+	if maxSeg <= 1 || b.noGSO {
+		return b.send(bufs, addrs, 0)
 	}
-	err := b.send(bufs, addrs, true)
+	err := b.send(bufs, addrs, maxSeg)
 	if err != nil && !b.noGSO && gsoRefused(err) {
 		// Sent again whole: what went before the failure arrives twice,
 		// which a receiver drops, once.
-		err2 := b.send(bufs, addrs, false)
+		err2 := b.send(bufs, addrs, 0)
 		if err2 == nil {
 			b.noGSO, b.refused = true, err // the plain messages went: it was the segmentation
 		}
@@ -118,16 +119,16 @@ func (b *batchWriter) takeRefusal() error {
 	return err
 }
 
-func (b *batchWriter) send(bufs [][]byte, addrs []*net.UDPAddr, gso bool) error {
+func (b *batchWriter) send(bufs [][]byte, addrs []*net.UDPAddr, maxSeg int) error {
 	b.msgs = b.msgs[:0]
 	b.oob = b.oob[:0]
 	space := unix.CmsgSpace(2)
 	for i := 0; i < len(bufs); {
 		j := i + 1
-		if gso && len(bufs[i]) >= gsoMinSize {
+		if maxSeg > 1 && len(bufs[i]) >= gsoMinSize {
 			// A run: one address, one size but for a shorter last.
 			size, total := len(bufs[i]), len(bufs[i])
-			for j < len(bufs) && j-i < gsoMaxSegments && sameAddr(addrs[j], addrs[i]) &&
+			for j < len(bufs) && j-i < maxSeg && sameAddr(addrs[j], addrs[i]) &&
 				len(bufs[j]) <= size && len(bufs[j]) >= gsoMinSize && total+len(bufs[j]) <= gsoMaxBytes {
 				total += len(bufs[j])
 				j++
@@ -185,26 +186,63 @@ func gsoRefused(err error) bool {
 	return errors.Is(err, unix.EIO) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EMSGSIZE)
 }
 
-const batchReadSize = 32
+const (
+	batchReadSize = 32
+	groOOBSize    = 64
+)
+
+// enableUDPGRO turns on Linux UDP_GRO (coalescing consecutive datagrams in the
+// kernel into a single sk_buff up to 64 KiB) when the kernel supports it.
+func enableUDPGRO(uc *net.UDPConn) {
+	rc, err := uc.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = rc.Control(func(fd uintptr) {
+		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1)
+	})
+}
+
+// parseGROSize extracts the UDP_GRO segment size (bytes) from a received
+// message's control data, or 0 if the datagram was not coalesced.
+func parseGROSize(oob []byte) int {
+	if len(oob) == 0 {
+		return 0
+	}
+	scms, err := unix.ParseSocketControlMessage(oob)
+	if err != nil {
+		return 0
+	}
+	for _, scm := range scms {
+		if scm.Header.Level == unix.SOL_UDP && scm.Header.Type == unix.UDP_GRO && len(scm.Data) >= 2 {
+			return int(binary.NativeEndian.Uint16(scm.Data[:2]))
+		}
+	}
+	return 0
+}
 
 // batchReadUDP wraps a connected Linux *net.UDPConn and drains up to 32 queued
-// datagrams per recvmmsg(MSG_WAITFORONE) syscall, cutting syscall/VM-exit cost
-// dramatically on virtualized routers while preserving zero-delay single-packet
-// wakeups.
+// datagrams per recvmmsg(MSG_WAITFORONE) syscall (plus UDP_GRO coalescing),
+// and sends batches via sendmmsg + UDP_SEGMENT (GSO).
 type batchReadUDP struct {
-	uc    *net.UDPConn
-	v4    *ipv4.PacketConn
-	v6    *ipv6.PacketConn
-	mu    sync.Mutex
-	msgs  []ipv4.Message
-	bufs  [batchReadSize][maxDatagram]byte
-	idx   int
-	count int
+	uc      *net.UDPConn
+	v4      *ipv4.PacketConn
+	v6      *ipv6.PacketConn
+	mu      sync.Mutex
+	msgs    []ipv4.Message
+	bufs    [batchReadSize][maxDatagram]byte
+	oobs    [batchReadSize][groOOBSize]byte
+	idx     int
+	count   int
+	segOff  int // byte offset within msgs[idx] when splitting a GRO coalesced buffer
+	segSize int // GRO segment size of msgs[idx] (0 = uncoalesced)
 
 	lastDeadline atomic.Int64 // unix nanos of the last deadline applied to uc
 
 	wmu   sync.Mutex
 	wmsgs []ipv4.Message
+	woob  []byte
+	noGSO bool
 }
 
 func wrapBatchRead(c wireConn) wireConn {
@@ -212,12 +250,14 @@ func wrapBatchRead(c wireConn) wireConn {
 	if !ok {
 		return c
 	}
+	enableUDPGRO(uc)
 	b := &batchReadUDP{
 		uc:   uc,
 		msgs: make([]ipv4.Message, batchReadSize),
 	}
 	for i := range b.msgs {
 		b.msgs[i].Buffers = [][]byte{b.bufs[i][:]}
+		b.msgs[i].OOB = b.oobs[i][:]
 	}
 	if la, ok := uc.LocalAddr().(*net.UDPAddr); ok && la.IP != nil && la.IP.To4() == nil {
 		b.v6 = ipv6.NewPacketConn(uc)
@@ -227,13 +267,43 @@ func wrapBatchRead(c wireConn) wireConn {
 	return b
 }
 
+func (b *batchReadUDP) nextBuffered(p []byte) (int, bool) {
+	for b.idx < b.count {
+		m := &b.msgs[b.idx]
+		if b.segOff == 0 {
+			b.segSize = parseGROSize(m.OOB[:m.NN])
+		}
+		if b.segSize > 0 && b.segOff < m.N {
+			end := b.segOff + b.segSize
+			if end > m.N {
+				end = m.N
+			}
+			n := copy(p, m.Buffers[0][b.segOff:end])
+			b.segOff = end
+			if b.segOff >= m.N {
+				b.idx++
+				b.segOff = 0
+				b.segSize = 0
+			}
+			return n, true
+		}
+		b.idx++
+		b.segOff = 0
+		b.segSize = 0
+		return copy(p, m.Buffers[0][:m.N]), true
+	}
+	return 0, false
+}
+
 func (b *batchReadUDP) Read(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.idx < b.count {
-		m := &b.msgs[b.idx]
-		b.idx++
-		return copy(p, m.Buffers[0][:m.N]), nil
+	if n, ok := b.nextBuffered(p); ok {
+		return n, nil
+	}
+	for i := range b.msgs {
+		b.msgs[i].OOB = b.oobs[i][:]
+		b.msgs[i].NN = 0
 	}
 	var n int
 	var err error
@@ -243,9 +313,12 @@ func (b *batchReadUDP) Read(p []byte) (int, error) {
 		n, err = b.v4.ReadBatch(b.msgs, unix.MSG_WAITFORONE)
 	}
 	if n > 0 {
-		b.idx = 1
+		b.idx = 0
 		b.count = n
-		return copy(p, b.msgs[0].Buffers[0][:b.msgs[0].N]), nil
+		b.segOff = 0
+		b.segSize = 0
+		got, _ := b.nextBuffered(p)
+		return got, nil
 	}
 	return 0, err
 }
@@ -253,7 +326,7 @@ func (b *batchReadUDP) Read(p []byte) (int, error) {
 func (b *batchReadUDP) Write(p []byte) (int, error) { return b.uc.Write(p) }
 
 // WriteBatch sends multiple datagrams on the connected UDP socket in one
-// sendmmsg syscall.
+// sendmmsg syscall, using UDP_SEGMENT (GSO) when supported.
 func (b *batchReadUDP) WriteBatch(pkts [][]byte) error {
 	if len(pkts) == 0 {
 		return nil
@@ -264,19 +337,46 @@ func (b *batchReadUDP) WriteBatch(pkts [][]byte) error {
 	}
 	b.wmu.Lock()
 	defer b.wmu.Unlock()
-	if cap(b.wmsgs) < len(pkts) {
-		b.wmsgs = make([]ipv4.Message, len(pkts))
-	} else {
-		b.wmsgs = b.wmsgs[:len(pkts)]
-	}
-	for i, p := range pkts {
-		if len(b.wmsgs[i].Buffers) == 1 {
-			b.wmsgs[i].Buffers[0] = p
-		} else {
-			b.wmsgs[i].Buffers = [][]byte{p}
+	if !b.noGSO {
+		err := b.sendBatchLocked(pkts, true)
+		if err != nil && gsoRefused(err) {
+			err2 := b.sendBatchLocked(pkts, false)
+			if err2 == nil {
+				b.noGSO = true
+			}
+			return err2
 		}
-		b.wmsgs[i].Addr = nil
-		b.wmsgs[i].OOB = nil
+		return err
+	}
+	return b.sendBatchLocked(pkts, false)
+}
+
+func (b *batchReadUDP) sendBatchLocked(pkts [][]byte, gso bool) error {
+	b.wmsgs = b.wmsgs[:0]
+	b.woob = b.woob[:0]
+	space := unix.CmsgSpace(2)
+	for i := 0; i < len(pkts); {
+		j := i + 1
+		if gso && len(pkts[i]) >= gsoMinSize {
+			size, total := len(pkts[i]), len(pkts[i])
+			for j < len(pkts) && j-i < 16 &&
+				len(pkts[j]) <= size && len(pkts[j]) >= gsoMinSize && total+len(pkts[j]) <= gsoMaxBytes {
+				total += len(pkts[j])
+				j++
+				if len(pkts[j-1]) < size {
+					break
+				}
+			}
+		}
+		m := ipv4.Message{Buffers: pkts[i:j:j]}
+		if j-i > 1 {
+			start := len(b.woob)
+			b.woob = append(b.woob, make([]byte, space)...)
+			putSegmentSize(b.woob[start:], len(pkts[i]))
+			m.OOB = b.woob[start : start+space : start+space]
+		}
+		b.wmsgs = append(b.wmsgs, m)
+		i = j
 	}
 	ms := b.wmsgs
 	for len(ms) > 0 {
@@ -288,16 +388,12 @@ func (b *batchReadUDP) WriteBatch(pkts [][]byte) error {
 			n, err = b.v4.WriteBatch(ms, 0)
 		}
 		if err != nil {
-			for i := range b.wmsgs {
-				b.wmsgs[i].Buffers[0] = nil
-			}
+			clear(b.wmsgs)
 			return err
 		}
 		ms = ms[n:]
 	}
-	for i := range b.wmsgs {
-		b.wmsgs[i].Buffers[0] = nil
-	}
+	clear(b.wmsgs)
 	return nil
 }
 
@@ -321,12 +417,13 @@ func (b *batchReadUDP) SetReadDeadline(t time.Time) error {
 func (b *batchReadUDP) Close() error { return b.uc.Close() }
 
 // serverBatchReader drains up to batchReadSize datagrams per recvmmsg syscall
-// on a server's *net.UDPConn.
+// (with UDP_GRO coalescing) on a server's *net.UDPConn.
 type serverBatchReader struct {
 	v4   *ipv4.PacketConn
 	v6   *ipv6.PacketConn
 	msgs []ipv4.Message
 	bufs [batchReadSize][maxDatagram]byte
+	oobs [batchReadSize][groOOBSize]byte
 }
 
 func newServerBatchReader(w packetWire) *serverBatchReader {
@@ -334,11 +431,13 @@ func newServerBatchReader(w packetWire) *serverBatchReader {
 	if !ok {
 		return nil
 	}
+	enableUDPGRO(uc)
 	r := &serverBatchReader{
 		msgs: make([]ipv4.Message, batchReadSize),
 	}
 	for i := range r.msgs {
 		r.msgs[i].Buffers = [][]byte{r.bufs[i][:]}
+		r.msgs[i].OOB = r.oobs[i][:]
 	}
 	if la, ok := uc.LocalAddr().(*net.UDPAddr); ok && la.IP != nil && la.IP.To4() == nil {
 		r.v6 = ipv6.NewPacketConn(uc)
@@ -348,7 +447,11 @@ func newServerBatchReader(w packetWire) *serverBatchReader {
 	return r
 }
 
-func (r *serverBatchReader) readBatch() ([]ipv4.Message, error) {
+func (r *serverBatchReader) readEach(fn func(pkt []byte, addr *net.UDPAddr)) error {
+	for i := range r.msgs {
+		r.msgs[i].OOB = r.oobs[i][:]
+		r.msgs[i].NN = 0
+	}
 	var n int
 	var err error
 	if r.v6 != nil {
@@ -356,8 +459,28 @@ func (r *serverBatchReader) readBatch() ([]ipv4.Message, error) {
 	} else {
 		n, err = r.v4.ReadBatch(r.msgs, unix.MSG_WAITFORONE)
 	}
-	if n > 0 {
-		return r.msgs[:n], nil
+	if n <= 0 {
+		return err
 	}
-	return nil, err
+	for i := 0; i < n; i++ {
+		m := &r.msgs[i]
+		addr, ok := m.Addr.(*net.UDPAddr)
+		if !ok {
+			continue
+		}
+		gsoSize := parseGROSize(m.OOB[:m.NN])
+		if gsoSize > 0 && m.N > gsoSize {
+			buf := m.Buffers[0][:m.N]
+			for off := 0; off < len(buf); off += gsoSize {
+				end := off + gsoSize
+				if end > len(buf) {
+					end = len(buf)
+				}
+				fn(buf[off:end], addr)
+			}
+			continue
+		}
+		fn(m.Buffers[0][:m.N], addr)
+	}
+	return nil
 }

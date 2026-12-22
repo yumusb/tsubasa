@@ -93,7 +93,20 @@ func appendTally(b []byte, t *tally) []byte {
 
 // readTally reads what appendTally wrote, or nil.
 func readTally(r *reader) *tally {
-	t := &tally{largest: r.uv(), delay: r.uv()}
+	return readTallyInto(r, nil)
+}
+
+func readTallyInto(r *reader, dst *tally) *tally {
+	var t *tally
+	if dst != nil {
+		stripes := dst.stripes[:0]
+		*dst = tally{stripes: stripes}
+		t = dst
+	} else {
+		t = &tally{}
+	}
+	t.largest = r.uv()
+	t.delay = r.uv()
 	settled, next := r.uv(), r.uv()
 	t.missing, t.bytes, t.ahead = r.uv(), r.uv(), r.uv()
 	n := r.uv()
@@ -412,11 +425,13 @@ func (c *Conn) settle(t *tally, was *farState) {
 	}
 	arrived := float64(t.bytes-t.ahead) - float64(was.bytes-was.ahead)
 	share := min(max(arrived/float64(sent), 0), 1)
-	for _, p := range c.unacked[:n] {
+	for i, p := range c.unacked[:n] {
 		got := float64(p.size) * share
 		c.cc.fateOf(p.phase, got, float64(p.size)-got)
 		c.cc.cycleFateOf(p.cycle, p.phase, got, float64(p.size)-got)
 		c.crFate(p, got, float64(p.size)-got)
+		c.unacked[i] = nil
+		p.release()
 	}
 	c.loss.fates(n, int(min(missing, int64(n))))
 	c.unacked = c.unacked[n:]
