@@ -12,6 +12,601 @@ What two ends of a tunnel settle in the handshake is still the **wire
 protocol version** and what each can do; `-version` on any command prints
 the release and that version both.
 
+## 310.29 — 2026-12-22
+
+Both ends have to be upgraded together. A build numbered 310 or later and an
+earlier one (1.0.0-rc.3, or a build numbered 300 or 301) make no session, and
+each says why in its log: the wire protocol is version 2, which `PROTOCOL.md`
+describes. This is the first release of the generation: builds 310.01 to
+310.03 and 310.28 went to the release tests and were not published.
+
+### Added
+
+- **A tunnel server's clients can be changed while it runs, and counted**
+  (`-control`, SIGHUP). `-control` serves an HTTP interface on the loopback
+  or a socket file: `POST /v1/reload` reads the `-peers` file again (as
+  SIGHUP does), closing at once the sessions of clients removed or changed
+  and what the server had opened for them; `GET /v1/users` gives each
+  client's sessions, connections and bytes; `GET /v1/flows` each connection
+  the server opened, under the client's name. The file stays the record.
+  Nothing on the wire changed, and clients need nothing new.
+- **A client with no inner address** (`ips = "none"` in the `-peers` file):
+  one that only opens connections through the server, as yamabiko's proxy
+  does, is served streams alone and has its packets refused. It is written
+  out, not left out, and the server must take streams (`-streams`).
+- **The reorder buffer can be set**: `-reorder-hold` (how long a missing
+  datagram is waited for; 40 ms) on every command, where `tsubasa-tun`
+  alone had it, and `-reorder-depth` (how many datagrams ahead of a missing
+  one are held; 256, made a power of two). In yamabiko `reorder-hold` and
+  `reorder-depth`, and on the panel's Settings page beside "Put packets
+  back in order".
+- **How far streams may run ahead of their readers can be set**
+  (`-conn-window` on a `tsubasa-tun` server, `conn-window` in yamabiko and
+  the panel's "Connection window"; 32M unless set). It is what a
+  connection's streams may make the receiving end hold, all together; one
+  stream has a quarter of it, so more lets one download go faster over a
+  long, fast path. yamabiko told to keep within a memory limit takes a
+  quarter of the limit instead: 9 MB on a phone, where it was 32.
+- **An array in a configuration file (`-config`, `-peers`) may run over
+  several lines**, each with a comment of its own. It had to be on one line.
+
+### Changed
+
+- **What the two ends tell each other beside the traffic rides behind the
+  traffic, and goes when it changes or when it is asked for.** Before, each
+  kind of word had a datagram of its own and a clock of its own: what had
+  arrived was reported every 20 ms or 250 ms by the end that received, the
+  error correction wanted was said again every two seconds, the sizes to
+  keep out of after every handshake, a server's ports by question and
+  answer, and a relay told the client of the chain beyond it every two
+  seconds whether or not anybody looked. Now:
+  - What an end asks of its peer or says of itself (the repairs it wants,
+    the sizes to keep out of, its ports, its inner addresses, how often it
+    wants reports) is said when it changes. Until the peer has acknowledged
+    it, it rides behind every packet that has room for it, so that any one
+    packet that arrives delivers it; where nothing is going it is sent by
+    itself. A value that stands is not said again.
+  - What has arrived is reported to an end that measures its sending, as
+    often as that end asked, while its packets arrive, and not otherwise.
+    A report rides the next packet going back where there is one.
+  - A keepalive asks what has arrived on its path and is answered with a
+    report: that the path is there, and how much of what was sent on it
+    arrived, are one exchange.
+  - A relay says how the chain beyond it is doing when it is asked, and a
+    client asks while its scorecard or panel is being looked at.
+    `tsubasa-middle -status` is gone.
+  - Against 300.04 in network namespaces of one Linux host (60 ms round
+    trip, 100 Mbit/s, error correction and obfuscation on; three rounds,
+    which build went first turned round each time), a download through
+    yamabiko: as streams 90.5 Mbit/s with either build on a clean path, and
+    89.2 to 89.3 against 89.4 to 89.6 at 2 % loss; the adapter's way 77.5 to
+    78.6 against 78.0 to 78.9 clean, and at 2 % loss, over ten pairs, 57.2
+    (55.7 to 58.3) against 57.7 (56.8 to 58.6). CPU time for each byte
+    within two per cent at either end. Twenty small requests took 61 ms
+    (streams) and 121 ms (the adapter's way) at the median with either.
+    Idle, three to six datagrams crossed each way in 40 s with either: the
+    keepalives and their answers, which are now 41 bytes longer for the
+    report in them.
+  - Error correction after a clean path begins to lose 10 %, an echo test
+    of 200 datagrams a second: neither build lost one. With retransmission
+    requests off (`-harq=false`), so that only the redundancy asked for
+    covers the loss, of the 1200 datagrams of the six seconds after the
+    step 51 were lost on average, and 56 with 300.04 (three runs each).
+- **One account of each path, and one rate control on it, for streams and
+  for `-cc` alike.** The stream layer measured its own round trip, delivery
+  and loss from its own reports, and `-cc` paced application datagrams by a
+  controller of its own (Copa) beside it. Now each end keeps one account of
+  each path it sends on, from the tunnel's reports, which count every
+  datagram on the path; the stream layer's rate control, moved under it,
+  decides how fast that path is sent on; the stream layer sends its packets
+  by it, and `-cc` paces application datagrams by it. What follows from it:
+  - The account reads the queue on the way out and the rate the far end
+    took the bytes at by the far end's clock, so traffic coming the other
+    way, which lengthens the round trip on the way back, slows nothing. An
+    upload made while a download comes the other way went at half the
+    path's rate.
+  - What the rate control needs to know is whether the sender sends all
+    the path takes. Streams say what waits behind them; application
+    datagrams cannot, and the rate holding one back, or a queue on the way
+    out, stands for it. Datagrams not sent because there was something to
+    send (keepalives, reports with nothing to ride, a stream's
+    acknowledgement alone) take no room on the path in the account and are
+    not taken for a measure of its rate.
+  - The stream layer's report says which packets arrived and what is held
+    of each stripe, and nothing of the path: the tunnel's report goes with
+    it. The count of the tunnel's that went back beside it is gone: the
+    account has it.
+  - In network namespaces of one Linux host (60 ms round trip, 100 Mbit/s
+    each way, error correction and obfuscation on; which build went first
+    turned round each time), against this generation before the change: an
+    upload of 60 MB through yamabiko while a download ran read 84.4 and
+    87.0 Mbit/s (49.7 before), and the download beside it 88.8 and 88.9
+    (90.0); an upload by itself 89.2, and a second after a download 89.3,
+    as before. A download as streams read 91.0 to 91.1 Mbit/s on a clean
+    path (90.4 to 90.5 before) and 89.6 to 89.9 at 2 % loss (89.1 to 89.3),
+    four rounds each, with the two changes below; the bottleneck's queue
+    held 45 to 200 kB beyond what its delay holds, where it held 360 to 520.
+    With `-cc` the adapter's way read 77.8 to 78.6
+    Mbit/s (15.9 to 16.4 before, 78.8 without `-cc`), and small requests
+    made during it took 0.18 to 0.24 s at the median (0.52 to 0.54 before,
+    0.41 without `-cc`, 0.12 s on the idle path).
+- **A stream keeps a few milliseconds of queue at the bottleneck while it
+  cruises, and empties it only when its round trips say the path may have
+  changed.** Measured by when its packets arrive, the path's rate leaves
+  nothing over to wait in a queue, and the path waited for the sender at
+  every gap its pacing left -- it sends in bursts a millisecond apart, and
+  wakes late now and then: on a clean path it read 0.2 % less than the
+  rate it had overestimated before, which kept 30 to 40 ms of queue. Now
+  the sender tells the rate how long its pacing holds it back with data to
+  send, and cruising the rate keeps that much queue on the way out (1.6 to
+  2.1 ms, measured), where the last probe showed the path queues what is
+  sent above its rate rather than dropping it. A round trip no longer than
+  the shortest by more than that queue says the shortest still holds:
+  ProbeRTT, which empties the path every ten seconds and sends at half the
+  rate for a fifth of a second, now comes only when they stop coming.
+- **The loss a stream's repairs are sized by follows the path, not
+  chance.** Whether the last 64 packets showed the path changing was asked
+  after every packet, of a count that is far from normal at a few per cent:
+  three standard errors is five lost of 64 on a path losing 2 %, which
+  chance gives one window in a hundred. It was answered yes several times a
+  second at 100 Mbit/s, and the repairs were sized for under 0.4 % a tenth
+  of the time and over 6 % another tenth. Now the question is the exact
+  chance of the count, at one in two thousand: seven lost there, while a
+  path that begins to lose a fifth is still seen at its third loss and one
+  that stops after 64 packets. Of 400 000 packets lost at 2 % at random the
+  share sized repairs between 1.1 and 3.1 % ninety-eight times in a hundred,
+  where it was between 0.9 and 3.7 %. At 2 % loss on the emulated path the
+  bytes on the wire for each byte read went back to what they were before
+  the account (above): 1.071 to 1.077.
+- **A client of a server of several clients says which inner addresses it
+  holds, and is reached at them at once** (`tsubasa-tun`, yamabiko; over
+  UDP, under TCP headers and over the TCP transport alike). The server
+  learned an address from the first packet sent from it, so a node that
+  listens and does not speak could not be reached until it spoke, nor one
+  whose program had been started again and had sent nothing since. What a
+  client says is taken as far as its password may hold it (`-peers`).
+  - With real devices in namespaces, a server with `-client-to-client` and
+    two clients that send nothing of their own: one client's pings to the
+    other were lost 5 of 5 with 300.04, and again 5 of 5 after the other's
+    program was started again; with this build none of either five.
+- **A client finds out that its server no longer answers by asking, not by a
+  clock, and goes to another server only when that one answers and its own
+  does not.** It gave its server up after five seconds without anything from
+  it while it was sending (`-failover`), and when idle after a keepalive had
+  gone fifteen seconds unanswered. Now a report of what arrived that is a
+  round trip late, past the interval the client asked for reports at (250
+  ms; 20 ms where it measures its sending), is followed by keepalives that
+  ask for an answer at once,
+  each a round trip and four times its variation after the last. Once more
+  go unanswered in a row than chance would leave so less than once in a
+  million, every way to the server is taken for gone. Chance is what the
+  path has lost each way; for a path not yet counted, what the session's
+  other paths have lost; with none to go by, every other packet. On a clean
+  path that is two or three questions; on one that loses half its packets on
+  the way back, twenty. The client then asks its server for a new session
+  and, with several servers and something being sent, the next one as well.
+  It takes the next one's only when its own server has not made one in as
+  long as making one with it took the last time, and a round trip more, and
+  a new session at all only when the silent one has not answered meanwhile,
+  nor when asked again once the new one shows that the way carries: a line
+  that carried nothing for a while answers them all when it carries again,
+  and the client stays with its session, its server, and the connections
+  that leave by that server. An idle client asks with its keepalive, and
+  finds out as soon as one goes unanswered. With `-transport auto`, UDP that
+  answers again as the fake-TCP probe gets through stays.
+  - For that, a single-client server (`tsubasa-tun -mode server` without
+    `-multi`) takes a session for its client's when the client's streams
+    come by it, as when its datagrams do, and the post-quantum exchange
+    that begins every session ends with a packet of no frame rather than a
+    keepalive. A session that a client made and left unused took the place
+    of the one it went on with, and one of a client that sent only streams
+    was closed when the client made another.
+  - A session takes back an inner address that another session of its
+    password holds once the server has asked that one whether it is there
+    and had no answer, not after it has been silent for 2.5 s (half the old
+    `-failover`); one that answers keeps the address. The session takes it
+    by what it sends as well as by its keepalives: a client whose reports
+    come in time asks nothing. In a test, the other session stopped, the
+    address came back in 1.2 s, where the silence alone took 2.3 s or more.
+    Over UDP and over the TCP transport alike.
+  - In network namespaces of one Linux host (60 ms round trip, 100 Mbit/s
+    each way, error correction and obfuscation on), against the build
+    before this change, which went about it as 300.04 does:
+
+    | | before | now |
+    |---|---|---|
+    | an idle client after its server was started again: a new session after | 22.5 s | 4.7 to 9.4 s, as its next keepalive went |
+    | 50 datagrams a second to the first of two servers, which stops answering: echoes back after | 5.5 s | 1.0 s |
+    | the same, the line carrying nothing for 1 s | stays | stays |
+    | a download through yamabiko, the line carrying nothing for 0.3, 1 and 3 s: lost against the rate before, in the 4 s after | 0.17, 0.09, 0.48 s | 0.10, 0.09, 0.23 to 0.26 s |
+    | 60 s of 20 datagrams a second, and 60 s idle, on a path that loses 30 % each way | none given up | none given up |
+- **A client of a server that gives each client a password of its own
+  (`-peers`) is tried under its own password first when it comes back from
+  another port of the same address.** Each session a client makes comes from a
+  socket of its own. The server remembered the password by address and port,
+  so a client's next session was tried under every password in turn -- about
+  0.7 us each without the obfuscation, 0.1 us with it -- and, while datagrams
+  from strangers had spent the time allowed for such trials, it waited. The
+  password is now remembered by address as well, past the session.
+- **Over the TCP transport an end takes the stream for gone when what it
+  asked goes unanswered, not after twenty seconds of silence.** Each end
+  sent a keepalive that asked nothing every five seconds and dropped the
+  stream after twenty with nothing from the other, owed or not. Now each end
+  hears of what it sends and asks when a report is late, as over UDP; a
+  client that has sent nothing for about five seconds asks whether the
+  stream is there, and a server answers it with a question of its own --
+  what it learns how late answers come by, sending little -- and asks a
+  client it has heard nothing from for longer. A stream loses nothing but
+  sends again what the path lost, waiting twice as long each time: a
+  question over one is asked again after twice the last wait, up to the five
+  seconds, and the other end is taken for gone after as many unanswered as
+  chance would explain less than once in a million, by how often its
+  answers have come late. A client's next session starts from that count.
+  - In network namespaces of one Linux host (60 ms round trip, 100 Mbit/s),
+    against the build before, two rounds each, the line made to drop
+    everything:
+
+    | | before | now |
+    |---|---|---|
+    | 10 s into a download through yamabiko: the client drops the stream after | 22.4 s | 5.9 to 7.6 s |
+    | the same: the server lets the stream go after | 22.1 s | 2.2 to 2.7 s |
+    | after 60 s idle: the client drops the stream after | 14.8 to 17.3 s | 4.4 to 5.6 s |
+    | the same: the server lets the stream go after | 14.6 to 17.1 s | 7.8 to 7.9 s |
+
+    With 1 % lost each way, 60 s of download read 2.7 and 2.9 Mbit/s against
+    2.5 and 2.9, and neither build dropped a stream that was there.
+
+- **yamabiko does not start when it cannot keep the machine's IPv6 off its
+  own interfaces and the machine sends IPv6 out by one of them.** It said so
+  in its log and went on, and IPv6 then left beside the tunnel. A machine
+  with no IPv6 way out has nothing to keep in and starts as before, saying
+  so; `route.ipv6 = "direct"` lets IPv6 bypass the tunnel knowingly. In
+  network namespaces, the route taken already so that it could not be made,
+  this build stopped and named the interface IPv6 would have left by, where
+  the one before went on; with IPv6 switched off, and with the route made,
+  both started.
+- **A session made in another's place starts its path where the other's
+  account had it** (`-hop`, a new session after silence, a server's session
+  in another's place), at each end: under the streams that go on across it,
+  it found the rate again from the initial window. The jump is Careful
+  Resume's (RFC 9959), which a new stream connection already made from a
+  server's memory of the client's path: it is checked against the first
+  round trips, and one unlike the remembered retreats. A sender of datagrams
+  under `-cc`, which cannot say what waits, jumps once the rate has held one
+  of them back. In network namespaces (60 ms, 100 Mbit/s), a 100 s download
+  through yamabiko hopping every 20 s or so: each session change cost 1.9 to
+  2.0 MB of the rate, and costs 0.65 to 0.86 MB; the download read 91.5
+  Mbit/s against 90.8.
+- **`-transport auto` is on fake-TCP where fake-TCP delivers more, and comes
+  back.** A client went to fake-TCP when UDP lost 15 % of its packets or
+  more and a TCP connection got through, and stayed for good; UDP that a
+  path holds to a rate, which shows a few percent of loss once the senders
+  have slowed to it, never moved it, and a path that loses a fifth of
+  everything moved it for nothing. A client now counts what the application
+  gets of each wire: when UDP has lost packets and is carrying traffic, the
+  session is made on fake-TCP, and stays only if each of four two-second
+  counts there is clearly above what UDP did, by more than UDP's own counts
+  differ among themselves (or equal, with a round trip as clearly shorter);
+  the first that is not sends it back. After four that are, the session
+  goes back to UDP for two counts, and to fake-TCP for good only if UDP
+  delivers less again than fake-TCP's least: a download that has not come
+  to its rate grows on whichever wire it is on. From fake-TCP, UDP is tried
+  the same way, by the clock. A wire that is no faster has the session four
+  seconds in ten minutes. UDP that answers nothing is left as before, as
+  soon as a fake-TCP connection gets through. Between network namespaces,
+  30 Mbit/s and 30 ms, with UDP held to 5 Mbit/s: a download at 27 Mbit/s
+  from its eighth second to its seventeenth and from its twenty-eighth on,
+  where it stayed under 3; with 3 % lost on both wires and nothing held,
+  23.6 to 23.8 Mbit/s with `auto` and 23.7 with `udp`; with UDP dropped
+  mid-download, the session on fake-TCP six seconds later. Over a real path
+  of 230 ms that holds both wires to one rate, eight downloads of a minute:
+  none ended on fake-TCP (five trials were won by the download's growth,
+  and undone when UDP was seen to deliver as much), and they ran as fast as
+  with `udp`. In yamabiko this is `transport = "faketcp-auto"`.
+- **The scorecard reads each path's own account, each way.** It showed a
+  rate estimate whether or not the path had been full, a round trip with
+  this end's own queue in it, a loss that was the error correction's
+  estimate and so nothing without it, and nothing of the way out or of the
+  time nothing got through. Now each path says what this end's way out
+  carries with the path full, or at least what it was seen to carry; what
+  came and went on it; its round trip split into the path's own, this end's
+  queue and the rest; and what each way lost. Repair is counted against the
+  datagrams that came, and the time the session's every way went unanswered
+  counts as all lost, in the score as on the card. Checked in network
+  namespaces against a path of known behaviour (20 Mbit/s down, 5 % lost on
+  the way out and 1 % on the way back): 19.2 Mbit/s came at most in a
+  second, 4.7 to 5.1 % and 0.9 to 1.1 % lost; an idle window scores 100.
+- **Error correction with AVX2 does the last bytes of a packet with the
+  rest**, where a packet's length is no multiple of 32: up to 31 bytes went
+  through a table one at a time. It takes 64 bytes a turn, not 32. This is
+  for processors without GFNI. On one core of a Xeon E5-2690 v4, and of a
+  Xeon with AVX-512 and no GFNI:
+
+  | | E5-2690 v4 | the other |
+  |---|---|---|
+  | 1302 bytes times a coefficient, added to others | 78 → 48 ns | 66 → 46 ns |
+  | a repair of a stripe of 64 packets of 1302 | 7.5 → 6.2 µs | 6.4 → 5.4 µs |
+  | one packet of the 64 rebuilt | 18.4 → 15.7 µs | 16.2 → 14.4 µs |
+  | 8 repairs of 32 packets, in the packet layer | 30 → 24 µs | 28.7 → 25.9 µs |
+
+### Removed
+
+- **Repairs that rode in the padding of data** (the FECDATAR frame, 0x0C).
+  Where the peer lost more than three packets in a thousand, a generation's
+  repairs were held to ride in the padding of the data that followed; one
+  too large for that -- any repair of a full-size packet -- went at the
+  next flush, up to a flush interval (25 ms) after the generation it
+  repairs. Every repair now goes as a datagram of its own when its
+  generation closes. Over an emulated path of 100 Mbit/s and 60 ms (six
+  runs each): a download with the inner TCP on BBR 74.7 → 76.7 Mbit/s at
+  1 % loss and 66.2 → 69.0 at 5 % (p = 0.004 each), on cubic 74.5 → 76.5 at
+  1 % (p = 0.02); fewer bytes on the wire for each delivered (×1.29 → ×1.26
+  at 1 %, ×1.51 → ×1.46 at 5 %); the time of a 64 kB response and what a
+  UDP stream loses no different. With loss in bursts no difference could be
+  told.
+- **`-autotune` no longer tries a floor of three repairs.** It tried the
+  usual least (one repair to a generation) against three and kept whichever
+  the scorecard had higher; the scorecard counts what is lost after repair
+  and jitter, and no rate. Measured over emulated paths (one run each,
+  inner TCP on BBR): with the floor at three a download is 2 % slower on
+  average (from 5 % slower to 1 % faster over six paths) and a 64 kB
+  response takes as long. The repairs asked still follow the loss counted,
+  and never fall below one to a generation unless the path has earned a
+  rest; `-fec-min` still sets a floor by hand. `-autotune` chooses the
+  obfuscation's prefix, as before, and does nothing without `-obfs`.
+- **`-failover`** (`tsubasa-client`, `tsubasa-middle`): there is no time to
+  set. What was put to the server going unanswered gives it up (above).
+- **`-cc-compete`** (`tsubasa-client`, `tsubasa-server`, `tsubasa-middle`)
+  and yamabiko's `cc.compete`, with the panel's switch for it: the
+  competitive mode of the controller `-cc` no longer uses. yamabiko still
+  reads the key from a file that has it, and does nothing with it.
+  `-autotune` no longer sweeps that controller's aggressiveness.
+- What was kept for clients and servers of 1.0.0-rc.2 to rc.2.5 (a session
+  without streams, and a line in the log naming the release): they speak
+  version 1 only, and are told so in the handshake.
+- **`-diag`** (`tsubasa-client`): the record of where loss survived the
+  error correction, which the code was chosen by. Nothing else turned it
+  on, and the receive path called into it for every packet.
+
+### Fixed
+
+- **A datagram behind one that is lost waits one hold, not up to two**
+  (`-reorder`, on by default). The buffer that puts datagrams back in order
+  is now made as a processor's reorder buffer is: a ring with a slot for
+  each number from the head on, a datagram taking its slot whenever it
+  comes, and datagrams leaving from the head alone, in order, the moment
+  the head's slot is filled. Only the head is ever waited for, so the buffer
+  has one time to keep -- a hold after the first datagram behind the missing
+  one arrived -- and the server sets a timer for exactly that, where a clock
+  ticked once a hold for the life of every session and gave the missing
+  datagram up at whichever tick came next. With a hold of 150 ms, five
+  datagrams each behind a lost one waited 272 to 274 ms; they wait 150.1 to
+  150.6 ms. A datagram in order passes through in 2.7 ns with no allocation
+  (12.3 ns and one before), and one that arrives ahead of its turn in 4.1
+  (30.2). The client's receive loop no longer sets a deadline before every
+  read for the buffer's sake.
+- **The first request of a session is not held up by a first packet that
+  was.** The first packet of a flow may wait on its way, for a neighbour's
+  address to be found or for a router to make the flow's state, and the
+  handshake's round trip has that wait in it. A session's first timers went
+  by it: a packet lost at the start was sent again after three such round
+  trips. They go by the shorter of the handshake's round trip and that of
+  the key exchange which follows it. Between network namespaces, 78 ms and
+  100 Mbit/s, the server's address not yet resolved, a 64 kB response asked
+  for as soon as the client was up (180 sessions of each): at 5 % loss 197
+  → 170 ms on average, 3.7 → 0.3 s at the longest, and at 12 % 259 → 200 ms
+  and 3.8 → 0.4 s. Half of the sessions take as long as before.
+- **The TCP transport is made again at once when it has dropped** (stream
+  transport: `-transport tcp`, the TLS look). The client waited a fifth of a
+  second before its first attempt, and before that for the loop that reads
+  the application to notice the session gone, which it did when its wait
+  for a packet ran out: up to a second in which nothing crossed. A session
+  that had carried the tunnel is now dialled again as soon as it ends, and
+  the reading loop is told to look up. One that ends as soon as it is made
+  still waits, as a failed attempt does.
+- **A server with several addresses answers from the one a client sent
+  to** (Linux). A server that listens at every address (`-listen :PORT`)
+  answered from the address its routes chose. A client that had sent to
+  another of the machine's addresses -- a second one on the same interface,
+  an IPv6 address the kernel does not prefer as a source -- never heard the
+  answer: its handshake timed out, while the server logged the session.
+  Beside the socket open to every address the server now has one at each
+  address its routes would not answer from of themselves, and answers a flow
+  from the socket it came to, as a server with a range of ports already
+  answered from the port. A server whose clients all come to the address it
+  would answer from anyway looks nothing up for a packet, as before; a
+  second server started on the same port is refused, as before. `-workers`
+  now applies to a range of ports as well. As it was: an address the machine
+  comes by after the server starts, and servers on FreeBSD, macOS and
+  Windows, where the address can be named (`-listen ADDRESS:PORT`). Fake-TCP
+  always answered from the address a segment came to.
+- **A server with no IPv4 route can be a gateway** (`tsubasa-tun -gateway`,
+  Linux and FreeBSD). A host with IPv6 only was refused: `gateway setup: no
+  default route`, and the server did not start. With no IPv6 route it had
+  always started, saying that the tunnel's IPv6 network reaches the server
+  and nothing beyond it; a family with no way out is now told so for IPv4
+  as well, and the other is forwarded.
+- **A client far from a server of one client connects** (`tsubasa-tun`
+  without `-multi` or `-peers`). A client whose handshake is not answered
+  within a quarter of a second sends another, and takes the answer that
+  arrives first. The server closed every session the client had not yet
+  sent on as soon as it made a newer one, so where the handshake took
+  longer than that, the path and the server's own work together, the
+  session the client had taken was gone before its first datagram arrived:
+  the post-quantum exchange went unanswered, the client dialed again eight
+  seconds later, and the same happened again, without end. The server now
+  closes the sessions the client did not take once it is heard on the one
+  it did. On emulated paths of 300 and 500 ms a client connected at once,
+  where it never did. 300.07 and earlier have this; servers of several
+  clients do not.
+- **Streams nobody reads no longer stop the rest of their connection**
+  (streams). What a stream was let send cannot be taken back, and four
+  streams opened and never read, or four downloads paused while they ran
+  fast, came to hold all of the connection's window: nothing more went on
+  any stream until one of them was read. A sender now uses what it was let
+  send a piece at a time: each time the far end speaks of a stream, which
+  it does as the stream's reader reads, it may send on it a quarter of what
+  the other streams leave of the window, and no more until it speaks
+  again; the far end speaks again at the latest once the reader has read
+  an eighth of what is free, and renews the connection's window by that
+  eighth, not by an eighth of all of it. Nothing on the wire changed.
+  Through yamabiko's proxy and a tunnel server on an emulated path of
+  100 Mbit/s and 160 ms, four downloads paused one after another: a fifth
+  then read 0 and 1.3 MB in 10 s, and now 114 MB, as fast as one alone. In
+  the stream layer's tests, with the windows scaled down to 2 MB: after ten
+  streams never read, a stream opened next delivered 256 kB within 5 s,
+  where it delivered nothing; a download going on beside them kept going,
+  where it stopped.
+- **A server that stopped while a stream packet was on its way logged that
+  the client talked to another, and told it so.** The packet started a stream
+  connection under the stopping server's context, which ended at once; the
+  client's next report reached a second one, which had sent nothing. A
+  stopping server starts no stream connection.
+- **A stream's start reaches the path's rate on a path that loses half its
+  packets or more at random** (streams). With nothing yet made up for, what
+  arrives of a start's doubling grows by a sixth a round where three packets
+  in five are lost -- less than the quarter that says the path is not yet
+  full -- and a round that lost more than it delivered was taken for one past
+  a limiter, as every round is past half lost. The start ended far below the
+  path's rate, and climbed from there a quarter every eight round trips. Now
+  drain, sending below the rate once the start's queue is gone, is a point of
+  the path's curve beneath the start's top: when it loses the share the top
+  did, chance aside, the start ended on the path's line, not at a knee, and
+  begins again with the loss made up for; when the top lost markedly more,
+  or the start ended on a queue, it is over. A round of a start is past the
+  knee when it loses more than chance makes of the share lost below the
+  rate, once that is measured; and what a start sends counts for nothing of
+  the path's own loss, sent above its rate as it is. In simulation (40
+  Mbit/s, 160 ms, a 100 ms queue, the first six seconds, twelve runs each),
+  against the build before this change:
+
+  | random loss each way | estimate at 6 s, median | runs below 15 Mbit/s | read |
+  |---|---|---|---|
+  | 50 % | 40.0 / 40.0 | 3 / 0 | 16.0 / 24.8 Mbit/s |
+  | 60 % | 11.3 / 40.0 | 7 / 0 | 4.7 / 24.3 |
+  | 70 % | 5.8 / 40.0 | 10 / 1 | 2.5 / 20.2 |
+  | 75 % | 4.8 / 40.0 | 10 / 1 | 2.1 / 13.0 |
+
+  (The run left below at 70 % and at 75 % is one whose stream never opened.)
+  At 100 Mbit/s and 60 or 70 % lost, eight runs of ten seconds each all
+  reached the path's rate, where four and five did not. Limiters and queues
+  are overdriven no more than before; through yamabiko over an emulated path
+  of 100 Mbit/s each way, downloads clean and at 2 % loss, uploads and `-cc`
+  as fast as before. (The cause, and the cases: aborkun, pull request 20.)
+- **A download on a path that loses most of its packets does not stop at
+  the end of its first window** (streams). The end that reads tells the
+  sender how far its reader has read, and sized the repairs that go with
+  what it tells by the loss of its own way: which it had not counted, having
+  sent next to nothing. So those went with no repairs. On a path losing 60 %
+  each way the first five were all lost one time in thirteen, and the sender
+  stood at 8 MiB until a probe timeout said it again. An end that has
+  counted nothing of its own way sizes by the way back, as it has counted
+  the peer's packets. Simulated, 200 downloads each over a 160 ms path:
+
+  | path | stopped at the first window | mean rate, Mbit/s | the slowest tenth, from |
+  |---|---|---|---|
+  | 40 Mbit/s, 60 % lost each way | 10 → 0 | 23.7 → 25.2 | 18.9 → 24.0 |
+  | 40 Mbit/s, 70 % | 25 → 0 | 18.2 → 21.1 | 11.2 → 19.0 |
+  | 100 Mbit/s, 70 % | 3 → 0 (under half the median: 28 → 11) | 56.7 → 63.6 | 12.3 → 61.5 |
+
+  Of the 11 left at 100 Mbit/s and 70 %, seven never opened. Found in the
+  simulation, where an end hears what became of its packets only with the
+  connection's own reports; in a tunnel the session's reports come besides,
+  so fewer connections went without. Not measured on a real path.
+- **A stream on a path that loses seven packets in ten or more is opened,
+  and does not stand after its first flight** (streams). What a report says
+  for the first time -- what arrived, what was given up -- went once: while
+  the sender sends, the next report makes up for one lost, but the report of
+  a flight after which the sender waits to hear is followed by nothing.
+  Lost, it left the sender to a probe timeout, then one twice as long. Such
+  a report now goes as many times as it takes for one to arrive on the path
+  as it is counted (once where nothing is lost; the others by themselves, a
+  little apart, and only while nothing else arrives), and the tunnel's
+  report of the path goes with each: it too had gone once, and a sender that
+  heard of its packets from the stream's report alone still counted them on
+  their way, and its window stayed shut. Simulated, 200 streams each over a
+  160 ms path of 40 Mbit/s:
+
+  | lost each way | never opened in 6 s | read nothing | under half the median rate | mean rate, Mbit/s |
+  |---|---|---|---|---|
+  | 70 % | 6 → 0 | 8 → 0 | 10 → 1 | 21.2 → 22.7 |
+  | 75 % | 37 → 0 | 48 → 0 | 54 → 2 | 13.8 → 19.8 |
+
+  Of the other eighteen simulated paths none reads less by more than chance
+  allows, but for one: behind a limiter of 9 Mbit/s with a burst of 1.5 MB
+  and no other loss, 0.8 % less is read (p = 0.09) and 3.4 % of the packets
+  are dropped by the limiter where 3.1 % were; behind two other limiters
+  more is read or less waits. There the end that reads takes the limiter's
+  drops for its own way's loss, having counted nothing of its own: in a
+  tunnel the session's reports tell it sooner. Not measured on a real path.
+- **Such a start is no longer left far below the path's rate by a few dozen
+  packets, and a stream behind a limiter no longer sends for the limiter's
+  burst** (streams, `-cc`). Whether a start stopped on the path's line or
+  past its knee was asked of the few dozen packets drain sends below the
+  rate, with the share they lost taken for the path's own, exactly. Where
+  they happened to lose a third on a path that loses three fifths, the
+  start was taken to be past a knee and not begun again, or begun again
+  making up for a third: one start in eight to ten stayed at a few Mbit/s
+  of a hundred. And behind a limiter, where the verdict was right, nothing
+  was done with it: the burst a limiter saves up while less is sent was
+  measured as the path's rate, and sent at until loss had said otherwise
+  for seconds. Now the counts are compared as the samples they are -- the
+  start's top against drain, and against the start's own earlier rounds,
+  which are the same curve at lower rates and many more packets. Past a
+  knee, the knee is held at once (where a gain cycle carries enough packets
+  to judge it); on a line the start begins again, making up for the share
+  of all that was counted. In simulation, 200 runs of each, the build
+  before against this one:
+
+  | path | runs that read under half the median | read, mean | limiter dropped |
+  |---|---|---|---|
+  | 100 Mbit/s, 50 % lost | 25 → 0 | 64.3 → 72.5 Mbit/s | |
+  | 100 Mbit/s, 60 % | 19 → 0 | 64.3 → 71.1 | |
+  | 40 Mbit/s, 50 % | 23 → 1 | 22.8 → 25.1 | |
+  | limiter 9 Mbit/s, 50 % lost | 4 → 0 | 8.59 → 8.86 | 8.2 → 6.7 % |
+  | limiter 9 Mbit/s, 5 % | | 9.06 → 9.18 | 9.4 → 2.9 % |
+  | limiter 9 Mbit/s, 1 % | | 9.11 → 9.32 | 9.0 → 3.0 % |
+  | limiter 9 Mbit/s, none | | 9.27 → 9.38 | 18.4 → 3.1 % |
+
+  Behind the limiter with nothing and with 1 % lost at random, what arrived
+  waited 195 ms where it waited 308, and 297 for 332, behind what had not.
+  None of twenty cases reads less or waits longer than before. At 70 % lost
+  one start in seven is still slow, as before; some of those read 8 MiB and
+  stop, which is a stream's window and not its rate. Both are open.
+- **A stream with more than 16384 packets on their way keeps being
+  measured** (streams). A path's account remembered its last 16384 sends,
+  and a report of a packet further back measured nothing and let nothing
+  more go: 520 Mbit/s at a round trip of 300 ms, 980 at 160. It remembers
+  as many as its window lets be on their way. Found by reading, not on a
+  path that fast.
+- **What a stream asks of every packet costs an eighth of what it did**
+  (streams): whether the last 64 packets lost as many as the path has been
+  losing was answered by working out every possible count, 436 ns and an
+  allocation for each packet; it is 51 ns and none.
+- **An upload after a download begins at the path's rate** (streams). An end
+  that only acknowledges a download sees the download's queue in the round
+  trips of its own packets, on the way back. The stream layer took that for a
+  path it had filled itself, and ended its opening phase at the rate of the
+  acknowledgements: an upload after that climbed from there a quarter at a
+  time, three seconds to the path's rate, and a short one was over before it
+  got there. A round in which an end has nothing to fill the path with now
+  says nothing about how full the path is. Over an emulated path of 60 ms and
+  100 Mbit/s each way, 60 MB uploaded through yamabiko: 89.4 Mbit/s by
+  itself; one and six seconds after a download of twelve seconds, 62 and 52
+  to 60 before, 89.3 now. 300.04 and 1.0.0-rc.3 have it.
+- **`-cc`: an application that sends one datagram and waits for the answer
+  is answered.** The pacing rate was capped at what the path was measured
+  to deliver, and a stream that sends little is measured to deliver little:
+  a request at a time, a keepalive every few seconds, or the handshake that
+  every session begins with. The pacer was held to that, shed whatever
+  needed more than 50 ms of tokens at such a rate, and with less delivered
+  less was measured. Over a path of 30 ms each way, of 150 exchanges of one
+  1200-byte datagram at a time two were answered and then nothing passed,
+  keepalives included. What a sender that sends less than the path takes
+  delivers is no longer taken for the path's rate (above), and a datagram
+  that follows a silence goes at once whatever the rate. The same
+  exchanges: 150 of 150, then 14 of 14 sent one a second, then 40 of 40, each within 62 ms.
+
 ## 301.01 — 2026-12-21
 
 Nothing on the wire changed: 301.01 and 300.07, 300.05, 300.04 or

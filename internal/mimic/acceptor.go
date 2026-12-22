@@ -192,9 +192,9 @@ func (a *Acceptor) Offer(from netip.AddrPort, d []byte) Offered {
 	f.answer = flight
 	switch {
 	case path != nil:
-		a.issued[ConnID(a.srv.psks[k], path.SID, path.Path)] = now
+		a.issued[ConnID(a.srv.key(k), path.SID, path.Path)] = now
 	case sess != nil:
-		a.issued[ConnID(a.srv.psks[k], sess.ID(), 0)] = now
+		a.issued[ConnID(a.srv.key(k), sess.ID(), 0)] = now
 	}
 	out := f.within(flight)
 	f.sentAt = now

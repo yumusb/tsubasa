@@ -369,8 +369,6 @@ type Decoder struct {
 	lossExp, lossRcv int
 	avgK, avgK2      float64 // running means of the peer's generation size and of its square, learned from repairs
 
-	genHook func(GenReport) // diagnostics; set once before use
-
 	rebuilt []*genState // rebuilt from repairs and not yet counted, oldest first
 }
 
@@ -390,26 +388,10 @@ type genState struct {
 	// lost -- it was late, behind a repair that took a quicker path.
 	arrived  int
 	seen     []uint64
-	nRepairs int       // repairs held when it was solved, for the report
 	solvedAt time.Time // when it was rebuilt from repairs
 	opened   time.Time // first symbol of this generation seen
 	last     time.Time // latest symbol of this generation seen
 }
-
-// GenReport is how one generation ended, for diagnostics: enough to tell a
-// generation that was rebuilt from one that was abandoned, and by how much the
-// abandoned one fell short. Only generations whose dimensions were learned (a
-// repair arrived) can be reported — without a repair there is nothing to compare
-// the received count against.
-type GenReport struct {
-	K, Sources, Repairs int
-	Solved, Recovered   bool
-	Age                 time.Duration // first symbol seen -> resolved or abandoned
-}
-
-// SetGenHook installs a callback invoked once per generation when it resolves or
-// is retired. Diagnostics only; it must not block. Set it before use.
-func (d *Decoder) SetGenHook(fn func(GenReport)) { d.genHook = fn }
 
 // finalize folds a generation into the rolling loss estimate, once.
 // arrive notes that source idx came as itself, once.
@@ -474,9 +456,6 @@ func (d *Decoder) finalize(gs *genState) {
 			d.decayLocked()
 		}
 		d.lmu.Unlock()
-		if d.genHook != nil {
-			d.genHook(GenReport{Sources: gs.arrived, Age: d.now().Sub(gs.opened)})
-		}
 		return
 	}
 	gs.counted = true
@@ -485,12 +464,6 @@ func (d *Decoder) finalize(gs *genState) {
 	d.lossRcv += min(gs.arrived, gs.k)
 	d.decayLocked()
 	d.lmu.Unlock()
-	if d.genHook != nil {
-		d.genHook(GenReport{
-			K: gs.k, Sources: gs.arrived, Repairs: max(gs.nRepairs, len(gs.repairs)),
-			Solved: gs.solved, Recovered: gs.recovered, Age: d.now().Sub(gs.opened),
-		})
-	}
 }
 
 // Loss returns a rolling estimate (0..1) of the fraction of source datagrams
@@ -805,7 +778,7 @@ func (d *Decoder) trySolve(gen uint32, gs *genState) []Recovered {
 		return nil // not full rank yet
 	}
 	gs.solved, gs.recovered = true, true
-	gs.nRepairs, gs.solvedAt = len(gs.repairs), d.now()
+	gs.solvedAt = d.now()
 	d.rebuilt = append(d.rebuilt, gs) // counted after lateGrace: its other sources may yet arrive
 	var out []Recovered
 	for idx := 0; idx < gs.k; idx++ {

@@ -76,7 +76,7 @@ func encodeBare(l *link.Link, c classed) ([]byte, bool) {
 	if !l.Has(crypto.CapCarry) {
 		return nil, false
 	}
-	w, err := l.EncodeStream(c.channel, c.b)
+	w, err := l.EncodeStream(c.channel, c.b, false)
 	return w, err == nil
 }
 
@@ -323,7 +323,7 @@ func NewCarriedClient(app PacketIO, port *CarryPort, cfg Config, keepalive time.
 	cfg = carriedConfig(cfg)
 	cfg.carry = port
 	cfg.wayOutOf = func(*net.UDPAddr) (net.IP, error) { return carriedFar.IP, nil } // the chain's client watches the way out
-	return &Client{app: app, servers: []*net.UDPAddr{carriedFar}, cfg: cfg, keepalive: keepalive}
+	return &Client{app: app, servers: []*net.UDPAddr{carriedFar}, cfg: cfg, keepalive: keepalive, silence: make(chan *link.Link, 1)}
 }
 
 // NewCarriedClientVia is NewCarriedClient with a chain of its own: relays are
@@ -345,7 +345,7 @@ const CarriedOverhead = carryHdr
 func carriedConfig(cfg Config) Config {
 	cfg.FEC = FECConfig{}
 	cfg.Win = sizing.Window{}
-	cfg.Calibrate, cfg.CC, cfg.CCCompete = false, false, false
+	cfg.Calibrate, cfg.CC = false, false
 	cfg.Obfs, cfg.ObfsPrefix, cfg.Look, cfg.LookName, cfg.LookTarget = false, "", "", "", ""
 	cfg.Transport, cfg.Paths, cfg.Hop, cfg.Autotune = "", 1, 0, 0
 	cfg.Control = nil

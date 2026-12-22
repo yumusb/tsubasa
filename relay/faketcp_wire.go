@@ -223,10 +223,10 @@ func parseFakeTCPListenAddr(addr string) (netip.AddrPort, error) {
 
 // RunDualUDPFakeTCPServer serves VPN clients over BOTH a UDP socket and a fake-TCP
 // listener at once, sharing one TUN through a single demultiplexing hub — so a
-// transport=auto client can start on UDP and switch to fake-TCP (when UDP gets
-// scrubbed) to the *same* exit. Each client needs a distinct inner address; when a
-// client re-handshakes onto fake-TCP, the hub re-homes its inner address onto the
-// new session, so replies follow it. Returns when ctx is cancelled.
+// transport=auto client can move between UDP and fake-TCP at the *same* exit.
+// Each client needs a distinct inner address; when a client makes its session
+// again on the other wire, the hub re-homes its inner address onto the new
+// session, so replies follow it. Returns when ctx is cancelled.
 func RunDualUDPFakeTCPServer(ctx context.Context, udp, ftcp packetWire, dev tunDevice, cfg Config) error {
 	hub := newTunHub(dev)
 	runCtx, cancel := context.WithCancel(ctx)

@@ -25,7 +25,7 @@ import (
 //
 // What two ends need in common is still what they settle in the handshake
 // (crypto.Version and the capabilities), not this.
-var Version = "301-dev"
+var Version = "310-dev"
 
 // String is the line a command prints for -version. Its last item is what does
 // the error correction's arithmetic on this processor (gfni512, gfni, avx2,

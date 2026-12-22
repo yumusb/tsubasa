@@ -14,13 +14,12 @@
 //	KEEPALIVE type=0x03 |                                                      pad[*]
 //	PROBEREQ  type=0x04 | gen u32 | n u8 | n×(size u16, count u8)            | pad[*]
 //	PROBE     type=0x05 | gen u32 | size u16                                 | pad[*]
-//	SHAPECFG  type=0x06 | winLo u16 | winHi u16 | maxWire u16                | pad[*]
-//	STATUS    type=0x0B | hop u8 | minRTTms u16 | lossQ16 u16 | btlBwKbps u32 | winLo u16 | winHi u16 | pad[*]
-//	FECCFG    type=0x09 | redundancy u16 | lossQ16 u16 | flags u8               | pad[*]  (older peers send no flags: read as 0)
 //	NACK      type=0x0D | n u8 | n×(gen u32 | have u16 | try u8)               | pad[*]
-//	ACK       type=0x0A | path u8 | ctr u64 | packets u64 | bytes u64 | recvAt u64 | hold u32 | pad[*]
 //	KEM       type=0x0E | kind u8 | n u8 | idx u8 | seed u32 | len u8 | data[len] | pad[*]
 //	STREAM    type=0x0F | realLen u16 | token u32 | data[realLen]             | pad[*]
+//
+// Behind a frame and its padding there may be fields (FlagFields): what the
+// two ends tell each other beside the traffic.
 package frame
 
 import (
@@ -30,24 +29,179 @@ import (
 
 type Type byte
 
+// The first byte of a datagram's plaintext holds the frame's type in its low
+// six bits. The two above them are the datagram's own, whatever the frame.
 const (
+	// FlagFields: fields follow the frame and its padding, to the end of the
+	// plaintext but for its last two bytes, which say how long they are.
+	FlagFields byte = 0x80
+	// FlagWant: the sender wants to be told now what has arrived on the path this
+	// datagram goes by (FieldReport). It costs no byte, so a datagram with
+	// no room left can still ask.
+	FlagWant byte = 0x40
+
+	typeBits byte = 0x3F
+)
+
+// A field is tag(1) | length(1) | value[length]. Fields are what the two ends
+// tell each other beside the traffic: they ride behind whatever frame is
+// going, or with no frame (TypeNone) when nothing is. A tag an end does not
+// know is passed over by its length.
+var ErrFields = errors.New("frame: fields out of bounds")
+
+// The fields. A report says what has arrived on a path: it goes when the peer
+// asks for one (FlagWant), and as often as the peer has declared it wants them
+// (FieldEvery) while its packets arrive. A declaration is what an end says of
+// itself or asks of its peer: its value follows a version (u16), it goes when
+// it changes, and it goes again until the peer names that version in a
+// FieldSeen.
+const (
+	// FieldReport: path u8 | ctr u64 | packets u64 | bytes u64 | recvAt u64 | hold u32 (Ack).
+	FieldReport byte = 0x01
+	// FieldSeen: n × (tag u8 | version u16), the declarations the sender has taken.
+	FieldSeen byte = 0x02
+	// FieldWantHops: nothing. Asks a relay (crypto.CapHops) how the hops
+	// beyond it are doing; it answers with a FieldHops.
+	FieldWantHops byte = 0x03
+	// FieldHops: n × (hop u8 | round trip u16, ms | loss u16, of 65535 |
+	// rate u32, kbit/s | winLo u16 | winHi u16), HopLen each: the relay's
+	// own hop onward as hop 0, and those beyond it counted from there.
+	FieldHops byte = 0x04
+
+	// FieldFEC: redundancy u16 | lossQ16 u16 | flags u8 (FecCfg*): how the
+	// peer is to repair what it sends this end.
+	FieldFEC byte = 0x10
+	// FieldShape: winLo u16 | winHi u16 | maxWire u16: the sizes the peer is
+	// to keep what it sends this end out of, and under.
+	FieldShape byte = 0x11
+	// FieldCarry: u8, the most paths that may carry traffic at once (0: no
+	// limit). A client's.
+	FieldCarry byte = 0x12
+	// FieldPorts: n × port u16, the ports a server listens on.
+	FieldPorts byte = 0x13
+	// FieldAddrs4, FieldAddrs6: n × (address | bits u8), the inner networks
+	// this end holds, of four-byte and of sixteen-byte addresses. A client's.
+	FieldAddrs4 byte = 0x14
+	FieldAddrs6 byte = 0x15
+	// FieldPlace: a datagram of another session of the same two ends, sealed
+	// under its keys, that names this one (KeepMoved): this session takes
+	// that one's place. A client's.
+	FieldPlace byte = 0x16
+	// FieldEvery: u32, microseconds: while packets of this end's arrive on a
+	// path, the peer is to say what has arrived there that often. 0, or
+	// never declared: only when asked (FlagWant).
+	FieldEvery byte = 0x17
+
+	// The declarations are FieldDeclLo to FieldDeclHi.
+	FieldDeclLo, FieldDeclHi byte = FieldFEC, FieldEvery
+)
+
+// HopLen is one hop's length in a FieldHops.
+const HopLen = 13
+
+// AckLen is a report's length as a field's value: path, ctr, packets,
+// bytes, recvAt (u64 each but the first), hold (u32).
+const AckLen = 37
+
+// AppendAck writes a as a FieldReport's value.
+func AppendAck(b []byte, a Ack) []byte {
+	b = append(b, a.Path)
+	b = binary.BigEndian.AppendUint64(b, a.Ctr)
+	b = binary.BigEndian.AppendUint64(b, a.Packets)
+	b = binary.BigEndian.AppendUint64(b, a.Bytes)
+	b = binary.BigEndian.AppendUint64(b, a.RecvAt)
+	return binary.BigEndian.AppendUint32(b, a.Hold)
+}
+
+// ParseAck reads a FieldReport's value.
+func ParseAck(v []byte) (Ack, bool) {
+	if len(v) < AckLen {
+		return Ack{}, false
+	}
+	return Ack{
+		Path:    v[0],
+		Ctr:     binary.BigEndian.Uint64(v[1:9]),
+		Packets: binary.BigEndian.Uint64(v[9:17]),
+		Bytes:   binary.BigEndian.Uint64(v[17:25]),
+		RecvAt:  binary.BigEndian.Uint64(v[25:33]),
+		Hold:    binary.BigEndian.Uint32(v[33:37]),
+	}, true
+}
+
+// Split takes a datagram's plaintext apart where it lies: the frame with its
+// padding, its first byte the bare type; the fields behind it; and whether
+// the sender wants a report.
+func Split(plain []byte) (body, fields []byte, want bool, err error) {
+	if len(plain) == 0 {
+		return nil, nil, false, ErrShort
+	}
+	first := plain[0]
+	body = plain
+	if first&FlagFields != 0 {
+		if len(plain) < 3 {
+			return nil, nil, false, ErrFields
+		}
+		n := int(binary.BigEndian.Uint16(plain[len(plain)-2:]))
+		if n > len(plain)-3 {
+			return nil, nil, false, ErrFields
+		}
+		fields, body = plain[len(plain)-2-n:len(plain)-2], plain[:len(plain)-2-n]
+	}
+	body[0] = first & typeBits
+	return body, fields, first&FlagWant != 0, nil
+}
+
+// FieldsLen is how much longer fields make a plaintext.
+func FieldsLen(fields []byte) int {
+	if len(fields) == 0 {
+		return 0
+	}
+	return len(fields) + 2
+}
+
+// Join puts fields behind a frame, in a new slice, and marks its first byte.
+// The frame's own bytes are not written to.
+func Join(body, fields []byte) []byte {
+	out := make([]byte, 0, len(body)+len(fields)+2)
+	out = append(out, body...)
+	out = append(out, fields...)
+	out = binary.BigEndian.AppendUint16(out, uint16(len(fields)))
+	out[0] |= FlagFields
+	return out
+}
+
+// AppendField adds one field to b. A value of more than 255 bytes is not one.
+func AppendField(b []byte, tag byte, value []byte) []byte {
+	if len(value) > 255 {
+		panic("frame: a field of more than 255 bytes")
+	}
+	b = append(b, tag, byte(len(value)))
+	return append(b, value...)
+}
+
+// NextField takes the first field off b; ok is false when there is none, or
+// what is there is cut short.
+func NextField(b []byte) (tag byte, value, rest []byte, ok bool) {
+	if len(b) < 2 || len(b) < 2+int(b[1]) {
+		return 0, nil, nil, false
+	}
+	return b[0], b[2 : 2+int(b[1])], b[2+int(b[1]):], true
+}
+
+const (
+	// TypeNone is no frame: a datagram made to carry fields, for an end with
+	// nothing going. Its padding is zeroes, as any frame's.
+	TypeNone      Type = 0x00
 	TypeData      Type = 0x01
 	TypeFrag      Type = 0x02
 	TypeKeepalive Type = 0x03
 	// Control frames for self-calibration.
 	TypeProbeReq Type = 0x04 // "send me probes of these sizes"
 	TypeProbe    Type = 0x05 // a sized probe; its arrival proves the size passes
-	TypeShapeCfg Type = 0x06 // "shape your outbound to dodge this window"
 	// FEC frames.
 	TypeFecData   Type = 0x07 // a FEC-tagged source datagram wrapping an inner frame
 	TypeFecRepair Type = 0x08 // a FEC repair symbol for a generation
-	TypeFecCfg    Type = 0x09 // "use this much redundancy" (loss feedback)
-	// Measurement.
-	TypeAck Type = 0x0A // delivery feedback for one path: see Ack
-	// Link-aware (chained relays).
-	TypeStatus Type = 0x0B // one upstream-segment's metrics, propagated downstream to the client
 	// Adaptive repair-in-padding: a source datagram carrying a piggybacked repair.
-	TypeFecDataR Type = 0x0C // FECDATA + an embedded repair symbol (rides inflated padding)
 	// Retransmission: a receiver still short of symbols asks for fresh repairs.
 	TypeNack Type = 0x0D // generations still short of symbols, and how many each holds
 	// Key encapsulation inside the session (crypto.CapPQ).
@@ -56,73 +210,48 @@ const (
 	// does its own acknowledgement and retransmission. Token names the client's
 	// stream connection, which outlives any one session.
 	TypeStream Type = 0x0F
-
-	// The ports a server listens on. A client asks (and says how many paths
-	// may carry traffic at once); the server answers with the ports, the one
-	// the session was made on among them. A client then makes its further
-	// paths to any of them: a path is a pair of ports, and how the network
-	// carries it depends on both.
-	TypePorts Type = 0x10
 )
 
 // Header sizes, mirrored as DataHdr / FragHdr in a sizing.Params.
 const (
-	DataHdr        = 7  // type + realLen + seq (per-link resequencing number)
-	FragHdr        = 13 // type + msgID + seq + off + total + fragLen
-	probeReqHdr    = 6  // type + gen + n
-	probeHdr       = 7  // type + gen + size
-	shapeCfgLen    = 7  // type + winLo + winHi + maxWire
-	FecDataHdr     = 7  // type + gen + idx (wraps an inner frame)
-	FecRepairHdr   = 13 // type + gen + k + E + seed (then E coded bytes)
-	fecCfgLen      = 5  // type + redundancy(u16) + lossQ16(u16)
-	ackLen         = 38 // type + path + ctr(u64) + packets(u64) + bytes(u64) + recvAt(u64) + hold(u32)
-	statusLen      = 14 // type + hop + minRTTms + lossQ16 + btlBwKbps + winLo + winHi
-	FecDataRHdr    = 9  // type + gen + idx + innerLen (then inner, then an embedded repair)
-	EmbRepairHdr   = 12 // rGen + rK + rE + rSeed (precedes the coded bytes)
-	fecCfgFlagsLen = 6  // fecCfgLen + flags(u8)
-	NackHdr        = 2  // type + n
-	NackEntryLen   = 7  // gen(u32) + have(u16) + try(u8)
-	KEMHdr         = 9  // type + kind + n + idx + seed(u32) + len
-	StreamHdr      = 7  // type + realLen + token(u32)
+	DataHdr      = 7  // type + realLen + seq (per-link resequencing number)
+	FragHdr      = 13 // type + msgID + seq + off + total + fragLen
+	probeReqHdr  = 6  // type + gen + n
+	probeHdr     = 7  // type + gen + size
+	FecDataHdr   = 7  // type + gen + idx (wraps an inner frame)
+	FecRepairHdr = 13 // type + gen + k + E + seed (then E coded bytes)
+	NackHdr      = 2  // type + n
+	NackEntryLen = 7  // gen(u32) + have(u16) + try(u8)
+	KEMHdr       = 9  // type + kind + n + idx + seed(u32) + len
+	StreamHdr    = 7  // type + realLen + token(u32)
 )
 
-// FECCFG capability flags.
+// The flags of a FieldFEC.
 const (
-	// FecCfgHARQ says the sender of the FECCFG answers NACKs with fresh repairs.
+	// FecCfgHARQ: the end that asks answers NACKs with fresh repairs.
 	FecCfgHARQ uint8 = 1 << 0
-	// FecCfgRest tells the peer that the path to its sender has lost nothing
-	// for long, and asks it to repair only where that costs little, until a
-	// FECCFG without the flag: a peer that sends little sends its datagrams
-	// as it would with error correction off, and one that sends much does as
-	// FecCfgWide has it. A peer that predates the flag sends the redundancy
-	// the frame names.
+	// FecCfgRest: the path to the end that asks has lost nothing for long,
+	// and its peer is to repair only where that costs little, while this
+	// stands: a peer that sends little sends its datagrams as it would with
+	// error correction off, and one that sends much does as FecCfgWide has it.
 	FecCfgRest uint8 = 1 << 1
-	// FecCfgKeep is on a FECCFG whose sender has counted nothing of its
-	// peer's yet: the peer goes on sending the repairs it sends, or the
-	// redundancy the frame names if that is more (the least its sender will
-	// have), and takes the other flags. A peer that predates the flag sends
-	// the redundancy the frame names.
+	// FecCfgKeep: the end that asks has counted nothing of its peer's yet.
+	// The peer goes on sending the repairs it sends, or the redundancy named
+	// if that is more (the least the asker will have), and takes the other
+	// flags.
 	FecCfgKeep uint8 = 1 << 2
-	// FecCfgWide lets the peer, until a FECCFG without the flag, make its
-	// generations as wide as its flush interval fills (to 128 sources) where
-	// that is more than a generation of its own size, with the redundancy
-	// the frame names: of a full stream the repairs are then a hundredth and
-	// not a sixteenth. A peer that predates the flag keeps to its size.
+	// FecCfgWide: while this stands the peer may make its generations as
+	// wide as its flush interval fills (to 128 sources) where that is more
+	// than a generation of its own size, with the redundancy named: of a full
+	// stream the repairs are then a hundredth and not a sixteenth.
 	FecCfgWide uint8 = 1 << 3
 )
 
-// What the body of a KEEPALIVE is, when it has one: its first byte. An end
-// that predates them reads a KEEPALIVE with a body as one without.
-const (
-	// KeepMoved (sid u32): the client of the session it is sent on is on
-	// session sid from here on. It travels inside a KeepInPlace.
-	KeepMoved uint8 = 1
-	// KeepInPlace (n u16 | datagram[n]): the session it is sent on takes the
-	// place of another. The datagram is one of that other session's, sealed
-	// under its keys, and holds a KeepMoved that names this one: so only an
-	// end with the keys of both can have sent it.
-	KeepInPlace uint8 = 2
-)
+// KeepMoved is the first byte of the body of the one KEEPALIVE that has a
+// body (sid u32 follows): the client of the session it is sealed under is on
+// session sid from here on. It travels as a FieldPlace on that session, and
+// only an end with the keys of both can have made it.
+const KeepMoved uint8 = 1
 
 // What a KEM frame carries. The encapsulation key goes from the initiator to the
 // responder and the ciphertext back, each cut into N sources of equal length and
@@ -166,32 +295,19 @@ type Frame struct {
 	Seq               uint32 // DATA/FRAG: per-link app-datagram send-order number, for receive-side resequencing
 	MsgID, Off, Total uint16 // FRAG only
 	// control fields
-	Gen                   uint32      // PROBEREQ / PROBE
-	ProbeSize             uint16      // PROBE
-	Specs                 []ProbeSpec // PROBEREQ
-	WinLo, WinHi, MaxWire uint16      // SHAPECFG
+	Gen       uint32      // PROBEREQ / PROBE
+	ProbeSize uint16      // PROBE
+	Specs     []ProbeSpec // PROBEREQ
 	// FEC fields
-	FecGen                 uint32      // FECDATA / FECREPAIR / FECDATAR (source gen)
-	FecIdx                 uint16      // FECDATA / FECDATAR (source idx)
-	FecK, FecE             uint16      // FECREPAIR / FECDATAR (embedded repair dims)
-	FecSeed                uint32      // FECREPAIR / FECDATAR (embedded repair seed)
-	FecRGen                uint32      // FECDATAR: generation of the embedded repair
-	Repair                 []byte      // FECDATAR: the embedded coded repair bytes
-	Redundancy, FecLossQ16 uint16      // FECCFG (repairs/gen, loss as a 0..65535 fraction)
-	FecFlags               uint8       // FECCFG: capability bits (FecCfgHARQ); 0 from peers that predate them
-	Nacks                  []NackEntry // NACK
-	KEMKind, KEMN, KEMIdx  uint8       // KEM (Data holds the symbol)
-	KEMSeed                uint32      // KEM: a repair's coefficient seed
-	Token                  uint32      // STREAM: the client's stream connection; KEEPALIVE (KeepMoved): the session named
-	Ports                  []uint16    // PORTS, answered: the server's ports; nil in the question
-	Carry                  uint8       // PORTS, asked: the most paths that may carry traffic, 0 for no limit
-	Keep                   uint8       // KEEPALIVE: what its body is (KeepMoved, or KeepInPlace with the datagram in Data); 0 with none
-	Ack                    Ack         // ACK
-	// STATUS fields (link-aware). WinLo/WinHi above carry the segment's window.
-	Hop       uint8  // segments upstream of the emitter (0 = the emitter's own upstream link)
-	MinRTTms  uint16 // segment min RTT, milliseconds
-	LossQ16   uint16 // segment loss as a fraction of 65535 (full 0..1 range)
-	BtlBwKbps uint32 // segment bottleneck bandwidth, kbit/s
+	FecGen                uint32      // FECDATA / FECREPAIR
+	FecIdx                uint16      // FECDATA
+	FecK, FecE            uint16      // FECREPAIR
+	FecSeed               uint32      // FECREPAIR
+	Nacks                 []NackEntry // NACK
+	KEMKind, KEMN, KEMIdx uint8       // KEM (Data holds the symbol)
+	KEMSeed               uint32      // KEM: a repair's coefficient seed
+	Token                 uint32      // STREAM: the client's stream connection; KEEPALIVE (KeepMoved): the session named
+	Keep                  uint8       // KEEPALIVE: KeepMoved where it has that body; 0 with none
 }
 
 func zeroPad(b []byte, padTo int) []byte {
@@ -249,37 +365,13 @@ func BuildKeepalive(padTo int) []byte {
 	return zeroPad(b, padTo)
 }
 
-// MaxPorts is the most ports a PORTS frame names.
+// MaxPorts is the most ports a FieldPorts names.
 const MaxPorts = 64
-
-// BuildPortsAsk encodes the question of a PORTS exchange: which ports the
-// peer listens on. carry is the most paths that may carry traffic at once,
-// which the peer keeps to in what it sends; 0 is no limit.
-func BuildPortsAsk(carry uint8) []byte { return []byte{byte(TypePorts), 0, carry} }
-
-// BuildPorts encodes the answer: the ports, MaxPorts of them at most.
-func BuildPorts(ports []uint16) []byte {
-	if len(ports) > MaxPorts {
-		ports = ports[:MaxPorts]
-	}
-	b := []byte{byte(TypePorts), byte(len(ports))}
-	for _, p := range ports {
-		b = binary.BigEndian.AppendUint16(b, p)
-	}
-	return b
-}
 
 // BuildKeepMoved encodes a KEEPALIVE that names the session its sender's
 // client has moved to.
 func BuildKeepMoved(sid uint32) []byte {
 	return binary.BigEndian.AppendUint32([]byte{byte(TypeKeepalive), KeepMoved}, sid)
-}
-
-// BuildKeepInPlace encodes a KEEPALIVE that carries a datagram of the session
-// its own takes the place of.
-func BuildKeepInPlace(datagram []byte) []byte {
-	b := binary.BigEndian.AppendUint16([]byte{byte(TypeKeepalive), KeepInPlace}, uint16(len(datagram)))
-	return append(b, datagram...)
 }
 
 // BuildProbeReq encodes a PROBEREQ asking the peer to emit the given probes.
@@ -315,19 +407,6 @@ func BuildProbe(gen uint32, size uint16, padTo int) []byte {
 	return zeroPad(b, padTo)
 }
 
-// BuildShapeCfg encodes a SHAPECFG telling the peer how to shape its outbound.
-func BuildShapeCfg(winLo, winHi, maxWire uint16, padTo int) []byte {
-	if padTo < shapeCfgLen {
-		padTo = shapeCfgLen
-	}
-	b := make([]byte, shapeCfgLen, padTo)
-	b[0] = byte(TypeShapeCfg)
-	binary.BigEndian.PutUint16(b[1:3], winLo)
-	binary.BigEndian.PutUint16(b[3:5], winHi)
-	binary.BigEndian.PutUint16(b[5:7], maxWire)
-	return zeroPad(b, padTo)
-}
-
 // BuildFecData wraps an already-sized inner frame as a FEC source datagram. No
 // extra padding: the inner frame is already padded to dodge the window, and the
 // FEC tag is accounted for in the sizing overhead.
@@ -355,32 +434,6 @@ func BuildFecRepair(gen uint32, k, e uint16, seed uint32, coded []byte, padTo in
 	return zeroPad(b, padTo)
 }
 
-// BuildFecDataR wraps a source inner frame together with one piggybacked repair
-// symbol (for an earlier generation), padded to padTo so the datagram is inflated
-// out of the drop window. This lets redundancy ride live data instead of separate
-// repair datagrams when the inbound link is lossy.
-func BuildFecDataR(gen uint32, idx uint16, inner []byte, rGen uint32, rK, rE uint16, rSeed uint32, coded []byte, padTo int) ([]byte, error) {
-	if len(inner) > 0xFFFF || len(coded) != int(rE) {
-		return nil, ErrBounds
-	}
-	need := FecDataRHdr + len(inner) + EmbRepairHdr + len(coded)
-	if padTo < need {
-		padTo = need
-	}
-	b := make([]byte, FecDataRHdr, padTo)
-	b[0] = byte(TypeFecDataR)
-	binary.BigEndian.PutUint32(b[1:5], gen)
-	binary.BigEndian.PutUint16(b[5:7], idx)
-	binary.BigEndian.PutUint16(b[7:9], uint16(len(inner)))
-	b = append(b, inner...)
-	b = binary.BigEndian.AppendUint32(b, rGen)
-	b = binary.BigEndian.AppendUint16(b, rK)
-	b = binary.BigEndian.AppendUint16(b, rE)
-	b = binary.BigEndian.AppendUint32(b, rSeed)
-	b = append(b, coded...)
-	return zeroPad(b, padTo), nil
-}
-
 // Ack is one end's report on what it has received on one path of a session.
 type Ack struct {
 	Path    uint8  // the path reported on
@@ -389,36 +442,6 @@ type Ack struct {
 	Bytes   uint64 // and their wire bytes
 	RecvAt  uint64 // the reporter's clock when Ctr arrived, microseconds from a zero of its own
 	Hold    uint32 // microseconds from then until this report was sent
-}
-
-// BuildAck encodes a report.
-func BuildAck(a Ack, padTo int) []byte {
-	if padTo < ackLen {
-		padTo = ackLen
-	}
-	b := make([]byte, 0, padTo)
-	b = append(b, byte(TypeAck), a.Path)
-	b = binary.BigEndian.AppendUint64(b, a.Ctr)
-	b = binary.BigEndian.AppendUint64(b, a.Packets)
-	b = binary.BigEndian.AppendUint64(b, a.Bytes)
-	b = binary.BigEndian.AppendUint64(b, a.RecvAt)
-	b = binary.BigEndian.AppendUint32(b, a.Hold)
-	return zeroPad(b, padTo)
-}
-
-// BuildFecCfg encodes a redundancy request (loss feedback to the sender) with this
-// end's capability flags. Peers that predate the flags read the first five bytes
-// and ignore the rest.
-func BuildFecCfg(redundancy, lossQ16 uint16, flags uint8, padTo int) []byte {
-	if padTo < fecCfgFlagsLen {
-		padTo = fecCfgFlagsLen
-	}
-	b := make([]byte, fecCfgFlagsLen, padTo)
-	b[0] = byte(TypeFecCfg)
-	binary.BigEndian.PutUint16(b[1:3], redundancy)
-	binary.BigEndian.PutUint16(b[3:5], lossQ16)
-	b[5] = flags
-	return zeroPad(b, padTo)
 }
 
 // BuildStream encodes one STREAM frame of plaintext length
@@ -492,29 +515,14 @@ func BuildNack(entries []NackEntry, padTo int) ([]byte, error) {
 	return zeroPad(b, padTo), nil
 }
 
-// BuildStatus encodes one upstream-segment status record, propagated downstream
-// toward the originating client so it can assemble a per-hop picture of the chain.
-func BuildStatus(hop uint8, minRTTms, lossQ16 uint16, btlBwKbps uint32, winLo, winHi uint16, padTo int) []byte {
-	if padTo < statusLen {
-		padTo = statusLen
-	}
-	b := make([]byte, statusLen, padTo)
-	b[0] = byte(TypeStatus)
-	b[1] = hop
-	binary.BigEndian.PutUint16(b[2:4], minRTTms)
-	binary.BigEndian.PutUint16(b[4:6], lossQ16)
-	binary.BigEndian.PutUint32(b[6:10], btlBwKbps)
-	binary.BigEndian.PutUint16(b[10:12], winLo)
-	binary.BigEndian.PutUint16(b[12:14], winHi)
-	return zeroPad(b, padTo)
-}
-
 // Parse decodes one inner frame. The returned Frame.Data aliases plain.
 func Parse(plain []byte) (Frame, error) {
 	if len(plain) < 1 {
 		return Frame{}, ErrShort
 	}
 	switch Type(plain[0]) {
+	case TypeNone:
+		return Frame{Type: TypeNone}, nil
 	case TypeData:
 		if len(plain) < DataHdr {
 			return Frame{}, ErrShort
@@ -539,13 +547,8 @@ func Parse(plain []byte) (Frame, error) {
 		return Frame{Type: TypeFrag, Seq: seq, Data: plain[FragHdr : FragHdr+n], MsgID: msgID, Off: off, Total: total}, nil
 	case TypeKeepalive:
 		f := Frame{Type: TypeKeepalive}
-		switch {
-		case len(plain) >= 6 && plain[1] == KeepMoved:
+		if len(plain) >= 6 && plain[1] == KeepMoved {
 			f.Keep, f.Token = KeepMoved, binary.BigEndian.Uint32(plain[2:6])
-		case len(plain) >= 4 && plain[1] == KeepInPlace:
-			if n := int(binary.BigEndian.Uint16(plain[2:4])); 4+n <= len(plain) {
-				f.Keep, f.Data = KeepInPlace, plain[4:4+n]
-			}
 		}
 		return f, nil
 	case TypeProbeReq:
@@ -575,16 +578,6 @@ func Parse(plain []byte) (Frame, error) {
 			Gen:       binary.BigEndian.Uint32(plain[1:5]),
 			ProbeSize: binary.BigEndian.Uint16(plain[5:7]),
 		}, nil
-	case TypeShapeCfg:
-		if len(plain) < shapeCfgLen {
-			return Frame{}, ErrShort
-		}
-		return Frame{
-			Type:    TypeShapeCfg,
-			WinLo:   binary.BigEndian.Uint16(plain[1:3]),
-			WinHi:   binary.BigEndian.Uint16(plain[3:5]),
-			MaxWire: binary.BigEndian.Uint16(plain[5:7]),
-		}, nil
 	case TypeFecData:
 		if len(plain) < FecDataHdr {
 			return Frame{}, ErrShort
@@ -594,30 +587,6 @@ func Parse(plain []byte) (Frame, error) {
 			FecGen: binary.BigEndian.Uint32(plain[1:5]),
 			FecIdx: binary.BigEndian.Uint16(plain[5:7]),
 			Data:   plain[FecDataHdr:], // the inner frame; caller re-parses
-		}, nil
-	case TypeFecDataR:
-		if len(plain) < FecDataRHdr {
-			return Frame{}, ErrShort
-		}
-		innerLen := int(binary.BigEndian.Uint16(plain[7:9]))
-		off := FecDataRHdr + innerLen
-		if off+EmbRepairHdr > len(plain) {
-			return Frame{}, ErrBounds
-		}
-		rE := int(binary.BigEndian.Uint16(plain[off+6 : off+8]))
-		if off+EmbRepairHdr+rE > len(plain) {
-			return Frame{}, ErrBounds
-		}
-		return Frame{
-			Type:    TypeFecDataR,
-			FecGen:  binary.BigEndian.Uint32(plain[1:5]),
-			FecIdx:  binary.BigEndian.Uint16(plain[5:7]),
-			Data:    plain[FecDataRHdr : FecDataRHdr+innerLen],
-			FecRGen: binary.BigEndian.Uint32(plain[off : off+4]),
-			FecK:    binary.BigEndian.Uint16(plain[off+4 : off+6]),
-			FecE:    uint16(rE),
-			FecSeed: binary.BigEndian.Uint32(plain[off+8 : off+12]),
-			Repair:  plain[off+EmbRepairHdr : off+EmbRepairHdr+rE],
 		}, nil
 	case TypeFecRepair:
 		if len(plain) < FecRepairHdr {
@@ -635,19 +604,6 @@ func Parse(plain []byte) (Frame, error) {
 			FecSeed: binary.BigEndian.Uint32(plain[9:13]),
 			Data:    plain[FecRepairHdr : FecRepairHdr+e],
 		}, nil
-	case TypeFecCfg:
-		if len(plain) < fecCfgLen {
-			return Frame{}, ErrShort
-		}
-		f := Frame{
-			Type:       TypeFecCfg,
-			Redundancy: binary.BigEndian.Uint16(plain[1:3]),
-			FecLossQ16: binary.BigEndian.Uint16(plain[3:5]),
-		}
-		if len(plain) >= fecCfgFlagsLen {
-			f.FecFlags = plain[5] // older peers send five bytes: no flags
-		}
-		return f, nil
 	case TypeNack:
 		if len(plain) < NackHdr {
 			return Frame{}, ErrShort
@@ -678,22 +634,6 @@ func Parse(plain []byte) (Frame, error) {
 			Type: TypeKEM, KEMKind: plain[1], KEMN: plain[2], KEMIdx: plain[3],
 			KEMSeed: binary.BigEndian.Uint32(plain[4:8]), Data: plain[KEMHdr : KEMHdr+n],
 		}, nil
-	case TypePorts:
-		if len(plain) < 3 {
-			return Frame{}, ErrShort
-		}
-		n := int(plain[1])
-		if n == 0 {
-			return Frame{Type: TypePorts, Carry: plain[2]}, nil
-		}
-		if n > MaxPorts || 2+2*n > len(plain) {
-			return Frame{}, ErrBounds
-		}
-		ports := make([]uint16, n)
-		for i := range ports {
-			ports[i] = binary.BigEndian.Uint16(plain[2+2*i:])
-		}
-		return Frame{Type: TypePorts, Ports: ports}, nil
 	case TypeStream:
 		if len(plain) < StreamHdr {
 			return Frame{}, ErrShort
@@ -703,31 +643,6 @@ func Parse(plain []byte) (Frame, error) {
 			return Frame{}, ErrBounds
 		}
 		return Frame{Type: TypeStream, Token: binary.BigEndian.Uint32(plain[3:7]), Data: plain[StreamHdr : StreamHdr+n]}, nil
-	case TypeAck:
-		if len(plain) < ackLen {
-			return Frame{}, ErrShort
-		}
-		return Frame{Type: TypeAck, Ack: Ack{
-			Path:    plain[1],
-			Ctr:     binary.BigEndian.Uint64(plain[2:10]),
-			Packets: binary.BigEndian.Uint64(plain[10:18]),
-			Bytes:   binary.BigEndian.Uint64(plain[18:26]),
-			RecvAt:  binary.BigEndian.Uint64(plain[26:34]),
-			Hold:    binary.BigEndian.Uint32(plain[34:38]),
-		}}, nil
-	case TypeStatus:
-		if len(plain) < statusLen {
-			return Frame{}, ErrShort
-		}
-		return Frame{
-			Type:      TypeStatus,
-			Hop:       plain[1],
-			MinRTTms:  binary.BigEndian.Uint16(plain[2:4]),
-			LossQ16:   binary.BigEndian.Uint16(plain[4:6]),
-			BtlBwKbps: binary.BigEndian.Uint32(plain[6:10]),
-			WinLo:     binary.BigEndian.Uint16(plain[10:12]),
-			WinHi:     binary.BigEndian.Uint16(plain[12:14]),
-		}, nil
 	default:
 		return Frame{}, ErrType
 	}

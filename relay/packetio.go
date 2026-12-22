@@ -4,12 +4,14 @@ package relay
 
 import (
 	"context"
+	"github.com/AFK-in-RL/tsubasa/link"
 	"net"
 	"time"
 )
 
-// PacketIO is the application side of a VPN-mode Client: a source/sink of raw IP
-// packets. A TUN device is the usual one; the SOCKS/HTTP inbound supplies a
+// PacketIO is a Client's application side: the source and sink of what it
+// carries. A proxy client reads and writes a local UDP socket (udpApp), a VPN
+// client a TUN device (TunPacketIO); the SOCKS/HTTP inbound supplies a
 // netstack-backed one (no TUN). ReadPacket should block briefly and, when nothing
 // arrives, return ErrNoPacket, so the relay loop re-checks its context and reads
 // again. Any other error is a failure of the application side: the stream
@@ -19,6 +21,10 @@ type PacketIO interface {
 	WritePacket(pkt []byte) error
 	Close() error
 }
+
+// ReadWaker is a PacketIO whose ReadPacket, waiting for a packet, can be made
+// to return ErrNoPacket at once (and the next one too, if none is waiting).
+type ReadWaker interface{ WakeRead() }
 
 // ErrNoPacket is what a PacketIO's ReadPacket returns when nothing arrived within
 // its wait.
@@ -31,7 +37,7 @@ func NewPacketClient(app PacketIO, servers []*net.UDPAddr, cfg Config, keepalive
 	if _, ok := app.(barePort); ok {
 		cfg.bare = true // it carries for others: what they send bare goes on bare (carry.go)
 	}
-	return &Client{app: app, servers: cloneServers(servers), cfg: cfg, keepalive: keepalive, obf: cfg.newObf()}
+	return &Client{app: app, servers: cloneServers(servers), cfg: cfg, keepalive: keepalive, obf: cfg.newObf(), silence: make(chan *link.Link, 1)}
 }
 
 // NewStreamPacketClient is the stream-transport (TCP/TLS) variant of

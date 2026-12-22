@@ -3,7 +3,9 @@
 package conf
 
 import (
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -159,6 +161,31 @@ func TestEvenBackslashesDoNotEscapeQuoteOrComment(t *testing.T) {
 	}
 	if got := d.Str("path", ""); got != `C:\` {
 		t.Fatalf("path = %q, want one trailing backslash", got)
+	}
+}
+
+func TestAnArrayGoesOnToItsBracket(t *testing.T) {
+	d, err := Parse([]byte("[route]\r\nrules = [ # what goes where\r\n  \"suffix,a.example,direct\", # one\r\n\r\n  # \"left,out\",\r\n  \"b # ]\", \"[::1]:80\",\r\n]\r\nrefresh = \"6h\"\r\nnone = [\r\n]\r\nlast = [\"x\",\r\n \"y\"]"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string][]string{
+		"route.rules": {"suffix,a.example,direct", "b # ]", "[::1]:80"}, "route.none": {}, "route.last": {"x", "y"}, "route.refresh": {"6h"},
+	} {
+		if got := d.Strs(key); !slices.Equal(got, want) || d.IsArray(key) != (key != "route.refresh") {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+	}
+	for bad, want := range map[string]string{
+		"a = 1\nx = [\n \"p\",\n[apps]\nenabled = true\n": "line 2: array missing closing ]",
+		"x = [\n \"p\",\n":           "line 1: array missing closing ]",
+		"x = [\n \"p\"\n \"q\"\n]\n": "line 1: ", // no comma between
+		"x = [\"p\nq\"]\n":           "line 1: ", // a string does not go on
+		"x = [\n]\ny\n":              "line 3: ",
+	} {
+		if d, err := Parse([]byte(bad)); err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("%q: %v, %v; want an error that begins %q", bad, d, err, want)
+		}
 	}
 }
 

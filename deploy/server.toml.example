@@ -14,7 +14,6 @@ fec-min     = 1
 fec-target  = 0.001
 harq        = true
 cc          = false
-cc-compete  = false
 obfs        = true
 obfs-prefix = "tls"
 # In the obfuscation's place (set obfs = false): look like a browser's HTTP/3

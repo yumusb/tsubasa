@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"runtime"
@@ -63,8 +64,8 @@ func main() {
 	fecMin := flag.Int("fec-min", 0, "FEC: the least repairs per generation asked of the peer. It governs the redundancy the PEER adds to its egress: each side measures its own inbound loss and tells the sender what to use, so raise this here to get better protection on what you receive. 0: one, and once the path has lost nothing of some thousands of packets (3 over -fec-target) a repair only where it costs little, until a packet goes missing again: a full stream keeps one to a wider generation, a thin one sends none; 1 or more: never fewer")
 	fecTarget := flag.Float64("fec-target", 0.001, "FEC residual-loss budget: the fraction of datagrams the redundancy asked of the peer may still leave unrecovered (0.001 = 99.9% delivered). Repairs are sized for the tail of the measured loss, not its mean; like -fec-min, this governs what you receive")
 	harq := flag.Bool("harq", true, "FEC HARQ: ask the peer for fresh repairs for generations still undecodable, and answer its requests (with -fec; takes effect only when both ends run it; -harq=false turns it off)")
-	ccOn := flag.Bool("cc", false, "EXPERIMENTAL: pace egress with the Copa controller, on the queueing delay towards the peer (see docs/how-it-works.md; set on both ends)")
-	autotune := flag.Duration("autotune", 0, "auto-tune CC/FEC params by scorecard, re-tuning this often (0=off; needs -cc and/or -fec). The client tunes; on a server this only turns on the reports the client measures by")
+	ccOn := flag.Bool("cc", false, "EXPERIMENTAL: pace datagrams at the path's measured rate (see docs/how-it-works.md; set on both ends). A server of several clients (-multi) does not pace what it sends them")
+	autotune := flag.Duration("autotune", 0, "try both prefixes of the obfuscation on the path, keep the one the scorecard has higher, and again this often (e.g. 30m; 0=off; needs -obfs). The client tries; on a server this only turns on the reports the client measures by")
 	report := flag.Duration("report", 0, "emit a path scorecard every interval (0 disables). The client emits it; on a server this only turns on the reports the client measures by")
 	mtu := flag.Int("mtu", 1452, "max UDP payload to put on the wire")
 	policy := flag.String("policy", "auto", "reshaping policy: auto|padup|split")
@@ -75,18 +76,21 @@ func main() {
 	obfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node's egress: none|tls (the peer decodes either, so it need NOT match)")
 	paths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")
 	reorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn't make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")
-	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver holds the datagrams behind a missing one before giving the gap up (0 = the default, 40ms)")
-	transport := flag.String("transport", "udp", "wire transport: udp | faketcp | auto. faketcp carries the wire under TCP headers, for paths that discard UDP (Linux as root, or Windows as administrator with WinDivert.dll and WinDivert64.sys beside the executable). auto (client) starts on UDP and switches to faketcp when UDP looks scrubbed — the server should then be listening faketcp too. faketcp is incompatible with -tcp-listen.")
+	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver waits for a missing datagram before giving it up and passing on what is held behind it (0 = the default, 40ms)")
+	reorderDepth := flag.Int("reorder-depth", 0, "how many datagrams ahead of a missing one the receiver holds before giving it up without waiting longer (0 = the default, 256; made a power of two)")
+	transport := flag.String("transport", "udp", "wire transport: udp | faketcp | auto. faketcp carries the wire under TCP headers, for paths that discard UDP (Linux as root, or Windows as administrator with WinDivert.dll and WinDivert64.sys beside the executable). auto, on a client, is UDP, and faketcp where it is counted to deliver more (a UDP that loses is tried against it now and then, and one that answers nothing is left at once); on a server it listens on both, which such a client needs. faketcp is incompatible with -tcp-listen.")
 	keepalive := flag.Duration("keepalive", 15*time.Second, "client: keepalive interval (0 disables)")
 	hop := flag.Duration("hop", 0, "client: after about this long (give or take a third) a session that has carried something is left for a new one, from fresh source ports and with a handshake of its own; the new one serves before the old is let go, and streams go on across it. A session is then a flow of minutes to one port, not of days (0: never)")
 	metricsAddr := flag.String("metrics", "", "client: serve metrics at this address (JSON at /, Prometheus at /metrics)")
 	idle := flag.Duration("idle", 2*time.Minute, "server: drop sessions idle longer than this")
 	tailRepair := flag.Bool("tail-repair", true, "server, with -streams: send repair packets behind what streams send, ahead of its loss, so that what is lost is rebuilt on arrival; without it repairs go once a loss is found, a round trip later")
 	maxRate := flag.String("max-rate", "", "server: the most the streams sent to clients take on the wire, in bits a second with IP and UDP headers counted, as 100M (k, M, G): the machine's port speed, which the stream rate control then never goes above. Shared by the clients: what one does not use, the others may. What goes as packets is not held to it")
+	connWindow := flag.String("conn-window", "32M", "server, with -streams: how far a client's streams may run ahead of what is read here, all together, as 32M (K, M, G): what each client's streams may make this server hold. One stream has a quarter of it at the most; over a long, fast path more of it lets one go faster")
 	streams := flag.Bool("streams", false, "server: take TCP connections from clients as reliable streams and open them here, resolving names here too (yamabiko's SOCKS mode uses them when this is on); off, TCP is carried inside the tunnel")
 	gateway := flag.Bool("gateway", false, "server: act as an internet gateway (enable ip_forward + NAT the tunnel subnet; auto-reverted on exit)")
 	multi := flag.Bool("multi", false, "server: serve many clients over one TUN, demuxed by inner address (each client needs a distinct tun-addr)")
 	peersPath := flag.String("peers", "", "server: file giving each client a password of its own and the inner addresses it may use (one [name] section each: password, ips); implies -multi. Without it every client shares the one password, and any of them can take over another's inner address. With it, the shared password may be left out, and then only the listed clients are served")
+	controlAddr := flag.String("control", "", "server: serve the local control interface here, a loopback address (127.0.0.1:PORT) or unix:PATH: POST /v1/reload reads the -peers file again (as SIGHUP does), GET /v1/users counts each client, GET /v1/flows lists the connections the server has open for them (docs/how-it-works.md)")
 	tcpListen := flag.String("tcp-listen", "", "server: also accept the TCP/TLS stream transport here (e.g. :443) — the UDP-blocked fallback, sharing one TUN (implies multi)")
 	clientToClient := flag.Bool("client-to-client", false, "server: clients reach each other through the server: a packet from one for another's inner address is handed to that client here, on any system and without -gateway. Off, such a packet is dropped and a stream to another client's address refused (implies -multi)")
 	carryListen := flag.String("carry-listen", "", "server: also take clients that come through a chain of relays which carries their sessions (a client's -via). The chain's last hop comes here as to a tsubasa-server, under -carry-password, and a client that came through it is a client like the others, under its own password (implies -multi). HOST:FIRST-LAST listens on a range of ports")
@@ -167,7 +171,7 @@ func main() {
 		FEC: relay.FECConfig{Enabled: *fecOn, MaxGen: *fecGen, MinRedundancy: *fecMin, ResidualTarget: *fecTarget, HARQ: *harq},
 		CC:  *ccOn, Measure: *report > 0 || *ccOn || *autotune > 0, Report: *report,
 		Autotune: *autotune, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix, Look: *look,
-		Reorder: *reorder, ReorderHold: *reorderHold, Transport: *transport, Idle: *idle,
+		Reorder: *reorder, ReorderHold: *reorderHold, ReorderDepth: *reorderDepth, Transport: *transport, Idle: *idle,
 	}
 	if *mode != "server" {
 		cfg.Paths = *paths
@@ -183,6 +187,9 @@ func main() {
 		}
 		if cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {
 			log.Fatalf("tsubasa-tun: -max-rate: %v", err)
+		}
+		if cfg.ConnWindow, err = relay.ParseConnWindow(*connWindow); err != nil {
+			log.Fatalf("tsubasa-tun: -conn-window: %v", err)
 		}
 	}
 	if *verbose {
@@ -258,7 +265,33 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if *controlAddr != "" && *mode != "server" {
+		log.Fatal("tsubasa-tun: -control is for -mode server")
+	}
 	if *mode == "server" {
+		cfg.Users = relay.NewUsers()
+		ctl := control{users: cfg.Users, peers: func() ([]relay.Peer, error) {
+			if *peersPath == "" {
+				return nil, errors.New("the server was started without -peers: it has no clients of their own to read")
+			}
+			return loadPeers(*peersPath)
+		}}
+		if *controlAddr != "" {
+			ln, err := controlListen(*controlAddr)
+			if err != nil {
+				log.Fatalf("tsubasa-tun: %v", err)
+			}
+			defer ln.Close()
+			go ctl.serve(ctx, ln)
+			log.Printf("tsubasa-tun server: the control interface is on %s", ln.Addr())
+		}
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP) // never comes on Windows
+		go func() {
+			for range hup {
+				ctl.logReload()
+			}
+		}()
 		if w := relay.ObfsWarning(*obfsOn || *look != "", *listen); w != "" {
 			log.Printf("tsubasa-tun: %s", w)
 		}
@@ -307,6 +340,15 @@ func main() {
 			log.Printf("tsubasa-tun: %s", w)
 		}
 		servers = append(servers, a)
+	}
+	// The adapter's addresses, which a server of several clients is told when
+	// the session is made: it sends this client what is for them from then.
+	if v4, v6, err := netcfg.TunAddrs(*tunAddr); err == nil {
+		for _, p := range []netip.Prefix{v4, v6} {
+			if p.IsValid() {
+				cfg.Inner = append(cfg.Inner, netip.PrefixFrom(p.Addr(), p.Addr().BitLen()))
+			}
+		}
 	}
 	var conn *relay.Client
 	if relays != nil {

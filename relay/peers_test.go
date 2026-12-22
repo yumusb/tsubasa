@@ -4,6 +4,7 @@ package relay
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net"
 	"net/netip"
@@ -145,6 +146,39 @@ func TestPeerCannotTakeAnothersInnerAddress(t *testing.T) {
 	}
 }
 
+// A client served streams only has no inner address: whatever it sends as
+// inner packets is dropped, from any address, while a client beside it is
+// answered. A server that takes no streams refuses such a client: it could do
+// nothing for it.
+func TestAClientServedStreamsOnlySendsNoInnerPackets(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg, aliceKey, _ := peerHubConfig(false)
+	carolKey := crypto.DerivePSK("the key of carol, long enough")
+	cfg.Peers = append(cfg.Peers, Peer{Name: "carol", PSK: carolKey, StreamsOnly: true})
+	cfg.Streams = true
+	h := newPeerHub(t, ctx, cfg)
+	alice, carol := h.client(aliceKey), h.client(carolKey)
+	for _, from := range []string{"10.9.0.9", "10.9.0.2"} { // nobody's, and alice's
+		sendInner(t, carol, from, "carol")
+		if got := recvInner(carol, 400*time.Millisecond); got != "" {
+			t.Fatalf("carol, served streams only, had an inner packet from %s echoed: %q", from, got)
+		}
+	}
+	sendInner(t, alice, "10.9.0.2", "alice")
+	if got := recvInner(alice, 2*time.Second); got != "alice" {
+		t.Fatalf("alice, beside her, received %q", got)
+	}
+	if !strings.Contains(h.logs.String(), `inner packet(s) of a client served streams only, the latest from peer "carol"`) {
+		t.Fatalf("the server did not say what it dropped:\n%s", h.logs.String())
+	}
+
+	cfg.Streams = false
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "takes no streams") {
+		t.Fatalf("a client served streams only, by a server that takes none: %v", err)
+	}
+}
+
 // The shared key still works beside peers, for any address no peer holds.
 func TestSharedKeyCannotUseAPeersAddress(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -260,6 +294,40 @@ func TestPeerBindingHoldsOnTheStreamTransport(t *testing.T) {
 	alice.in <- innerPkt("10.9.0.2", "8.8.8.8", []byte("alice-2"))
 	if g := got(alice, 2*time.Second); g != "alice-2" {
 		t.Fatalf("after the attempt alice received %q", g)
+	}
+}
+
+// A client that comes back from another port of the same address -- each
+// session it makes has a socket of its own -- has its key tried first, as one
+// from the same port does: while the time for trying every key is spent, it is
+// served all the same.
+func TestAClientBackFromAnotherPortIsTriedUnderItsKeyFirst(t *testing.T) {
+	for _, obfsOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("obfs=%v", obfsOn), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cfg, _, bob := peerHubConfig(obfsOn)
+			srvConn := udpListen(t)
+			defer srvConn.Close()
+			s := NewServer(srvConn, startEcho(ctx, t), cfg)
+			go s.Run(ctx)
+			ccfg := cfg
+			ccfg.PSK, ccfg.Peers = bob, nil
+			local := udpListen(t)
+			defer local.Close()
+			cli := NewClient(local, srvConn.LocalAddr().(*net.UDPAddr), ccfg, 0)
+			if err := cli.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			s.keys.gate.mu.Lock()
+			s.keys.gate.credit, s.keys.gate.at = -time.Hour, time.Now()
+			s.keys.gate.mu.Unlock()
+			d := cli.dialServer(0)
+			if d.err != nil {
+				t.Fatalf("every key's trial held back: the client's next session, from another port, was not made: %v", d.err)
+			}
+			d.tun.Close()
+		})
 	}
 }
 

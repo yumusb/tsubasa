@@ -7,7 +7,7 @@ import (
 	"net"
 	"time"
 
-	"github.com/AFK-in-RL/tsubasa/nat"
+	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/tun"
 )
 
@@ -19,7 +19,7 @@ import (
 type tunApp struct {
 	dev *tun.Device
 	buf []byte
-	v6  *v6Sink // non-nil: IPv6 is refused here, not tunnelled (Config.BlockIPv6)
+	v6  *tun.Refuser6 // non-nil: IPv6 is refused here, not tunnelled (Config.BlockIPv6)
 }
 
 func (t *tunApp) ReadPacket() ([]byte, error) {
@@ -36,7 +36,7 @@ func (t *tunApp) ReadPacket() ([]byte, error) {
 			return nil, err
 		}
 		if t.v6 != nil && n > 0 && t.buf[0]>>4 == 6 {
-			if reply := t.v6.refuse(t.buf[:n], time.Now()); reply != nil {
+			if reply := t.v6.Refuse(t.buf[:n], time.Now()); reply != nil {
 				_, _ = t.dev.Write(reply)
 			}
 			continue // the deadline set above still bounds the wait
@@ -45,49 +45,26 @@ func (t *tunApp) ReadPacket() ([]byte, error) {
 	}
 }
 
+// WakeRead ends the wait of a ReadPacket under way.
+func (t *tunApp) WakeRead() { _ = t.dev.SetReadDeadline(time.Now()) }
+
+// TunPacketIO is dev as a client's application side, as cfg has it: its
+// Router sees every packet, and with BlockIPv6 its IPv6 is refused there.
+func TunPacketIO(dev *tun.Device, cfg Config) PacketIO {
+	app := newTunApp(dev, cfg)
+	if cfg.Router != nil {
+		return &routedApp{inner: app, r: cfg.Router}
+	}
+	return app
+}
+
 // newTunApp is the TUN application side for cfg.
 func newTunApp(dev *tun.Device, cfg Config) *tunApp {
 	t := &tunApp{dev: dev}
 	if cfg.BlockIPv6 {
-		t.v6 = &v6Sink{}
+		t.v6 = &tun.Refuser6{}
 	}
 	return t
-}
-
-// v6Sink refuses the IPv6 packets a TUN hands over: each is dropped and answered,
-// so that its sender fails at once and falls back to IPv4. A TCP segment is
-// answered with a reset, which refuses a connection on every stack; anything else
-// with an ICMPv6 "no route". (The ICMPv6 error alone is not enough for TCP:
-// Linux fails a connect on it, Windows keeps retrying -- over ten seconds, in a
-// run of yamabiko there.) The ICMPv6 errors are rate-limited, as a router's are
-// (RFC 4443 section 2.4(f)): a burst of 64, refilled at 64 a second. Resets are
-// not: there is one per segment the host itself sent, and no more.
-type v6Sink struct {
-	tokens float64
-	last   time.Time
-}
-
-const v6SinkBurst = 64
-
-// refuse returns what to write back for pkt: a TCP reset, an ICMPv6 error, or nil
-// when none is due (see nat.Reset6, nat.Unreachable6) or the errors' rate limit
-// is spent.
-func (s *v6Sink) refuse(pkt []byte, now time.Time) []byte {
-	if rst := nat.Reset6(pkt); rst != nil {
-		return rst
-	}
-	if s.last.IsZero() {
-		s.tokens = v6SinkBurst
-	} else if s.tokens += v6SinkBurst * now.Sub(s.last).Seconds(); s.tokens > v6SinkBurst {
-		s.tokens = v6SinkBurst
-	}
-	s.last = now
-	reply := nat.Unreachable6(pkt)
-	if reply == nil || s.tokens < 1 {
-		return nil
-	}
-	s.tokens--
-	return reply
 }
 
 func (t *tunApp) WritePacket(pkt []byte) error { _, err := t.dev.Write(pkt); return err }
@@ -129,11 +106,7 @@ func (a *routedApp) Close() error { return a.inner.Close() }
 // NewTunClientVia is NewTunClient for a client that reaches its server through
 // a chain of relays which carries its session (NewCarriedClientVia).
 func NewTunClientVia(dev *tun.Device, relays []*net.UDPAddr, hop, cfg Config, keepalive time.Duration) *Client {
-	var app appPort = newTunApp(dev, cfg)
-	if cfg.Router != nil {
-		app = &routedApp{inner: app.(*tunApp), r: cfg.Router}
-	}
-	return NewCarriedClientVia(app, relays, hop, cfg, keepalive)
+	return NewCarriedClientVia(TunPacketIO(dev, cfg), relays, hop, cfg, keepalive)
 }
 
 // NewTunClient is a VPN-mode client: it reads/writes IP packets on dev (instead
@@ -141,11 +114,7 @@ func NewTunClientVia(dev *tun.Device, relays []*net.UDPAddr, hop, cfg Config, ke
 // calibration, FEC, CC, multi-route failover and the scorecard are all identical
 // to NewClient -- only the application side differs.
 func NewTunClient(dev *tun.Device, servers []*net.UDPAddr, cfg Config, keepalive time.Duration) *Client {
-	var app appPort = newTunApp(dev, cfg)
-	if cfg.Router != nil {
-		app = &routedApp{inner: app.(*tunApp), r: cfg.Router}
-	}
-	return &Client{app: app, servers: cloneServers(servers), cfg: cfg, keepalive: keepalive, obf: cfg.newObf()}
+	return &Client{app: TunPacketIO(dev, cfg), servers: cloneServers(servers), cfg: cfg, keepalive: keepalive, obf: cfg.newObf(), silence: make(chan *link.Link, 1)}
 }
 
 // tunUpstream is the VPN-mode server upstream (an upConn): decoded client IP

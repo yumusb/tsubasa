@@ -28,14 +28,14 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("relay config: invalid transport %q", c.Transport)
 	}
-	if c.Idle < 0 || c.Report < 0 || c.Failover < 0 || c.Autotune < 0 || c.ReorderHold < 0 {
+	if c.Idle < 0 || c.Report < 0 || c.Autotune < 0 || c.ReorderHold < 0 {
 		return fmt.Errorf("relay config: durations must not be negative")
 	}
 	if c.Workers < 0 || c.Workers > 1024 {
 		return fmt.Errorf("relay config: workers %d out of range 0..1024", c.Workers)
 	}
-	if c.ReorderDepth < 0 {
-		return fmt.Errorf("relay config: reorder depth must not be negative")
+	if c.ReorderDepth < 0 || c.ReorderDepth > 1<<16 {
+		return fmt.Errorf("relay config: reorder depth %d out of range 0..65536", c.ReorderDepth)
 	}
 	if c.Paths < 0 || c.Paths > crypto.MaxPaths {
 		return fmt.Errorf("relay config: paths %d out of range 1..%d", c.Paths, crypto.MaxPaths)
@@ -65,9 +65,6 @@ func (c Config) Validate() error {
 		}
 	default:
 		return fmt.Errorf("relay config: invalid look %q", c.Look)
-	}
-	if c.CCCompete && !c.CC {
-		return fmt.Errorf("relay config: competitive CC requires CC enabled")
 	}
 	if err := c.FEC.validate(); err != nil {
 		return err

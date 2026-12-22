@@ -7,8 +7,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"log"
 	"math/rand"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -19,6 +21,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/internal/calib"
 	"github.com/AFK-in-RL/tsubasa/internal/obfs"
+	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 )
 
@@ -130,6 +133,13 @@ func (tp *sizeTap) record(n int) {
 	tp.mu.Lock()
 	tp.sizes = append(tp.sizes, n)
 	tp.mu.Unlock()
+}
+
+// saw says whether a datagram of n bytes has passed.
+func (tp *sizeTap) saw(n int) bool {
+	tp.mu.Lock()
+	defer tp.mu.Unlock()
+	return slices.Contains(tp.sizes, n)
 }
 
 func (tp *sizeTap) run(ctx context.Context) {
@@ -375,7 +385,8 @@ func TestWireSizesDodgeWindow(t *testing.T) {
 	}
 	defer app.Close()
 
-	for _, n := range []int{400, 8000} { // 400 -> in-window, padded up to 533; 8000 -> split
+	echo := func(n int) {
+		t.Helper()
 		msg := bytes.Repeat([]byte{byte(n)}, n)
 		if _, err := app.Write(msg); err != nil {
 			t.Fatal(err)
@@ -390,6 +401,14 @@ func TestWireSizesDodgeWindow(t *testing.T) {
 			t.Fatalf("n=%d echo mismatch", n)
 		}
 	}
+	// 400 -> in the window, padded up to 533. What an end has to say of
+	// itself rides behind its packets until the other has acknowledged it,
+	// and makes the first of them longer when the application is quicker
+	// than that: so the datagram is sent again until one goes by itself.
+	for try := 0; try < 5 && !tap.saw(533); try++ {
+		echo(400)
+	}
+	echo(8000)                         // split
 	time.Sleep(100 * time.Millisecond) // let trailing datagrams flush through the tap
 
 	tap.mu.Lock()
@@ -410,7 +429,7 @@ func TestWireSizesDodgeWindow(t *testing.T) {
 		}
 	}
 	if !saw533 {
-		t.Fatalf("expected a 533-byte datagram (500 B payload padded up); sizes=%v", tap.sizes)
+		t.Fatalf("expected a 533-byte datagram (a 400 B payload padded up) in five sendings; sizes=%v", tap.sizes)
 	}
 	t.Logf("observed %d wire datagrams, all outside [%d,%d]; sizes=%v",
 		len(tap.sizes), cfg.Win.Lo, cfg.Win.Hi, tap.sizes)
@@ -675,13 +694,12 @@ func TestMultiRouteFailover(t *testing.T) {
 	defer cancel()
 
 	cfg := Config{
-		PSK:      crypto.DerivePSK("multi-route failover test pre-shared key, long"),
-		Win:      sizing.Window{Lo: 312, Hi: 532},
-		MaxWire:  1452,
-		Policy:   sizing.Auto,
-		Idle:     30 * time.Second,
-		Measure:  true,
-		Failover: 1500 * time.Millisecond,
+		PSK:     crypto.DerivePSK("multi-route failover test pre-shared key, long"),
+		Win:     sizing.Window{Lo: 312, Hi: 532},
+		MaxWire: 1452,
+		Policy:  sizing.Auto,
+		Idle:    30 * time.Second,
+		Measure: true,
 	}
 
 	upstream := startEcho(ctx, t)
@@ -753,6 +771,247 @@ func TestMultiRouteFailover(t *testing.T) {
 	if idx != 1 {
 		t.Fatalf("expected failover to server index 1, got %d", idx)
 	}
+}
+
+// A line that carries nothing for a second, to either server, is found
+// silent, and both servers are asked for a session. When it carries again
+// they both answer, and so does the silent session: the client stays with
+// it, and with its server, whose exit the application's connections use.
+func TestAMomentsSilenceKeepsTheSessionAndTheServer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := Config{
+		PSK:     crypto.DerivePSK("a moment's silence test pre-shared key, long"),
+		MaxWire: 1452, Policy: sizing.Auto, Idle: 30 * time.Second,
+	}
+	upstream := startEcho(ctx, t)
+	var mute atomic.Bool
+	var servers []*net.UDPAddr
+	for range 2 {
+		srv := udpListen(t)
+		defer srv.Close()
+		go NewServer(srv, upstream, cfg).Run(ctx)
+		servers = append(servers, muteTap(ctx, t, srv.LocalAddr().(*net.UDPAddr), &mute, 0))
+	}
+	localConn := udpListen(t)
+	defer localConn.Close()
+	said := &syncBuffer{}
+	cfg.Logger = log.New(said, "", 0)
+	cli := NewMultiClient(localConn, servers, cfg, 0)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	app, err := net.DialUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, localConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	var echoes atomic.Int64
+	go func() {
+		for ctx.Err() == nil {
+			_, _ = app.Write([]byte("ping"))
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	go func() {
+		b := make([]byte, maxDatagram)
+		for ctx.Err() == nil {
+			_ = app.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			if _, err := app.Read(b); err == nil {
+				echoes.Add(1)
+			}
+		}
+	}()
+	time.Sleep(800 * time.Millisecond)
+	cli.mu.Lock()
+	before := cli.link
+	cli.mu.Unlock()
+	if echoes.Load() == 0 || before == nil {
+		t.Fatal("nothing echoed before the line went quiet")
+	}
+	mute.Store(true)
+	time.Sleep(time.Second)
+	mute.Store(false)
+	time.Sleep(2 * time.Second)
+	n := echoes.Load()
+	time.Sleep(500 * time.Millisecond)
+	cli.mu.Lock()
+	after, idx := cli.link, cli.serverIdx
+	cli.mu.Unlock()
+	if !strings.Contains(said.String(), "silent") {
+		t.Fatalf("the line carried nothing for a second and the session was not found silent:\n%s", said)
+	}
+	if echoes.Load() == n || idx != 0 || after != before {
+		t.Fatalf("after the line carried again: echoes going on %v, server %d (want 0), the same session %v\n%s",
+			echoes.Load() > n, idx, after == before, said)
+	}
+}
+
+// A server started again knows no session: the client's goes silent, and
+// both servers are asked for a new one. The one started again is further
+// away and answers later than the other, but within as long as making a
+// session with it took before: the sending client stays with it.
+func TestASendingClientStaysWithItsServerStartedAgain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := Config{
+		PSK:     crypto.DerivePSK("a server started again test pre-shared key, long"),
+		MaxWire: 1452, Policy: sizing.Auto, Idle: 30 * time.Second,
+	}
+	upstream := startEcho(ctx, t)
+	first, stop := context.WithCancel(ctx)
+	srv1, srv2 := udpListen(t), udpListen(t)
+	defer srv1.Close()
+	defer srv2.Close()
+	go NewServer(srv1, upstream, cfg).Run(first)
+	go NewServer(srv2, upstream, cfg).Run(ctx)
+	localConn := udpListen(t)
+	defer localConn.Close()
+	said := &syncBuffer{}
+	cfg.Logger = log.New(said, "", 0)
+	var never atomic.Bool
+	far := muteTap(ctx, t, srv1.LocalAddr().(*net.UDPAddr), &never, 40*time.Millisecond)
+	cli := NewMultiClient(localConn, []*net.UDPAddr{far, srv2.LocalAddr().(*net.UDPAddr)}, cfg, 0)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	app, err := net.DialUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, localConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	var echoes atomic.Int64
+	go func() {
+		for ctx.Err() == nil {
+			_, _ = app.Write([]byte("ping"))
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	go func() {
+		b := make([]byte, maxDatagram)
+		for ctx.Err() == nil {
+			_ = app.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			if _, err := app.Read(b); err == nil {
+				echoes.Add(1)
+			}
+		}
+	}()
+	time.Sleep(800 * time.Millisecond)
+	cli.mu.Lock()
+	before := cli.link
+	cli.mu.Unlock()
+	if echoes.Load() == 0 || before == nil {
+		t.Fatal("nothing echoed before the server was started again")
+	}
+	stop()
+	go NewServer(srv1, upstream, cfg).Run(ctx) // on the same port, knowing no session
+	time.Sleep(2500 * time.Millisecond)
+	n := echoes.Load()
+	time.Sleep(500 * time.Millisecond)
+	cli.mu.Lock()
+	after, idx := cli.link, cli.serverIdx
+	cli.mu.Unlock()
+	if !strings.Contains(said.String(), "silent") || after == before {
+		t.Fatalf("the server knows the session no more, and the client did not find it silent and make another:\n%s", said)
+	}
+	if echoes.Load() == n || idx != 0 {
+		t.Fatalf("after the server was started again: echoes going on %v, server %d (want 0)\n%s", echoes.Load() > n, idx, said)
+	}
+}
+
+// A session found silent is asked again once a new one shows the way
+// carries: it answers within an answer's time, not at its next keepalive.
+func TestASilentSessionIsAskedAgainWhenTheWayCarries(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := Config{
+		PSK:     crypto.DerivePSK("asked again test pre-shared key, long enough"),
+		MaxWire: 1452, Policy: sizing.Auto, Idle: 30 * time.Second,
+	}
+	srv := udpListen(t)
+	defer srv.Close()
+	go NewServer(srv, startEcho(ctx, t), cfg).Run(ctx)
+	var mute atomic.Bool
+	local := udpListen(t)
+	defer local.Close()
+	cli := NewClient(local, muteTap(ctx, t, srv.LocalAddr().(*net.UDPAddr), &mute, 0), cfg, 400*time.Millisecond)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); !keepaliveAnswered(cli); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the server answered no keepalive in 5 s")
+		}
+	}
+	cli.mu.Lock()
+	l, tun := cli.link, cli.tun
+	cli.mu.Unlock()
+	mute.Store(true)
+	for end := time.Now().Add(5 * time.Second); !l.Silent(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the session was not found silent in 5 s of a mute line")
+		}
+	}
+	mute.Store(false)
+	if !cli.answeredAgain(l, tun) {
+		t.Fatalf("the way carries again, and the silent session did not answer within %v", l.AnswerTime())
+	}
+}
+
+// muteTap is a way to server, as a NAT gives each client socket a port of
+// its own, that carries nothing either way while mute is set, and delay late
+// each way.
+func muteTap(ctx context.Context, t *testing.T, server *net.UDPAddr, mute *atomic.Bool, delay time.Duration) *net.UDPAddr {
+	wire := udpListen(t)
+	var mu sync.Mutex
+	ups := map[string]*net.UDPConn{}
+	go func() {
+		<-ctx.Done()
+		wire.Close()
+		mu.Lock()
+		for _, up := range ups {
+			up.Close()
+		}
+		mu.Unlock()
+	}()
+	go func() {
+		buf := make([]byte, maxDatagram)
+		for {
+			n, from, err := wire.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if mute.Load() {
+				continue
+			}
+			mu.Lock()
+			up := ups[from.String()]
+			if up == nil {
+				if up, err = net.DialUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, server); err != nil {
+					mu.Unlock()
+					continue
+				}
+				ups[from.String()] = up
+				go func(client *net.UDPAddr) {
+					b := make([]byte, maxDatagram)
+					for {
+						n, err := up.Read(b)
+						if err != nil {
+							return
+						}
+						if !mute.Load() {
+							pkt := append([]byte(nil), b[:n]...)
+							time.AfterFunc(delay, func() { _, _ = wire.WriteToUDP(pkt, client) })
+						}
+					}
+				}(from)
+			}
+			mu.Unlock()
+			pkt := append([]byte(nil), buf[:n]...)
+			time.AfterFunc(delay, func() { _, _ = up.Write(pkt) })
+		}
+	}()
+	return wire.LocalAddr().(*net.UDPAddr)
 }
 
 // taggedEcho is like startEcho but prefixes every reply with tag, so a test can
@@ -966,34 +1225,20 @@ func TestPacketClientOwnsConfiguredObfuscator(t *testing.T) {
 	}
 }
 
-func TestFakeTCPSwitchRollsBackOnHandshakeFailure(t *testing.T) {
-	c := &Client{}
-	want := errors.New("handshake failed")
-	if c.tryFakeTCPSwitch(func() error { return want }) {
-		t.Fatal("failed fake-TCP handshake reported success")
-	}
-	if c.useFakeTCP.Load() {
-		t.Fatal("failed fake-TCP handshake permanently changed reconnect transport")
-	}
-	if !c.tryFakeTCPSwitch(func() error { return nil }) || !c.useFakeTCP.Load() {
-		t.Fatal("successful fake-TCP handshake did not commit transport")
-	}
-}
-
 // TestSweepConfigsPicksBest checks the autotuner's selection core: it applies
 // every config and keeps the highest-scoring one, and applies nothing once the
 // context is cancelled.
 func TestSweepConfigsPicksBest(t *testing.T) {
-	configs := []tuneCfg{{delta: 0.5}, {delta: 0.25}, {delta: 0.1}}
-	scores := map[float64]int{0.5: 70, 0.25: 92, 0.1: 60}
-	var applied []float64
-	var cur float64
-	apply := func(c tuneCfg) { applied = append(applied, c.delta); cur = c.delta }
+	configs := []tuneCfg{{obfsMode: obfs.ModePlain}, {obfsMode: obfs.ModeTLS}, {obfsMode: obfs.ModePlain}}
+	scores := []int{70, 92, 60}
+	var applied []int
+	var cur int
+	apply := func(c tuneCfg) { cur = len(applied); applied = append(applied, cur) }
 	score := func() int { return scores[cur] }
 
 	best, s := sweepConfigs(context.Background(), configs, apply, score)
-	if best.delta != 0.25 || s != 92 {
-		t.Fatalf("chose delta=%.2f score=%d, want 0.25/92", best.delta, s)
+	if best.obfsMode != obfs.ModeTLS || s != 92 {
+		t.Fatalf("chose %v score=%d, want the second, tls, at 92", best.obfsMode, s)
 	}
 	if len(applied) != 3 {
 		t.Fatalf("applied %d configs, want 3", len(applied))
@@ -1205,7 +1450,6 @@ func TestUnifiedChainFECReport(t *testing.T) {
 	srv1 := udpListen(t) // middle -> tapB -> landing
 	defer srv1.Close()
 	m := NewMiddle(srv1, tapB.LocalAddr().(*net.UDPAddr), base, base)
-	m.SetStatusInterval(200 * time.Millisecond)
 	go m.Run(ctx)
 
 	localConn := udpListen(t) // client -> node1 (clean, direct)
@@ -1247,7 +1491,7 @@ func TestUnifiedChainFECReport(t *testing.T) {
 	}
 
 	survival := float64(len(seen)) / N
-	hops := cli.Hops()
+	hops := hopsSeen(cli, 2, 3*time.Second)
 	t.Logf("chain survival %.1f%% of %d through a 10%%-loss far segment; %d hops seen", survival*100, N, len(hops))
 	for i, h := range hops {
 		t.Logf("  hop%d minRTT %v loss %.2f%% bw %.0f B/s", i+1, h.MinRTT.Round(time.Millisecond), h.Loss*100, h.BtlBw)
@@ -1424,9 +1668,14 @@ func TestScorecardEmitted(t *testing.T) {
 	if len(cards) == 0 {
 		t.Fatal("no scorecard emitted")
 	}
-	last := cards[len(cards)-1]
+	last := cards[len(cards)-1] // one a second, as often as it samples: a window may hold no sample
+	for i := len(cards) - 1; i >= 0 && strings.Contains(last, "nothing sampled"); i-- {
+		last = cards[i]
+	}
 	t.Logf("scorecard:%s", last)
-	for _, want := range []string{"SCORE", "minRTT", "bandwidth", "loss"} {
+	// 200 bytes every 10 ms over a path that takes far more: what it carried
+	// is all the card can say of its rate.
+	for _, want := range []string{"SCORE", "path 0*", "at least", "lost before repair", "available"} {
 		if !strings.Contains(last, want) {
 			t.Fatalf("scorecard missing %q", want)
 		}
@@ -1488,9 +1737,20 @@ func (tp *bottleneckTap) run(ctx context.Context) {
 	}
 }
 
+// hopsSeen looks at a client's chain until it shows n hops, as a panel does
+// that somebody watches: each look asks the relay for the next, and a relay
+// asks the one beyond it when it is asked itself.
+func hopsSeen(cli *Client, n int, within time.Duration) []link.HopStatus {
+	for end := time.Now().Add(within); ; time.Sleep(50 * time.Millisecond) {
+		if hops := cli.Hops(); len(hops) >= n || time.Now().After(end) {
+			return hops
+		}
+	}
+}
+
 // TestCCBoundsBufferbloat: over-sending a queuing bottleneck bufferbloats the
-// path; the Copa pacer should keep RTT bounded near the propagation delay, while
-// the un-paced sender lets the queue (and RTT) balloon.
+// path; under -cc the path's rate keeps RTT bounded near the propagation
+// delay, while the un-paced sender lets the queue (and RTT) balloon.
 func TestCCBoundsBufferbloat(t *testing.T) {
 	measure := func(ccOn bool) time.Duration {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1536,11 +1796,21 @@ func TestCCBoundsBufferbloat(t *testing.T) {
 		}()
 		time.Sleep(3 * time.Second)
 		var samples []time.Duration
-		for deadline := time.Now().Add(1 * time.Second); time.Now().Before(deadline); {
-			if rtt := cli.Stats().LastRTT; rtt > 0 {
+		less := 0 // looks at which the sender was taken to send less than the path carries
+		for k := 0; k < 40; k++ {
+			if rtt := cli.Stats().LastRTT; k%4 == 0 && rtt > 0 {
 				samples = append(samples, rtt)
 			}
-			time.Sleep(100 * time.Millisecond)
+			if v := cli.currentLink().Steady().View(); ccOn && v.LimitedUntil != 0 {
+				less++
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		// The rate holds the sender's datagrams back: that shows it has more
+		// than the path takes, with no queue left to show it. Taken for a
+		// sender with less, it was let fill the queue to show it instead.
+		if less > 2 {
+			t.Errorf("a sender offering several times the path's rate was taken to send less than the path carries at %d of 40 looks", less)
 		}
 		if len(samples) == 0 {
 			return cli.Stats().LastRTT
@@ -1592,13 +1862,11 @@ func TestLinkAwareChain(t *testing.T) {
 	srv2 := udpListen(t) // middle -> tapC -> node3
 	defer srv2.Close()
 	m2 := NewMiddle(srv2, delayTo(srv3, 40*time.Millisecond), base, base)
-	m2.SetStatusInterval(200 * time.Millisecond)
 	go m2.Run(ctx)
 
 	srv1 := udpListen(t) // middle -> tapB -> node2
 	defer srv1.Close()
 	m1 := NewMiddle(srv1, delayTo(srv2, 25*time.Millisecond), base, base)
-	m1.SetStatusInterval(200 * time.Millisecond)
 	go m1.Run(ctx)
 
 	localConn := udpListen(t) // client -> tapA -> node1
@@ -1652,7 +1920,7 @@ func TestLinkAwareChain(t *testing.T) {
 	}()
 	time.Sleep(2500 * time.Millisecond)
 
-	hops := cli.Hops()
+	hops := hopsSeen(cli, 3, 5*time.Second)
 	if len(hops) != 3 {
 		t.Fatalf("want 3 hops, got %d: %+v", len(hops), hops)
 	}
@@ -1683,4 +1951,35 @@ func TestLinkAwareChain(t *testing.T) {
 	if hops[2].MinRTT < 60*time.Millisecond || hops[2].MinRTT > 140*time.Millisecond {
 		t.Fatalf("hop3 RTT %v outside ~80ms band", hops[2].MinRTT)
 	}
+}
+
+// syncBuffer is a bytes.Buffer safe to log into from several goroutines.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (w *syncBuffer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+func (w *syncBuffer) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.String()
+}
+
+// keepaliveAnswered says whether c's session has been answered: a report of
+// what it sent has come, and no question waits.
+func keepaliveAnswered(c *Client) bool {
+	c.mu.Lock()
+	l := c.link
+	c.mu.Unlock()
+	if l == nil {
+		return false
+	}
+	st := l.Paths()
+	return len(st) > 0 && st[0].MinRTT > 0 && st[0].Asked == 0
 }

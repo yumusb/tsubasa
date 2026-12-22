@@ -29,7 +29,7 @@ func newPath() *path {
 
 // send sends packet ctr of the given size at time at.
 func (p *path) send(ctr uint64, size int, at time.Duration) {
-	p.e.OnSend(ctr, size, p.base.Add(at))
+	p.e.OnSend(ctr, size, p.base.Add(at), false)
 	p.sentAt[ctr], p.size[ctr] = at, size
 	p.number++
 }
@@ -55,33 +55,56 @@ func TestEstimatorRTTAndBandwidth(t *testing.T) {
 	p := newPath()
 	p.send(1, 1000, 0)
 	p.send(2, 1000, 10*msec)
-	p.ack(1, 25*msec, 0, 25*msec) // RTT 50 ms; the first report: no rate yet
+	p.ack(1, 25*msec, 0, 25*msec) // RTT 50 ms
 	if p.e.MinRTT() != 50*msec {
 		t.Fatalf("minRTT = %v, want 50ms", p.e.MinRTT())
 	}
-	p.ack(2, 25*msec, 0, 25*msec) // 1000 B more, 10 ms later by the receiver's clock
-	if p.e.BtlBw() != 100000 {
-		t.Fatalf("btlBw = %v, want 100000", p.e.BtlBw())
-	}
-
-	// A faster, lower-RTT sample raises BtlBw and lowers MinRTT.
 	p.send(3, 1000, 20*msec)
-	p.ack(3, 20*msec, 0, 25*msec) // arrives at 40 ms: 1000 B in 5 ms; RTT 45 ms
+	p.ack(3, 20*msec, 0, 25*msec, 2) // RTT 45 ms
 	if p.e.MinRTT() != 45*msec {
 		t.Fatalf("minRTT = %v, want 45ms", p.e.MinRTT())
 	}
-	if p.e.BtlBw() != 200000 {
-		t.Fatalf("btlBw = %v, want 200000", p.e.BtlBw())
-	}
-
-	// A later slow sample must not lower BtlBw or raise MinRTT within the window.
+	// A later slow sample must not raise MinRTT within the window.
 	p.send(4, 100, 100*msec)
 	p.ack(4, 100*msec, 0, 100*msec)
-	if p.e.MinRTT() != 45*msec || p.e.BtlBw() != 200000 {
-		t.Fatalf("minRTT %v, btlBw %v: want still 45ms and 200000", p.e.MinRTT(), p.e.BtlBw())
+	if p.e.MinRTT() != 45*msec {
+		t.Fatalf("minRTT %v: want still 45ms", p.e.MinRTT())
 	}
-	if got := p.e.BDP(); got < 8999 || got > 9001 {
-		t.Fatalf("BDP = %v, want ~9000", got)
+}
+
+// flow sends a packet of size every gap from start for n packets, each
+// reported out after it went and back(i) after that, packets and reports in
+// the order they would come in time. The reports come back in order.
+func (p *path) flow(first uint64, n int, size int, start, gap, out time.Duration, back func(i int) time.Duration) {
+	next := 0 // the next packet to report
+	for i := 0; i < n; i++ {
+		at := start + time.Duration(i)*gap
+		for ; next < i && start+time.Duration(next)*gap+out+back(next) <= at; next++ {
+			p.ack(first+uint64(next), out, 0, back(next))
+		}
+		p.send(first+uint64(i), size, at)
+	}
+	for ; next < n; next++ {
+		p.ack(first+uint64(next), out, 0, back(next))
+	}
+}
+
+// The rate is what the receiver took by its own clock since the report a
+// packet was sent after. How long each report took to come back does not
+// enter into it: on a way back that grows slower all the while -- the other
+// direction filling its queue -- every report comes later than the one
+// before it by more than the packets did, and a rate read on this end's
+// clock is a tenth too low for as long as that lasts.
+func TestTheRateIsByTheReceiversClock(t *testing.T) {
+	for name, back := range map[string]func(int) time.Duration{
+		"steady":  func(int) time.Duration { return 25 * msec },
+		"slowing": func(i int) time.Duration { return 25*msec + time.Duration(i)*msec },
+	} {
+		p := newPath()
+		p.flow(1, 400, 1000, 0, 10*msec, 25*msec, back) // 100 kB/s for four seconds
+		if got := p.e.BtlBw(); got < 99000 || got > 101000 {
+			t.Errorf("way back %s: rate %.0f B/s; the receiver took 100000", name, got)
+		}
 	}
 }
 
@@ -132,8 +155,8 @@ func TestEstimatorQueueIsTheWayOutOnly(t *testing.T) {
 			t.Fatalf("50 ms more on the way out: queue %v", s.Queue)
 		}
 	}
-	if q := p.e.Queue(); q != 50*msec {
-		t.Fatalf("Queue() = %v", q)
+	if q := p.e.View().Queue; q != 50*msec {
+		t.Fatalf("the view's queue = %v", q)
 	}
 }
 
@@ -167,52 +190,31 @@ func TestEstimatorQueueBaselineFollowsTheRoute(t *testing.T) {
 	}
 }
 
-// The delivery rate is bytes over the receiver's time between two reports.
-// How long each report took to come back does not enter into it.
-func TestEstimatorRateIsByTheReceiversClock(t *testing.T) {
-	p := newPath()
-	for i := uint64(1); i <= 3; i++ {
-		p.send(i, 1000, time.Duration(i)*10*msec)
-	}
-	p.ack(1, 20*msec, 0, 20*msec)
-	p.ack(2, 20*msec, 0, 21*msec) // the receiver saw them 10 ms apart; the reports arrive 11 ms apart
-	if p.e.BtlBw() != 100000 {
-		t.Fatalf("btlBw = %v, want 100000", p.e.BtlBw())
-	}
-	p.ack(3, 15*msec, 2*msec, 200*msec) // arrives 5 ms after the second; its report is held, then takes 200 ms
-	if bw := p.e.BtlBw(); bw != 200000 {
-		t.Fatalf("btlBw = %v after a report that was held and came back slowly; the receiver took 1000 B in 5 ms", bw)
-	}
-}
-
 // Two reports can swap places on the path. The one that arrives second then
 // reports fewer bytes than are already known: it must leave rate and loss alone
 // (the counts are unsigned, so their difference is not a small negative
-// number), and the next report in order must still be measured from the last
-// one in order. Its round trip is as good as any other.
+// number). Its round trip is as good as any other.
 func TestEstimatorTakesNoRateFromAnOvertakenAck(t *testing.T) {
 	p := newPath()
-	p.send(1, 1000, 0)
-	p.send(2, 1000, 10*msec)
-	p.send(3, 1000, 20*msec)
-	p.send(4, 2000, 30*msec)
-	p.ack(1, 25*msec, 0, 25*msec)
-	p.ack(3, 25*msec, 0, 25*msec, 2) // 2 and 3 have arrived: 2000 B in 20 ms = 100000 B/s
-	if p.e.BtlBw() != 100000 {
-		t.Fatalf("btlBw = %v, want 100000", p.e.BtlBw())
+	p.flow(1, 100, 1000, 0, 10*msec, 25*msec, func(int) time.Duration { return 25 * msec })
+	before := p.e.BtlBw()
+	if before < 99000 || before > 101000 {
+		t.Fatalf("rate %.0f B/s; the flow is 100000", before)
 	}
-	// The report sent when 2 arrived, overtaken by the one for 3.
-	s := p.e.OnAck(Ack{Ctr: 2, Number: 2, Packets: 2, Bytes: 2000, RecvAt: 35*msec + receiverClockAhead},
-		p.base.Add(70*msec+5*time.Microsecond))
-	if want := 60*msec + 5*time.Microsecond; s.RTT != want {
+	p.send(101, 1000, 1000*msec)
+	p.send(102, 1000, 1010*msec)
+	p.ack(102, 25*msec, 0, 25*msec, 101)
+	// The report sent when 101 arrived, overtaken by the one for 102.
+	s := p.e.OnAck(Ack{Ctr: 101, Number: 101, Packets: 101, Bytes: 101000, RecvAt: 1025*msec + receiverClockAhead},
+		p.base.Add(1070*msec+5*time.Microsecond))
+	if want := 70*msec + 5*time.Microsecond; s.RTT != want {
 		t.Fatalf("the overtaken report's round trip = %v, want %v", s.RTT, want)
 	}
-	if p.e.BtlBw() != 100000 {
-		t.Fatalf("btlBw = %v after an overtaken report, want still 100000", p.e.BtlBw())
+	if got := p.e.BtlBw(); got != before {
+		t.Fatalf("rate %.0f B/s after an overtaken report, %.0f before it", got, before)
 	}
-	p.ack(4, 25*msec, 0, 25*msec) // 2000 B in the 10 ms since 3 arrived = 200000 B/s
-	if p.e.BtlBw() != 200000 {
-		t.Fatalf("btlBw = %v, want 200000 (measured from the last report in order)", p.e.BtlBw())
+	if v := p.e.View(); v.Delivered != 102000 || v.Fated != 102 || v.Lost != 0 {
+		t.Fatalf("after an overtaken report: %d bytes delivered, %d packets judged, %d lost; want 102000, 102, 0", v.Delivered, v.Fated, v.Lost)
 	}
 }
 
@@ -249,7 +251,7 @@ func TestEstimatorLossFollowsThePath(t *testing.T) {
 
 func TestEstimatorUnknownBeforeFeedback(t *testing.T) {
 	e := New()
-	if e.MinRTT() != 0 || e.BtlBw() != 0 || e.BDP() != 0 {
+	if e.MinRTT() != 0 || e.BtlBw() != 0 {
 		t.Fatal("expected zero estimates before any feedback")
 	}
 	// A report for a counter never recorded must not panic or invent a round trip.
@@ -300,6 +302,30 @@ func TestEstimatorSkipsAnOutage(t *testing.T) {
 	}
 }
 
+// A sender its window holds forgets no send still on its way, however many
+// they are: the report of the first of them measures its round trip. (With
+// sendRing of them at the most, the report of a packet further behind
+// measured nothing and passed nothing, and the window stayed shut.)
+func TestASenderItsWindowHoldsForgetsNoSendOnItsWay(t *testing.T) {
+	p := newPath()
+	r := p.e.rate
+	r.bw.update(r.round, 60e6)
+	r.minRTT, r.pathSampled = time.Second, true // a window of a hundred megabytes and more
+	const sends = 3 * sendRing
+	for c := uint64(1); c <= sends; c++ {
+		p.send(c, 1000, time.Duration(c)*msec/100)
+	}
+	if si := p.e.sentAt(1); si == nil || p.e.tagOf(si.tag) == nil {
+		t.Fatalf("the first of %d packets on their way, within the window: its send, or what it was sent under, is forgotten", sends)
+	}
+	if s := p.ack(1, 20*msec, 0, 30*msec); s.RTT != 50*msec {
+		t.Fatalf("the first of them: round trip %v, want 50ms", s.RTT)
+	}
+	if s := p.ack(sends, 20*msec, 0, 30*msec); s.RTT != 50*msec {
+		t.Fatalf("the last of them: round trip %v, want 50ms", s.RTT)
+	}
+}
+
 // A report says how one recent packet fared, and the round trip comes from
 // that packet's send record: kept for every packet up to sendRing-1 behind the
 // newest, whatever was sent since, and for no packet twice.
@@ -342,7 +368,7 @@ func BenchmarkEstimatorOnSend(b *testing.B) {
 	e := New()
 	now := time.Unix(1000, 0)
 	for i := 0; i < b.N; i++ {
-		e.OnSend(uint64(i), 1200, now)
+		e.OnSend(uint64(i), 1200, now, false)
 	}
 }
 

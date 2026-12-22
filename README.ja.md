@@ -43,7 +43,7 @@ tsubasa は再送を待ちません。少し余分に送っておくことで受
 - **他のホストを経由して中継します。** `tsubasa-middle` はセッションを次のホップへ引き継ぎます。各ホップがそれぞれの損失を修復し、クライアントからはすべてのホップの状態が見えます。 VPN クライアントは、中継を通してもサーバーとのセッションをそのまま保てます（`-via`）。その場合、中継は読めないバイト列を運ぶだけで、サーバーはクライアントをそのパスワードで識別し、ストリームは端から端まで通ります。
 - **すべてを暗号化します。** パスワードを Argon2id で混ぜ込んだ X25519、AES-256-GCM、その後に量子コンピュータに耐えるよう設計された鍵交換 ML-KEM-768。どれも Go の標準ライブラリと golang.org/x/crypto のものです。
 - **どのパケットにも固定のバイトを残さないようにできます**（`-obfs`）。あるいは、**Chrome と同じように接続を始める**こともできます（`-look quic`）。UDP では指定したサイトへの HTTP/3 接続として始まり、最初の送信は記録した Chrome 158 の QUIC Initial そのままの形です。TCP ヘッダーの下では Chrome の TLS ClientHello で始まります。探りを入れてくる相手には、サーバーはそのサイトとして応答します。
-- **遅延をもとに送信ペースを調整できます**（`-cc`）。実験的な機能で、既定では無効です。
+- **測った経路のレートに合わせて送信ペースを調整できます**（`-cc`）。実験的な機能で、既定では無効です。
 
 ## はじめかた
 
@@ -69,15 +69,17 @@ TSUBASA_PASSWORD='a long random secret' \
 
 あとはアプリケーションの接続先を `127.0.0.1:15301` にします。WireGuard ならピアの `Endpoint` です。経路が落とすサイズやパケットサイズの上限は、クライアントが自分で見つけます。`-v` を付けるとその様子が見えます。
 
+この二つは UDP のポートを一つ、パケット単位で運び、経路が落とした分を補います。仮想アダプタも特権も要りませんが、ストリームはありません。この上で動くもの（WireGuard や別のトンネル）は、VPN の中の TCP と同じく、再送を自分で続けます。TCP をストリームとして運ぶのは、`-streams` を付けて起動した `tsubasa-tun` サーバーに yamabiko でつないだ場合だけです（後述）。[英語版 README](README.md) の表でこの二つにいちばん近いのは、TCP をパケットのまま運んだ列（`tsubasa-tun`、TCP BBR）で、5 分の 1 が失われる経路では 53.3 Mbit/s、ストリームでは 84.8 Mbit/s です。この二つの上に別のトンネルを重ねた構成は測っていません。
+
 **VPN としてすべてを運ぶ場合。** サーバーがインターネットへの出口になります（Linux、root 権限）。
 
 ```sh
-TSUBASA_PASSWORD='…' tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec
+TSUBASA_PASSWORD='…' tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -streams
 TSUBASA_PASSWORD='…' tsubasa-tun -mode client -tun-addr 10.9.0.2/24 \
     -server server.example:15300 -routes 0.0.0.0/0 -fec
 ```
 
-設定したルート、NAT、フォワーディングは、終了時に元に戻ります。パスワードは `ps` に表示されないよう、`TSUBASA_PASSWORD` から読みます。
+設定したルート、NAT、フォワーディングは、終了時に元に戻ります。パスワードは `ps` に表示されないよう、`TSUBASA_PASSWORD` から読みます。`-streams` は `tsubasa-tun` クライアントには影響しません。同じサーバーに yamabiko でつなぐときに必要になります（次項）。
 
 **[yamabiko](https://github.com/AFK-in-RL/yamabiko/blob/main/README.ja.md) の出口にする場合。** yamabiko は自分のコンピュータで使うクライアントで、トンネルを通す通信と通さない通信を振り分けます。出口側に必要なのはこれだけです（Linux、root 権限）。
 
@@ -85,6 +87,8 @@ TSUBASA_PASSWORD='…' tsubasa-tun -mode client -tun-addr 10.9.0.2/24 \
 TSUBASA_PASSWORD='a long random secret' \
   tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
 ```
+
+`-streams` があると yamabiko の TCP はストリームとして運ばれ、yamabiko は起動時のログにそう書きます（`the exit takes streams`）。`-streams` なしで起動したサーバーでも yamabiko は動きますが、TCP はパケットのまま運ばれ、損失のある経路では遅くなります。それを知らせる表示はほかにありません。
 
 [`deploy/exit.toml.example`](deploy/exit.toml.example) は同じ内容を設定ファイル（`tsubasa-tun -config FILE`）にしたもので、各行に説明があり、対になるクライアント側の `yamabiko.toml` も載せてあります。常時動かすためのユニットは `deploy/systemd/` にあります。
 
@@ -102,6 +106,7 @@ TSUBASA_PASSWORD='a long random secret' \
 
 ## ドキュメント
 
+- **[Setups](docs/setups.md)**（英語）：どのプログラムをどこで動かすか、サーバー側のマシンに必要なもの、つながらないときに見るところ。
 - **[How it works](docs/how-it-works.md)**（英語）：各機能の仕組み、オプション、測定結果。
 - **[PROTOCOL.md](PROTOCOL.md)**（英語）：ワイヤフォーマット。別の実装を書く人向けです。
 - **[THREAT-MODEL.md](THREAT-MODEL.md)**（英語）：何を防ぎ、何を防がないか。
@@ -114,7 +119,7 @@ TSUBASA_PASSWORD='a long random secret' \
 - **作り直されたパケットは遅れて届きます。** 隣のパケットより最大で数百ミリ秒遅れます。リアルタイムの通信では、失われたのと同じになることがあります。
 - **パケットを並べ直すと、損失があるときに時間がかかります。** 失われたパケットの後ろのパケットは、それが遅れているだけの場合に備えて、各端で最大 40 ms 待ちます。誤り訂正なし・損失 20 % の管理された試験では、これで往復時間の中央値が 80 ms から 120 ms になりました。`-fec` を使うと 83 ms でした。誤り訂正なしの単一経路でリアルタイムの UDP を運ぶ場合は、`-reorder=false` で無効にしてください。
 - **難読化は固定のバイトを取り除くだけで、どのプロトコルも模倣しません。**QUIC の外形がまねるのは、ブラウザーの接続の始まり方とパケットの形であり、その後のブラウザーの振る舞いではありません。
-- **`tsubasa-tun` がルーティングするのは IPv4 です**（Linux、Windows、FreeBSD、macOS）。IPv6 も併せて運べますが、動かして確かめたのは Linux、FreeBSD、Windows です。macOS ではアドレスとルートのテストが Mac 上で通っています。yamabiko はトンネルの稼働中、IPv6 を拒否します。設定で指定すれば IPv6 も運びます（動かして確かめたのは Linux と FreeBSD）。TCP ヘッダーの下で送るには Linux と root 権限が必要です。送信ペースの調整（`-cc`）は実験的な機能です。
+- **`tsubasa-tun` がルーティングするのは IPv4 です**（Linux、Windows、FreeBSD、macOS）。IPv6 も併せて運べますが、動かして確かめたのは Linux、FreeBSD、Windows です。macOS ではアドレスとルートのテストが Mac 上で通っています。yamabiko はトンネルの稼働中、IPv6 を拒否します。設定で指定すれば IPv6 も運びます（動かして確かめたのは Linux と FreeBSD）。TCP ヘッダーの下で送るには、Linux では root 権限が、Windows（クライアントのみ）では管理者権限と WinDivert のドライバーが必要です。送信ペースの調整（`-cc`）は実験的な機能です。
 - **macOS のアダプタは新しい機能です。** デバイスとルートは Mac 上で root としてテストしてあり、yamabiko のアダプタモードは Mac 上で端から端まで動かしました。`tsubasa-tun` 自体は Mac ではまだ動かしていません。Mac はクライアントとして使うもので、`-gateway` はありません。
 - **ストリームを使うのは yamabiko です。** クライアントとしての `tsubasa-tun` は使いません。運ぶのは TCP だけで、UDP は誤り訂正で守られるパケットのままです。
 

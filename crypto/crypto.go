@@ -80,9 +80,14 @@ const (
 // still does; two ends settle on the highest both speak. A change to the wire
 // that an older peer would misread takes a new version. One an older peer simply
 // cannot use takes a capability bit instead.
+//
+// 2 is generation 310: what the ends tell each other beside the traffic goes
+// as fields behind whatever frame is going (frame.FlagFields), and the frames
+// that carried it in 1 are gone. An end of 1 would take a datagram with
+// fields for one of a type it does not know, so the two do not meet.
 const (
-	Version    uint8 = 1
-	MinVersion uint8 = 1
+	Version    uint8 = 2
+	MinVersion uint8 = 2
 )
 
 // Caps is a set of capabilities: optional parts of the protocol that a build
@@ -111,17 +116,18 @@ const CapDatagram Caps = 1 << 4
 // in order. Used only where both ends announce it.
 const CapCarry Caps = 1 << 5
 
+// CapHops: the end is a relay with hops beyond it, and says how they are
+// doing when asked (frame.FieldWantHops). A responder's to announce; the
+// initiator asks only one that has.
+const CapHops Caps = 1 << 6
+
 // CapAES128: the data plane uses AES-128-GCM (16-byte keys, 10 rounds) instead
 // of AES-256-GCM when both ends announce it, cutting AEAD CPU cost by ~30% on
 // AES-NI / ARMv8 hardware while staying 100% compatible with older peers.
-const CapAES128 Caps = 1 << 6
+const CapAES128 Caps = 1 << 7
 
-// CapOldStream is how 1.0.0-rc.2 and its patch releases announced their
-// streams and the datagrams on them. Their stream packets are not the ones
-// this build reads, so it never announces these bits and no stream is opened
-// with such a peer; an end that sees them from its peer says which release
-// that is (Session.PeerAnnounced).
-const CapOldStream Caps = 1<<1 | 1<<2
+// Bits 1 and 2 are not used: releases that spoke version 1 announced an
+// earlier form of streams with them.
 
 // Capabilities is what this build announces.
 const Capabilities Caps = CapPQ | CapStream | CapDatagram | CapAES128
@@ -671,7 +677,7 @@ func (i *Initiator) Finish(resp []byte) (*Session, error) {
 // ---- Handshake: responder (server) ----------------------------------------
 
 type Responder struct {
-	psks [][]byte // the keys accepted; a handshake authenticates under exactly one
+	psks atomic.Pointer[[][]byte] // the keys accepted; a handshake authenticates under exactly one. nil: one given up
 
 	min, max uint8 // the versions spoken
 	caps     Caps
@@ -686,7 +692,17 @@ func NewResponder(psk []byte) *Responder { return NewMultiResponder([][]byte{psk
 // (see AcceptKey): a server that gives each client its own key learns from the
 // handshake which client it is talking to.
 func NewMultiResponder(psks [][]byte) *Responder {
-	return &Responder{psks: psks, min: MinVersion, max: Version, caps: Capabilities, seen: make(map[[pubSize]byte]int64)}
+	r := &Responder{min: MinVersion, max: Version, caps: Capabilities, seen: make(map[[pubSize]byte]int64)}
+	r.SetKeys(psks)
+	return r
+}
+
+// SetKeys replaces the keys accepted. A key keeps its place for as long as
+// the responder lives -- AcceptKey names it by that place -- so one given up
+// is left nil, and those added come after the rest.
+func (r *Responder) SetKeys(psks [][]byte) {
+	ks := append([][]byte(nil), psks...)
+	r.psks.Store(&ks)
 }
 
 // Speak sets the protocol versions the responder accepts, in place of the ones
@@ -729,8 +745,9 @@ func (r *Responder) AcceptKey(pkt []byte, only int) (resp []byte, s *Session, ke
 
 	var pt []byte
 	key = -1
-	for i, psk := range r.psks {
-		if only >= 0 && i != only {
+	psks := *r.psks.Load()
+	for i, psk := range psks {
+		if (only >= 0 && i != only) || psk == nil {
 			continue
 		}
 		openAEAD, err := newGCM(handshakeKey(psk, ephC)) // Hello key binds ephC
@@ -745,7 +762,7 @@ func (r *Responder) AcceptKey(pkt []byte, only int) (resp []byte, s *Session, ke
 	if key < 0 {
 		return nil, nil, 0, ErrAuth
 	}
-	resp, s, err = r.accept(r.psks[key], ephC, pt)
+	resp, s, err = r.accept(psks[key], ephC, pt)
 	return resp, s, key, err
 }
 

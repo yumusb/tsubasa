@@ -91,14 +91,15 @@ func SetupGateway(tunSubnet string) (func(), error) {
 	}
 	var ruleset, what string
 	if len(v4) == 1 {
-		_, wan, err := DefaultRoute()
-		if err != nil {
-			return nil, err
+		if _, wan, err := DefaultRoute(); err != nil {
+			// As with IPv6 below: a gateway for the other family alone.
+			log.Printf("netcfg: this host has no IPv4 default route: %s reaches the server and nothing beyond it", v4[0])
+		} else {
+			if err := set("net.inet.ip.forwarding"); err != nil {
+				return fail(err)
+			}
+			ruleset, what = pfGatewayRules(v4[0], wan), v4[0]+" out "+wan
 		}
-		if err := set("net.inet.ip.forwarding"); err != nil {
-			return fail(err)
-		}
-		ruleset, what = pfGatewayRules(v4[0], wan), v4[0]+" out "+wan
 	}
 	if len(v6) == 1 {
 		// Out of the interface of the IPv6 default route, as an address of

@@ -50,8 +50,8 @@ import (
 // stream has none; whether a missing packet was rebuilt is seen a moment
 // later (the wait), when its generation's repair has had time to come.
 //
-// An end whose least redundancy was set (FECConfig.MinRedundancy above 0, or
-// the autotuner's floor) asks for neither.
+// An end whose least redundancy was set (FECConfig.MinRedundancy above 0)
+// asks for neither.
 type calm struct {
 	got, of uint64 // the session's counts when last looked at
 	rebuilt uint64 // and how many of the missing had been rebuilt from repairs
@@ -131,16 +131,16 @@ func (f FECConfig) wait() time.Duration { return 2*f.flushInterval() + 10*time.M
 // ask is what to tell the peer of l now, sealed, with the redundancy it asks
 // for, the loss, the symbols that rests on and the generation size it was
 // sized by. On a path that has earned it and with no least redundancy set
-// (floor says the autotuner set one) the peer is asked to rest (r is 0) or
-// told it may widen; and nothing but the least is said (r is -1: the peer
-// keeps to what it sends, if that is no less) when none of the peer's symbols
-// has been counted.
-func (f FECConfig) ask(l *link.Link, rest *calm, minR int, floor bool) (wire []byte, r int, loss float64, symbols, k int) {
+// the peer is asked to rest (r is 0) or told it may widen; and nothing but
+// the least is said (r is -1: the peer keeps to what it sends, if that is no
+// less) when none of the peer's symbols has been counted.
+func (f FECConfig) ask(l *link.Link, rest *calm) (wire []byte, r int, loss float64, symbols, k int) {
+	minR := f.minR()
 	loss, symbols = l.InboundLossSample()
 	k = f.generationFor(int(l.PeerGenerationSize() + 0.5))
 	got, of := l.Arrived()
 	level := rest.look(got, of, l.Rebuilt(), time.Now(), f.wait(), f.target())
-	if f.MinRedundancy > 0 || floor {
+	if f.MinRedundancy > 0 {
 		level = 0
 	}
 	if level == calmRest {

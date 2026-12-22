@@ -509,7 +509,7 @@ func (s *Server) AcceptTLS(conn net.Conn, refuse func(key int) bool, junk func(n
 		_, _ = conn.Write(out)
 		return nil, nil, key, nil, refusal
 	}
-	c2s, s2c, err := tlsStreams(s.psks[key], init.X25519, reply.X25519)
+	c2s, s2c, err := tlsStreams(s.key(key), init.X25519, reply.X25519)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}

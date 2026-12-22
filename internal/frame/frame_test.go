@@ -128,56 +128,6 @@ func TestEmptyFragmentClearsReusedMsgID(t *testing.T) {
 	}
 }
 
-func TestStatusRoundTrip(t *testing.T) {
-	pl := BuildStatus(2, 137, 4096, 95000, 312, 532, 60)
-	if len(pl) != 60 {
-		t.Fatalf("padded length %d, want 60", len(pl))
-	}
-	f, err := Parse(pl)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if f.Type != TypeStatus || f.Hop != 2 || f.MinRTTms != 137 || f.LossQ16 != 4096 ||
-		f.BtlBwKbps != 95000 || f.WinLo != 312 || f.WinHi != 532 {
-		t.Fatalf("status round trip mismatch: %+v", f)
-	}
-	// Unpadded build must still be exactly statusLen.
-	if got := len(BuildStatus(0, 0, 0, 0, 0, 0, 0)); got != statusLen {
-		t.Fatalf("minimal status %d bytes, want %d", got, statusLen)
-	}
-}
-
-func TestFecDataRRoundTrip(t *testing.T) {
-	inner, _ := BuildData([]byte("source payload"), 0, 0)
-	coded := []byte{1, 2, 3, 4, 5, 6, 7, 8}
-	pl, err := BuildFecDataR(9, 2, inner, 7, 4, uint16(len(coded)), 0xABCD, coded, 400)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(pl) != 400 {
-		t.Fatalf("padded length %d, want 400", len(pl))
-	}
-	f, err := Parse(pl)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if f.Type != TypeFecDataR || f.FecGen != 9 || f.FecIdx != 2 ||
-		f.FecRGen != 7 || f.FecK != 4 || f.FecE != uint16(len(coded)) || f.FecSeed != 0xABCD {
-		t.Fatalf("FecDataR meta mismatch: %+v", f)
-	}
-	if !bytes.Equal(f.Data, inner) {
-		t.Fatalf("inner mismatch: %q vs %q", f.Data, inner)
-	}
-	if !bytes.Equal(f.Repair, coded) {
-		t.Fatalf("repair mismatch: %v vs %v", f.Repair, coded)
-	}
-	// Re-parsing the recovered inner must yield the original DATA payload.
-	inF, err := Parse(f.Data)
-	if err != nil || inF.Type != TypeData || !bytes.Equal(inF.Data, []byte("source payload")) {
-		t.Fatalf("inner re-parse failed: %v %+v", err, inF)
-	}
-}
-
 func TestParseErrors(t *testing.T) {
 	if _, err := Parse(nil); err == nil {
 		t.Fatal("empty should error")

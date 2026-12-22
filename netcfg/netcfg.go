@@ -168,8 +168,12 @@ func SetupGateway(tunSubnet string) (func(), error) {
 
 func setupGateway4(tunSubnet string) (func(), error) {
 	_, wan, err := DefaultRoute()
-	if err != nil {
-		return nil, err
+	if err != nil || wan == "" {
+		// As with IPv6 below: a host with no way out for a family is a
+		// gateway for the other alone. (It ended here, and a server with
+		// IPv6 only could not be given -gateway at all.)
+		log.Printf("netcfg: this host has no IPv4 default route: %s reaches the server and nothing beyond it", tunSubnet)
+		return func() {}, nil
 	}
 	prevFwd := "0"
 	if b, e := os.ReadFile("/proc/sys/net/ipv4/ip_forward"); e == nil {

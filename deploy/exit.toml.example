@@ -33,6 +33,11 @@ obfs     = true            # obfuscation: the client has [obfs] enabled = true
 # what one client does not use the others may.
 # max-rate = "100M"
 
+# How far each client's streams may run ahead of what is read here, all
+# together: what one client's uploads may make this machine hold. One stream
+# has a quarter of it.
+# conn-window = "32M"
+
 # A password for each client, and the addresses it may use (peers.toml.example).
 # peers = "/etc/tsubasa/peers.toml"
 

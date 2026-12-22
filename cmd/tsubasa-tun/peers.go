@@ -23,7 +23,13 @@ import (
 //	password = "another"
 //	ips = ["10.9.0.3", "10.9.1.0/24"]
 //
-// An address without a prefix length is that one address.
+//	[carol]
+//	password = "a third"
+//	ips = "none"
+//
+// An address without a prefix length is that one address. "none" says, as it
+// has to be said, that the client has no inner address: it is served streams
+// alone (-streams), and its inner packets are refused.
 func loadPeers(path string) ([]relay.Peer, error) {
 	d, err := conf.ParseFile(path)
 	if err != nil {
@@ -66,8 +72,17 @@ func peersFromDoc(d *conf.Doc, derive func(string) []byte) ([]relay.Peer, error)
 			return nil, fmt.Errorf("peers: [%s] has no password", name)
 		}
 		p := relay.Peer{Name: name, PSK: derive(pw), Refuse: strings.TrimSpace(d.Str(name+".refuse", ""))}
-		for _, raw := range d.Strs(name + ".ips") {
+		ips := d.Strs(name + ".ips")
+		if len(ips) == 1 && strings.TrimSpace(ips[0]) == "none" {
+			p.StreamsOnly = true
+			peers = append(peers, p)
+			continue
+		}
+		for _, raw := range ips {
 			raw = strings.TrimSpace(raw)
+			if raw == "none" {
+				return nil, fmt.Errorf("peers: [%s]: \"none\" stands alone, for a client served streams only, not beside addresses", name)
+			}
 			pfx, err := netip.ParsePrefix(raw)
 			if err != nil {
 				addr, aerr := netip.ParseAddr(raw)
@@ -82,7 +97,7 @@ func peersFromDoc(d *conf.Doc, derive func(string) []byte) ([]relay.Peer, error)
 			p.AllowedIPs = append(p.AllowedIPs, pfx)
 		}
 		if len(p.AllowedIPs) == 0 {
-			return nil, fmt.Errorf("peers: [%s] has no ips: a client with a key of its own must be bound to its inner address", name)
+			return nil, fmt.Errorf("peers: [%s] has no ips: a client with a key of its own is bound to its inner addresses, or has ips = \"none\" to be served streams only (-streams)", name)
 		}
 		peers = append(peers, p)
 	}

@@ -12,6 +12,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// sharedBind: sockets that say so share a port, one at each address and one
+// open to all, and the kernel hands a datagram to the one at its address.
+const sharedBind = true
+
+// letShare lets a socket already bound share its port with ones bound after.
+func letShare(c *net.UDPConn) {
+	if rc, err := c.SyscallConn(); err == nil {
+		_ = rc.Control(func(fd uintptr) {
+			_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+		})
+	}
+}
+
 // reusePortControl sets SO_REUSEPORT so several sockets can share a UDP port and
 // the kernel load-balances inbound datagrams across them (multi-core receive).
 func reusePortControl(_, _ string, c syscall.RawConn) error {
@@ -84,6 +97,10 @@ func ListenUDP(addr string, reusePort bool) (*net.UDPConn, error) {
 // with reusePort=true for the extras to bind.
 func reusePortConns(base packetWire, n int) []packetWire {
 	conns := []packetWire{base}
+	if set, ok := base.(*PortSet); ok {
+		set.widen(n) // the server reads each of the set's sockets (listeners)
+		return conns
+	}
 	u, ok := base.(*net.UDPConn)
 	if !ok || n <= 1 {
 		return conns // fake-TCP (or single worker): one socket, no SO_REUSEPORT fan-out

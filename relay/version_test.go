@@ -40,7 +40,7 @@ func TestPeerWithNoCommonVersionIsToldSo(t *testing.T) {
 			srvConn := udpListen(t)
 			defer srvConn.Close()
 			srv := NewServer(srvConn, startEcho(ctx, t), scfg)
-			srv.keys.resp.Speak(2, 2) // a server that has stopped speaking version 1
+			srv.keys.resp.Speak(3, 3) // a server that has stopped speaking version 2
 			go srv.Run(ctx)
 
 			ccfg := cfg
@@ -55,13 +55,13 @@ func TestPeerWithNoCommonVersionIsToldSo(t *testing.T) {
 			}
 			// The client keeps trying (a server may be upgraded), so what it has
 			// learned is in its log: the reason, not a read timeout.
-			if got := cliLog.String(); !strings.Contains(got, noVersion) || !strings.Contains(got, "the peer speaks 2 to 2") {
+			if got := cliLog.String(); !strings.Contains(got, noVersion) || !strings.Contains(got, "the peer speaks 3 to 3") {
 				t.Errorf("client log does not name the reason:\n%s", got)
 			}
 			if strings.Contains(cliLog.String(), "timeout") {
 				t.Errorf("the client waited out a timeout instead of being told:\n%s", cliLog.String())
 			}
-			if got := srvLog.String(); !strings.Contains(got, noVersion) || !strings.Contains(got, "the peer speaks 1 to 1") {
+			if got := srvLog.String(); !strings.Contains(got, noVersion) || !strings.Contains(got, "the peer speaks 2 to 2") {
 				t.Errorf("server log does not name the reason:\n%s", got)
 			}
 		})
@@ -83,14 +83,14 @@ func TestPeerWithNoCommonVersionIsToldSo(t *testing.T) {
 		}
 		defer ln.Close()
 		srv := NewStreamServer(ln, startEcho(ctx, t), scfg)
-		srv.keys.resp.Speak(2, 2)
+		srv.keys.resp.Speak(3, 3)
 		go srv.Run(ctx)
 
 		app := &chanApp{in: make(chan []byte, 4), out: make(chan []byte, 4)}
 		err = NewStreamClient(app, StreamDialer(ln.Addr().String(), nil), cfg).Start(ctx)
 		var ve *crypto.VersionError
-		if !errors.As(err, &ve) || ve.PeerMin != 2 || ve.PeerMax != 2 {
-			t.Fatalf("stream client start: %v, want a version error naming 2 to 2", err)
+		if !errors.As(err, &ve) || ve.PeerMin != 3 || ve.PeerMax != 3 {
+			t.Fatalf("stream client start: %v, want a version error naming 3 to 3", err)
 		}
 		deadline := time.Now().Add(time.Second)
 		for !strings.Contains(srvLog.String(), noVersion) && time.Now().Before(deadline) {

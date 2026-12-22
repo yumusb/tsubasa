@@ -81,12 +81,13 @@ that they matter.
   tunnel. The SOCKS originator resolves domains through the tunnel too, but
   via Go's resolver with a custom transport — verify it never falls back to
   the system resolver on your platform.
-- **IPv6 is refused, not tunnelled.** The tunnel carries IPv4. yamabiko routes
-  the host's global IPv6 into the TUN and refuses it there (TCP reset, ICMPv6
-  unreachable),
-  so it neither leaks nor works while the tunnel is up; `route.ipv6 = "direct"`
-  lets it bypass the tunnel instead. On-link IPv6 is untouched. `tsubasa-tun`
-  installs only the IPv4 routes it is given, so IPv6 bypasses it.
+- **IPv6 is refused unless it is asked for.** yamabiko routes the host's
+  global IPv6 into the TUN and refuses it there (TCP reset, ICMPv6
+  unreachable), so it neither leaks nor works while the tunnel is up; where
+  it cannot do that, and the host has an IPv6 way out, it does not start.
+  `route.ipv6 = "tunnel"` carries it, and `"direct"` lets it bypass the
+  tunnel. On-link IPv6 is untouched. `tsubasa-tun` installs only the routes
+  it is given: given IPv4 routes alone, IPv6 bypasses it.
 - **Probe resistance requires obfs ON.** The plaintext handshake init begins
   with four zero bytes and every data packet with its session id and counter —
   fingerprintable on the wire if obfs is off. **Run a public server with obfs

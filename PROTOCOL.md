@@ -1,4 +1,4 @@
-# The tsubasa wire protocol, version 1
+# The tsubasa wire protocol, version 2
 
 This describes what two ends of a tsubasa tunnel send each other: enough to
 write another implementation, and enough to review the cryptography without
@@ -10,6 +10,13 @@ is what the other end must be able to read.
 Where this document and the code disagree, that is a bug in one of them;
 please report it.
 
+Version 2 is what builds numbered 310 and later speak. Version 1, of
+1.0.0-rc.3 and the builds numbered 300, differs in what the two ends tell
+each other beside the traffic (section 5.2 here; frames of their own there),
+and an end of one does not make a session with an end of the other: the
+handshake says so (3.4). Version 1 is described by this file as those
+releases have it.
+
 All integers are big-endian unless a field says otherwise. `||` is
 concatenation. "The password" is the secret the two ends are configured with.
 
@@ -20,7 +27,7 @@ From the outside in, a UDP datagram of a tunnel is:
 ```
 [ obfuscation, optional (section 7) ]
   [ a handshake datagram (section 3)  or  a data packet (section 4) ]
-      a data packet's sealed contents are one frame (section 5)
+      a data packet's sealed contents are one frame, and fields behind it (section 5)
 ```
 
 In the obfuscation's place a tunnel may wear the QUIC look (section 8): its
@@ -110,15 +117,16 @@ say by the padding. A field of a type an end does not know is skipped.
 The responder chooses the highest version both speak. A capability is in use
 on a session when both ends announced it.
 
-Version 1 defines these capabilities:
+Version 2 defines these capabilities:
 
 | bit | name | meaning |
 |---|---|---|
 | 0 | post-quantum exchange | after the handshake the ends run the exchange of section 6 before anything else crosses |
-| 1, 2 | given up | 1.0.0-rc.2 to rc.2.5 announced their streams, and the datagrams on them, with these. Their stream packets are not the ones read now: the bits are not announced any more, and no stream is opened with a peer that announces them and not bit 3 |
+| 1, 2 | given up | releases that spoke version 1 announced an earlier form of streams with these. Not announced, and not to be used for anything else |
 | 3 | streams | the session carries reliable streams, their packets in stripes. A server announces it only when set to take streams. (This document does not specify the stream layer yet.) |
 | 4 | datagrams on streams | a stream may carry datagrams to a UDP address the server keeps a socket to. Only with bit 3 |
 | 5 | carried sessions | the end carries sessions for others (a relay, the server at a chain's end, or the client a chain carries): a STREAM frame's payload is passed on bare, its token the channel, neither repaired nor put in order. Used only where both ends announce it |
+| 6 | hops | the end is a relay with hops beyond it, and says how they are doing when asked (5.7). A responder's to announce; an initiator asks only one that has |
 
 ### 3.4 No common version
 
@@ -189,7 +197,7 @@ the AEAD before it touches the window.
 
 A session may be carried over several paths at once: several address pairs
 between the same two ends, typically one client with several sockets, to one
-port of the server or to several of its ports (5.7). A path is a number from
+port of the server or to several of its ports (5.9). A path is a number from
 0 to 15. Path 0 is the address pair the handshake was made on.
 
 The initiator opens a path by sending a data packet with that path number
@@ -197,8 +205,8 @@ from a new address. The responder learns the path's address from the first
 packet that authenticates on it, and may from then on send packets of that
 path number to that address. Either end may send any frame on any path that
 is open; the receiver treats all paths as one stream of frames, except for
-the delivery reports of 5.4, which are per path. An address that changes on
-a path (a client that roams, or that gives the path another socket: 5.7) is
+the reports of 5.3, which are per path. An address that changes on
+a path (a client that roams, or that gives the path another socket: 5.9) is
 learned the same way: from the next packet that authenticates and is the
 newest to have arrived on the path, by its counter, so that a packet
 overtaken on the way does not move the path back. What an end measured of
@@ -207,33 +215,40 @@ the path before belongs to the old address pair, and is dropped.
 Nothing else announces a path, and none is closed: an end stops sending on a
 path that stops delivering.
 
-## 5. Frames
+## 5. Frames and fields
 
-A frame is the plaintext of a data packet: one type byte, the fields of that
-type, then padding of zero bytes to whatever length the sender wants the
-packet to have. The padding is inside the encryption, so an observer sees
-only the packet's length.
+The plaintext of a data packet is one frame, and behind it, where the sender
+has something to say beside the traffic, fields:
 
-| type | name | fields after the type byte |
+```
+frame:  type u8 | what that type carries | padding of zero bytes
+then, if bit 7 of the type byte is set:
+        field ... field | length of all the fields u16
+```
+
+The type is the low six bits of the first byte. Bit 7 says that fields
+follow the frame and its padding, to the end of the plaintext, whose last two
+bytes are their length. Bit 6 asks for a report (5.3). The padding is to
+whatever length the sender wants the packet to have; all of this is inside
+the encryption, so an observer sees only the packet's length.
+
+| type | name | what follows the type byte |
 |---|---|---|
+| 0x00 | (none) | nothing: a packet made to carry fields (5.2) |
 | 0x01 | DATA | `length u16 \| seq u32 \| data[length]` |
 | 0x02 | FRAG | `message u16 \| seq u32 \| offset u16 \| total u16 \| length u16 \| data[length]` |
-| 0x03 | KEEPALIVE | none, or `kind u8` and what the kind carries (5.6) |
+| 0x03 | KEEPALIVE | nothing; or, inside the proof of 5.8 alone, `1 u8 \| session u32` |
 | 0x04 | PROBEREQ | `round u32 \| n u8 \| n × (size u16 \| count u8)` |
 | 0x05 | PROBE | `round u32 \| size u16` |
-| 0x06 | SHAPECFG | `low u16 \| high u16 \| largest u16` |
 | 0x07 | FECDATA | `generation u32 \| index u16 \| inner frame` |
 | 0x08 | FECREPAIR | `generation u32 \| k u16 \| e u16 \| seed u32 \| coded[e]` |
-| 0x09 | FECCFG | `repairs u16 \| loss u16 \| flags u8` |
-| 0x0A | ACK | `path u8 \| counter u64 \| packets u64 \| bytes u64 \| received-at u64 \| held u32` |
-| 0x0B | STATUS | `hop u8 \| round trip u16 \| loss u16 \| rate u32 \| low u16 \| high u16` |
-| 0x0C | FECDATAR | `generation u32 \| index u16 \| inner length u16 \| inner frame \| repair generation u32 \| k u16 \| e u16 \| seed u32 \| coded[e]` |
 | 0x0D | NACK | `n u8 \| n × (generation u32 \| have u16 \| try u8)` |
 | 0x0E | KEM | `kind u8 \| n u8 \| index u8 \| seed u32 \| length u8 \| data[length]` |
 | 0x0F | STREAM | `length u16 \| token u32 \| packet[length]`: one packet of the stream layer (bit 3), which acknowledges and repairs its own; `token` names the client's stream connection, which outlives any one session |
-| 0x10 | PORTS | asked: `0 u8 \| carry u8`; answered: `n u8 \| n × port u16`, n from 1 to 64 (5.7) |
 
-A receiver ignores a frame whose type it does not know.
+A receiver ignores a frame whose type it does not know, and takes the fields
+behind it all the same. (0x06, 0x09, 0x0A, 0x0B and 0x10 were frames of
+version 1, and are not used.)
 
 ### 5.1 Application data
 
@@ -248,7 +263,90 @@ fragment's data belongs in it.
 The tunnel is a datagram service: it may lose, duplicate and reorder. It
 never retransmits an application datagram as such.
 
-### 5.2 Shaping the sizes
+### 5.2 Fields
+
+A field is `tag u8 | length u8 | value[length]`. A tag an end does not know
+is passed over by its length. Fields are what the two ends tell each other
+beside the traffic, and they ride behind whatever frame is going: an end
+with nothing going sends them with no frame (type 0x00). They are no part of
+what error correction repairs (5.5): a frame that is rebuilt has none.
+
+| tag | name | value |
+|---|---|---|
+| 0x01 | report | `path u8 \| counter u64 \| packets u64 \| bytes u64 \| received-at u64 \| held u32` (5.3) |
+| 0x02 | seen | `n × (tag u8 \| version u16)`: declarations of the peer's that the sender has taken |
+| 0x03 | hops wanted | nothing: asks a relay how the hops beyond it are doing (5.7) |
+| 0x04 | hops | `n × (hop u8 \| round trip u16 \| loss u16 \| rate u32 \| low u16 \| high u16)` (5.7) |
+| 0x10 | repairs | `version u16 \| repairs u16 \| loss u16 \| flags u8` (5.5) |
+| 0x11 | sizes | `version u16 \| low u16 \| high u16 \| largest u16` (5.4) |
+| 0x12 | carry | `version u16 \| paths u8` (5.9). A client's |
+| 0x13 | ports | `version u16 \| n × port u16`, n from 1 to 64 (5.9). A server's |
+| 0x14 | addresses | `version u16 \| n × (address[4] \| bits u8)` (5.10). A client's |
+| 0x15 | addresses, IPv6 | `version u16 \| n × (address[16] \| bits u8)` (5.10). A client's |
+| 0x16 | in place of | `version u16 \| packet` (5.8). A client's |
+| 0x17 | reports wanted | `version u16 \| interval u32`, microseconds (5.3) |
+
+The fields from 0x10 on are **declarations**: what an end says of itself or
+asks of its peer. Each has a version, which its sender counts up from 1
+every time the value changes (compared as a 16-bit serial number: a version
+is newer when the difference, as a signed 16-bit number, is above zero). A
+declaration is sent when it changes, and not on any schedule: a value that
+stands is not said again once the peer has it. Until the peer has named the
+version in a `seen`, the sender puts the declaration behind every packet
+that has room for it, and where none goes, sends it by itself and again at
+growing intervals. The receiver takes a version newer than the one it has
+and names it at once, in a packet of its own; one it has already it names
+again with whatever it next sends, or at once where the copy came with no
+frame, from an end with nothing going. Nothing depends on which copy
+arrives, or in what order.
+
+A sender leaves a packet's length where it was going to be if fields would
+take it past the largest the path carries, or into the sizes the path loses
+(5.4); what did not fit goes with a later packet, or by itself.
+
+### 5.3 Reports
+
+A report says what an end has received on one path:
+
+- `counter`: the highest counter received on the path (the whole eight bytes
+  as sent);
+- `packets`, `bytes`: how many data packets it has received on the path in
+  all, and their length in bytes (the packets of section 4, not counting the
+  obfuscation of section 7);
+- `received-at`: its clock when the packet with that counter arrived, in
+  microseconds from a zero of its own choosing;
+- `held`: microseconds between that arrival and the sending of this report.
+
+A report is sent on the path it describes, to an end that asked for it, in
+one of two ways.
+
+An end that measures its own sending declares `reports wanted`: while its
+packets arrive on a path, it is to be sent a report of that path that often
+(an interval of zero: not at all).
+The end that receives does the timing: it owes a report for a path when a
+packet has arrived there and the interval has passed since its last report.
+What it owes goes behind its next packet on the path, or by itself within
+the interval: the sender takes a report for late only past that and a round
+trip.
+A packet with no frame is not such a packet: it is what carries a report
+when nothing else is going, and two idle ends would otherwise answer each
+other for ever. A KEEPALIVE is: a path that carries no traffic is measured by
+sending those on it. So nothing is reported of a path nothing arrives on,
+and nothing at all to an end that has not asked.
+
+Bit 6 of a packet's type byte asks for a report of its path now. It is how
+an end that measures nothing learns that its path is still there: a KEEPALIVE
+with the bit set is answered at once, with a report, and the answer shows
+both that the path carries packets each way and how many of them.
+
+From a report a sender can take the round trip of the reported packet with
+the receiver's delay removed, the delay on the way out alone (received-at
+less its own sending time is that delay plus an unknown constant), the rate
+at which the receiver is taking bytes, and the fraction of its packets that
+arrive. On a session with several paths each end chooses the paths it sends
+on by what the other reports of them.
+
+### 5.4 Shaping the sizes
 
 A path may drop datagrams whose length falls in some range. An end finds the
 range on the way to it by asking for probes: PROBEREQ asks the peer to send
@@ -256,12 +354,12 @@ range on the way to it by asking for probes: PROBEREQ asks the peer to send
 pair; `round` ties the probes to the request. The sizes that arrive are the
 sizes that pass.
 
-SHAPECFG then tells the peer what it found: do not send packets whose UDP
-payload is from `low` to `high` bytes, and none above `largest`. Zeroes mean
-no range. A sender keeps to the last SHAPECFG it received, by padding a
-packet above the range or splitting its contents below it.
+It then declares `sizes`: do not send packets whose UDP payload is from
+`low` to `high` bytes, and none above `largest`. Zeroes mean no range. A
+sender keeps to what its peer last declared, by padding a packet above the
+range or splitting its contents below it.
 
-### 5.3 Error correction
+### 5.5 Error correction
 
 Optional, and each direction is independent.
 
@@ -291,21 +389,20 @@ for i in 0 .. k-1:
 
 A receiver that holds any `k` of a generation's sources and repairs with
 independent coefficients solves for the missing sources. FECREPAIR carries
-one repair. FECDATAR carries a source and, in what would have been padding, a
-repair of an earlier generation.
+one repair. The source frame is the frame alone: fields behind a FECDATA are
+not in the symbol.
 
-FECCFG is feedback: `repairs` is how many repairs per generation the sender
-of the FECCFG asks its peer to add, `loss` the fraction of the peer's packets
-it has seen lost, as a fraction of 65535. Flag bit 0 says that the sender of
-the FECCFG answers NACKs. Bit 3 says that nothing of the peer's has been lost
-for long: until a FECCFG without it, a peer that sends 16 packets and more in
-the interval at which it closes generations may make them of up to 128
-sources, with `repairs` each. Bit 1 says so too, of a path that has earned
-more, and asks besides that a peer that sends fewer packets than that send
-them as DATA, with no error correction. Bit 2 is on a FECCFG whose
-sender has counted nothing of its peer's yet: the peer takes the other flags
-and goes on adding the repairs it adds, or `repairs` if that is more. An end
-that does not know bits 1 to 3 adds `repairs` to generations of its own size.
+An end declares the `repairs` it wants of its peer: how many repairs per
+generation the peer is to add, and `loss`, the fraction of the peer's packets
+it has seen lost, as a fraction of 65535. Flag bit 0 says that the declaring
+end answers NACKs. Bit 3 says that nothing of the peer's has been lost for
+long: while it stands, a peer that sends 16 packets and more in the interval
+at which it closes generations may make them of up to 128 sources, with
+`repairs` each. Bit 1 says so too, of a path that has earned more, and asks
+besides that a peer that sends fewer packets than that send them as DATA,
+with no error correction. Bit 2 is set by an end that has counted nothing of
+its peer's yet: the peer takes the other flags and goes on adding the
+repairs it adds, or `repairs` if that is more.
 
 NACK asks for more: for each generation listed, the receiver holds `have`
 symbols and cannot solve it yet. The peer answers with new repairs of that
@@ -313,86 +410,78 @@ generation, with seeds it has not used for it. `try` counts the receiver's
 requests for that generation, so that a request duplicated on the path is
 answered once.
 
-### 5.4 Delivery reports
+### 5.6 Keeping a path
 
-ACK reports what an end has received on one path:
+A path between two hosts lasts, in the devices between them, only while
+packets cross it. An end that has sent nothing on a path for as long as it
+is set to allow sends a KEEPALIVE that asks for a report (5.3). This is the
+one thing in the protocol that is sent by the clock, and its interval is the
+sender's own business.
 
-- `counter`: the highest counter received on the path (the whole eight bytes
-  as sent);
-- `packets`, `bytes`: how many data packets it has received on the path in
-  all, and their length in bytes (the packets of section 4, not counting the
-  obfuscation of section 7);
-- `received-at`: its clock when the packet with that counter arrived, in
-  microseconds from a zero of its own choosing;
-- `held`: microseconds between that arrival and the sending of this report.
+### 5.7 Hops along a chain
 
-A report is sent on the path it describes. Reports are optional on a session
-with one path, and expected on a session with several: an end chooses the
-paths it sends on by what the other reports of them. An end owes a report for
-a path when a packet other than a report has arrived on it since its last
-one; a report is counted in the totals but calls for no report itself, or two
-idle ends would answer each other for ever. A KEEPALIVE does call for one,
-which is how a path that carries nothing else is kept measured.
+A relay (capability bit 6) knows how its own hop onward is doing, and what
+the relay beyond it, if there is one, has told it. An end that wants to know
+sends it `hops wanted`; the relay answers with `hops`: its own hop
+onward as hop 0 and each one beyond that counted from there, all of them
+each time. `round trip` is in milliseconds, `loss` a fraction of 65535,
+`rate` in kilobits per second, and `low`/`high` the size range of 5.4 on
+that hop. A relay asks the one beyond it when it is asked itself: a chain
+is measured hop by hop for as long as somebody at its near end looks, and
+nothing is sent of it when nobody does.
 
-From a report a sender can take the round trip of the reported packet with
-the receiver's delay removed, the delay on the way out alone (received-at
-less its own sending time is that delay plus an unknown constant), the rate
-at which the receiver is taking bytes, and the fraction of its packets that
-arrive.
-
-### 5.5 Status along a chain
-
-STATUS carries one hop's measurements towards the client of a chain of
-relays: `hop` counts the hops beyond the sender, `round trip` is in
-milliseconds, `loss` a fraction of 65535, `rate` in kilobits per second, and
-`low`/`high` the size range of 5.2 on that hop. A relay forwards a STATUS it
-receives from further on with `hop` increased by one.
-
-### 5.6 A session in place of another
+### 5.8 A session in place of another
 
 A client that leaves a session for a new one with the same server, on a path
 that still works (new source ports every so often; a local address that
 changed), says so on the new session, so that the server does not have to
-find out from what the client next happens to send. It sends a KEEPALIVE of
-kind 2: `n u16 | packet[n]`, where `packet` is a packet of the old session,
-sealed under the old session's keys as any of its packets is, whose one
-frame is a KEEPALIVE of kind 1: `session u32`, the new session's ID.
+find out from what the client next happens to send. It declares `in place
+of`: a packet of the old session, sealed under the old session's keys as any
+of its packets is, whose one frame is a KEEPALIVE with the body
+`1 u8 | session u32`, the new session's ID.
 
-A server that can open `packet` under the session it names, and finds the new
-session's ID in it, and made both sessions under the same key, knows that one
-client holds the keys of both. It gives the new session what was the
+A server that can open the packet under the session it names, and finds the
+new session's ID in it, and made both sessions under the same key, knows that
+one client holds the keys of both. It gives the new session what was the
 client's rather than the old session's: where it sends what is for the
-client (the inner addresses of a client of a server of several; the upstream
-socket of a relayed client, so that the service behind sees the same source
-port), and how much error correction was asked for each way. A KEEPALIVE of
-kind 1 means nothing outside one of kind 2. An end that does not know the
-kinds reads either as a KEEPALIVE with no body, and the server learns of
-the move as before.
+client (the upstream socket of a relayed client, so that the service behind
+sees the same source port), and how much error correction was asked for each
+way.
 
-### 5.7 The ports of a server, and a path's two ways
+### 5.9 The ports of a server, and a path's two ways
 
 A server may listen on several UDP ports as one. Any of them takes a
 handshake and the packets of any session; a packet is answered from the port
-it came to. A client asks which they are with a PORTS frame whose first byte
-is zero, and the server answers with a PORTS frame that lists them, the port
-the session was made on among them. A server with one port lists that one. A
-server that does not know the frame does not answer, and the client asks a
-few times and no more.
+it came to. A client that would use them declares `carry`, and the server
+then declares its `ports`, the port the session was made on among them. A
+server with one port declares that one.
 
 A client told of several ports may open its further paths to any of them, and
 may give a path another socket, to another port, while the session runs. The
 routers between two hosts choose a flow's way by its two addresses and its
 two ports, and choose again, elsewhere, for the way back: so a path's two
-ways are measured apart, each by the end that sends on it (5.4: its loss as
+ways are measured apart, each by the end that sends on it (5.3: its loss as
 the other end counts it, and its delay on the way out, not its round trip),
 and each end sends its traffic on the paths that are best for its own
 sending. The two ends need not use the same paths.
 
-`carry` in the question is the most paths the client would have carry
-traffic at once in each direction, 0 for no limit. A server that listed
-several ports keeps to it in what it sends: with a limit, a path takes
-another's place only when it is clearly better, and the client can tell the
-paths that neither end uses, and give those other sockets.
+`paths` in `carry` is the most paths the client would have carry traffic at
+once in each direction, 0 for no limit. A server that declared several
+ports keeps to it in what it sends: with a limit, a path takes another's
+place only when it is clearly better, and the client can tell the paths that
+neither end uses, and give those other sockets.
+
+### 5.10 The addresses of a client
+
+A client of a server that carries IP packets for several clients declares
+the inner addresses it holds: each an address and the length of its prefix
+in bits, all of them each time, so that one left out is one given up. The
+server sends what is for an address to the session that declared it, from
+the moment it is declared: a client is reachable before it has sent
+anything. Where two sessions declare one address, it is the one heard from
+last that has it. A server takes a prefix of one address (32 bits, or 128);
+longer networks behind a client are for a later version to define, and a
+server that does not take a prefix leaves it out.
 
 ## 6. The post-quantum exchange
 
@@ -641,6 +730,16 @@ the sender's address and nowhere else.
 **A stream.** Over TCP, or TLS over TCP, each handshake datagram and each
 data packet is sent as `length u16 | bytes`. Nothing else differs, except
 that sizes need no shaping and the post-quantum exchange omits its repairs.
+A stream that has stopped carrying looks no different from an idle one.
+Each end asks for reports of its packets (5.3), and asks when one is late,
+as over UDP. A client that has sent nothing for about five seconds sends a
+KEEPALIVE that asks; a server answers it with a question of its own, and
+asks a client it has heard nothing from for longer. A stream loses nothing
+but sends again what the path lost, waiting twice as long each time, so a
+question over a stream is asked again after twice the last wait, up to those
+five seconds; the other end is taken for gone after as many unanswered as
+chance would explain less than once in a million, by how often its answers
+have come late.
 
 **TCP-shaped datagrams.** For paths that pass TCP and not UDP without
 terminating it, each datagram travels as the payload of a segment that has a
@@ -648,7 +747,7 @@ TCP header: a three-way handshake first, then segments with advancing
 sequence numbers. There is no retransmission and no flow control; it is the
 UDP protocol under another header.
 
-## 10. What version 1 does not promise
+## 10. What version 2 does not promise
 
 - Confidentiality of the fact that two hosts are talking, or of how much.
 - That the handshake's construction has been reviewed by cryptographers

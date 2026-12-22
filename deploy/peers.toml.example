@@ -11,7 +11,10 @@
 # out; then only the clients listed here are served. If it is given too, it keeps
 # working for any inner address not listed here.
 #
-# At most 64 clients.
+# At most 64 clients. With -control, the server reads this file again when
+# told, and with SIGHUP: write it anew (to a temporary file, then rename it
+# over this one) and say so. See docs/how-it-works.md, "Changing clients while
+# the server runs".
 
 [laptop]
 password = "change-me-to-a-long-random-secret-1"
@@ -25,6 +28,13 @@ ips = ["10.9.0.3"]
 # [office]
 # password = "change-me-to-a-long-random-secret-3"
 # ips = ["10.9.0.4", "192.168.1.0/24"]
+
+# A client that only opens connections through the server, as yamabiko's
+# proxy does, and sends nothing as packets of the tunnel, has no inner
+# address; it is written out, and it needs -streams on the server:
+# [browser]
+# password = "change-me-to-a-long-random-secret-4"
+# ips = "none"
 
 # A client taken off the server, without forgetting it: its handshakes get no
 # answer, and the server's log says who tried and why it was refused. Deleting

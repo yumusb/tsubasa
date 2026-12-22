@@ -20,7 +20,6 @@ import (
 	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
-	"github.com/AFK-in-RL/tsubasa/tun"
 )
 
 // Transport is the control surface a VPN client exposes to the control plane.
@@ -57,87 +56,152 @@ const (
 	streamReconnectMin     = 200 * time.Millisecond
 	streamReconnectMax     = 5 * time.Second
 
-	// streamBeat is how often each end of a stream says it is there, and
-	// streamDeadBeats how many silent beats mean the stream is dead. TCP alone
-	// takes minutes to give up on a path that has started swallowing packets --
-	// until then writes still succeed into the socket buffer and reads just wait.
-	// Twenty seconds rides out a stall TCP itself would recover from.
-	streamBeat      = 5 * time.Second
-	streamDeadBeats = 4
+	// streamBeat is how long a client that has sent nothing over its stream
+	// waits, drawn about it, before it asks whether the stream is there --
+	// which keeps the path besides -- and the longest a question over a
+	// stream is waited on (link.SetLossless). TCP alone takes minutes to give
+	// up on a path that has started swallowing packets: writes still succeed
+	// into the socket buffer and reads just wait.
+	streamBeat = 5 * time.Second
 )
 
-// streamPulse is one stream session's liveness: it sends a keepalive every beat
-// and, once the peer has sent one of its own, ends the session when nothing
-// authenticated has arrived for streamDeadBeats of them. A peer that predates
-// this never sends a keepalive on a stream, so nothing is ever held against it.
+// streamPulse is one stream session's voice, and its judgement of the other
+// end. It sends what is owed and has found nothing to ride -- the reports
+// the other end wants, the answer to what it asked or told -- and what the
+// link asks (link.PathProbes): after a report owed is late, and again while
+// unanswered. A client that has sent nothing for a drawn beat asks whether
+// the stream is there. A server answers its client's question with one of
+// its own -- what it learns how late answers come by, sending little of its
+// own -- and asks once its client has said nothing for longer than a beat,
+// and when the hub doubts it. When what was asked goes unanswered
+// (link.Silent) the session ends.
 type streamPulse struct {
-	every  time.Duration
-	lastRX atomic.Int64 // unix nanoseconds of the latest authenticated message
-	armed  atomic.Bool  // the peer sends keepalives
+	l      *link.Link
+	client bool
+	lastRX atomic.Int64  // unix nanoseconds of the latest authenticated message
+	say    chan struct{} // something to send now
+	asked  atomic.Bool   // the client asked whether the stream is there
+	doubts atomic.Bool   // the hub asks whether it is there (doubt)
 	wg     sync.WaitGroup
 }
 
-// startStreamPulse runs the pulse until done closes; kill ends the session (it
-// must unblock a writer stuck on the dead stream). every == 0 selects streamBeat,
-// and every < 0 sends no keepalives at all, as an older peer would not.
-func startStreamPulse(every time.Duration, done <-chan struct{}, l *link.Link, sc *streamconn.Conn, kill func(silent time.Duration)) *streamPulse {
-	mute := every < 0
-	if every <= 0 {
-		every = streamBeat
+// startStreamPulse runs the pulse until done closes; kill ends the session
+// (it must unblock a writer stuck on the dead stream). beat == 0 selects
+// streamBeat; client: this end keeps the path.
+func startStreamPulse(beat time.Duration, client bool, done <-chan struct{}, l *link.Link, sc *streamconn.Conn, kill func()) *streamPulse {
+	if beat <= 0 {
+		beat = streamBeat
 	}
-	p := &streamPulse{every: every}
-	p.lastRX.Store(time.Now().UnixNano())
-	if !mute {
-		p.wg.Add(1)
-		go func() { // may block in a write to a dead stream; kill closes it
-			defer p.wg.Done()
-			// A drawn beat, not a fixed one. Its longest gap, 1+jitterSpread beats,
-			// stays well inside the streamDeadBeats of silence the far end allows.
-			t := time.NewTimer(jittered(every))
-			defer t.Stop()
-			for {
-				select {
-				case <-done:
-					return
-				case <-t.C:
-					t.Reset(jittered(every))
-					if sc.WriteMsg(l.Keepalive()) != nil {
+	p := &streamPulse{l: l, client: client, say: make(chan struct{}, 1)}
+	began := time.Now()
+	p.lastRX.Store(began.UnixNano())
+	out := make(chan [][]byte, 16)
+	p.wg.Add(2)
+	go func() { // may block in a write to a dead stream; kill closes it
+		defer p.wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			case ws := <-out:
+				for _, w := range ws {
+					if sc.WriteMsg(w) != nil {
 						return
 					}
 				}
 			}
-		}()
-	}
-	p.wg.Add(1)
+		}
+	}()
 	go func() { // never blocks, so a stuck writer cannot hide the silence
 		defer p.wg.Done()
-		t := time.NewTicker(every / 2)
+		keep := jittered(beat) // a drawn beat, not a fixed one
+		promise := time.Duration(float64(beat) * (1 + jitterSpread))
+		t := time.NewTimer(pathTick)
 		defer t.Stop()
 		for {
 			select {
 			case <-done:
 				return
-			case now := <-t.C:
-				if silent := now.Sub(time.Unix(0, p.lastRX.Load())); p.armed.Load() && silent > streamDeadBeats*every {
-					kill(silent)
-					return
+			case <-p.say:
+			case <-t.C:
+			}
+			now := time.Now()
+			sent := l.SentAt()
+			if sent.IsZero() {
+				sent = began
+			}
+			ws := append(l.Tell(), l.PathProbes()...)
+			if !l.Asking() {
+				heard := now.Sub(p.heardAt())
+				switch {
+				case client && now.Sub(sent) >= keep:
+					keep = jittered(beat)
+					ws = append(ws, l.Ask()...)
+				case p.asked.Swap(false):
+					ws = append(ws, l.Ask()...)
+				case !client && heard >= promise+l.AnswerTime():
+					ws = append(ws, l.Ask()...)
+				case p.doubts.Swap(false) && heard >= l.AnswerTime():
+					ws = append(ws, l.Ask()...)
 				}
 			}
+			if len(ws) > 0 {
+				select {
+				case out <- ws:
+				default: // the writer is stuck: what it was to ask goes unanswered all the same
+				}
+			}
+			if l.Silent() {
+				kill()
+				return
+			}
+			next := pathAckInterval
+			switch {
+			case l.Asking() || l.Due():
+				next = pathTick
+			case client:
+				next = min(next, max(keep-now.Sub(sent), pathTick))
+			}
+			t.Reset(next)
 		}
 	}()
 	return p
 }
 
-// heardAt is when the peer was last heard from (tunHub.reclaim).
+// heardAt is when the peer was last heard from.
 func (p *streamPulse) heardAt() time.Time { return time.Unix(0, p.lastRX.Load()) }
 
-// heard notes a message that decoded, and whether the peer sends keepalives.
+// gone and doubt make the session a holder of its inner addresses
+// (tunHub.reclaim).
+func (p *streamPulse) gone() bool { return p.l.Silent() }
+
+func (p *streamPulse) doubt() {
+	p.doubts.Store(true)
+	p.tell()
+}
+
+// heard notes a message that decoded, and has what it asks for answered. Not
+// by the caller, which reads the stream: two ends that each wait on a write
+// before they read again wait for ever once both streams are full.
 func (p *streamPulse) heard(evs []link.Event) {
 	p.lastRX.Store(time.Now().UnixNano())
 	for _, ev := range evs {
-		if ev.Type == link.EventKeepalive {
-			p.armed.Store(true)
+		switch ev.Type {
+		case link.EventKeepalive:
+			if !p.client {
+				p.asked.Store(true)
+			}
+		case link.EventAnswer:
+			p.tell()
 		}
+	}
+}
+
+// tell has the pulse look at once at what the session has to say.
+func (p *streamPulse) tell() {
+	select {
+	case p.say <- struct{}{}:
+	default:
 	}
 }
 
@@ -154,14 +218,19 @@ type StreamServer struct {
 	newUpstream func(context.Context, uint32) (upConn, error)
 	cfg         Config
 	hub         *tunHub       // dual UDP+TCP mode: share one TUN demuxer with the UDP server
-	single      chan struct{} // non-nil for the single-client TUN constructor
 	beat        time.Duration // keepalive interval override (see startStreamPulse); tests set it
+
+	connMu sync.Mutex
+	conns  map[*countConn]*serverKey // the sessions open, by the key each was made under (users.go)
 }
 
 // NewStreamServer is a proxy-mode stream server: each session's payloads are
 // forwarded to the upstream UDP service.
 func NewStreamServer(ln net.Listener, upstream *net.UDPAddr, cfg Config) *StreamServer {
 	s := &StreamServer{ln: ln, keys: newKeyring(cfg), cfg: cfg, splices: make(chan struct{}, lookSpliceMax)}
+	if cfg.Users != nil {
+		cfg.Users.add(s)
+	}
 	s.newUpstream = func(context.Context, uint32) (upConn, error) {
 		c, err := net.DialUDP("udp", nil, upstream)
 		if err != nil {
@@ -170,16 +239,6 @@ func NewStreamServer(ln net.Listener, upstream *net.UDPAddr, cfg Config) *Stream
 		setUDPBuffers(c) // replies queue here while the session falls behind, as in NewServer
 		return &udpUpstream{c: c}, nil
 	}
-	return s
-}
-
-// NewStreamTunServer is the single-client VPN-mode stream server. A dual
-// UDP+stream multi-client service is available through RunDualTunServer.
-func NewStreamTunServer(ln net.Listener, dev *tun.Device, cfg Config) *StreamServer {
-	s := NewStreamServer(ln, nil, cfg)
-	s.single = make(chan struct{}, 1)
-	up := &tunUpstream{dev: dev}
-	s.newUpstream = func(context.Context, uint32) (upConn, error) { return up, nil }
 	return s
 }
 
@@ -222,7 +281,9 @@ func (s *StreamServer) Run(ctx context.Context) error {
 	}
 }
 
-func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {
+func (s *StreamServer) serve(ctx context.Context, raw net.Conn) {
+	cc := &countConn{Conn: raw}
+	var conn net.Conn = cc
 	defer conn.Close()
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopCancel()
@@ -238,20 +299,11 @@ func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {
 	if s.cfg.lookTLS() {
 		// Under the look a session opens as a TLS handshake, and a connection
 		// that opens any other way is a stranger's, carried to the real site.
-		// This comes before the single-client slot: a stranger must not hold it.
 		tc, se, k, ok := s.acceptLook(conn)
 		if !ok {
 			return
 		}
 		sc, sess, key = streamconn.New(tc, maxDatagram), se, k
-	}
-	if s.single != nil {
-		select {
-		case s.single <- struct{}{}:
-			defer func() { <-s.single }()
-		default:
-			return // this constructor deliberately shares one TUN reader
-		}
 	}
 	if sc == nil {
 		sc = streamconn.New(conn, maxDatagram)
@@ -279,8 +331,9 @@ func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return
 	}
+	defer s.heldBy(cc, key)()
 
-	l, err := newStreamLink(sess)
+	l, err := newStreamLink(sess, s.beat)
 	if err != nil {
 		return
 	}
@@ -294,7 +347,10 @@ func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {
 	}
 	sessionCtx, sessionCancel := context.WithCancel(ctx)
 	replyDone := make(chan struct{})
-	pulse := startStreamPulse(s.beat, sessionCtx.Done(), l, sc, func(time.Duration) { _ = conn.Close() })
+	pulse := startStreamPulse(s.beat, false, sessionCtx.Done(), l, sc, func() {
+		s.letGo(l)
+		_ = conn.Close()
+	})
 	defer func() {
 		sessionCancel()
 		_ = conn.Close()
@@ -357,6 +413,13 @@ func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {
 	}
 }
 
+// letGo says why the session over a stream is ended: its client did not
+// answer what it was asked.
+func (s *StreamServer) letGo(l *link.Link) {
+	late, answers := l.Lateness()
+	s.cfg.logf("stream session %d silent: %d question(s) unanswered, of a stream %d of whose %d answers came late; letting it go", l.ID(), l.Paths()[0].Asked, late, answers)
+}
+
 // serveHub runs a stream session in dual UDP+TCP mode: decoded client packets
 // are written to the shared TUN, and the session registers its inner IP so the
 // hub's single device reader can route replies back over this stream.
@@ -365,7 +428,10 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 	// block the single TUN reader shared by every UDP and stream client.
 	replies := make(chan []byte, 256)
 	done, writerDone := make(chan struct{}), make(chan struct{})
-	pulse := startStreamPulse(s.beat, done, l, sc, func(time.Duration) { _ = sc.Close() })
+	pulse := startStreamPulse(s.beat, false, done, l, sc, func() {
+		s.letGo(l)
+		_ = sc.Close()
+	})
 	defer func() {
 		close(done)
 		_ = sc.Close()
@@ -407,7 +473,8 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 	// (see registerHub): a TUN emits IPv6 link-local traffic before any IPv4, so
 	// routing only the first address seen would blackhole the client's replies.
 	// This loop is the sole writer, so a plain slice needs no lock.
-	var innerAddrs []netip.Addr
+	var innerAddrs, saidAddrs []netip.Addr
+	var reclaimed time.Time // when innerAddrs were last looked for elsewhere
 	defer func() {
 		for _, ip := range innerAddrs {
 			s.hub.unregister(ip, pulse)
@@ -430,9 +497,23 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 					_ = sc.WriteMsg(w)
 				}
 			}
-			if ev.Type == link.EventKeepalive {
-				for _, ip := range innerAddrs { // as a session over UDP does (relay.go)
-					s.hub.reclaim(ip, pulse, deliver, time.Now().Add(-s.cfg.failover()/2))
+			if ev.Type == link.EventAddrs { // as a session over UDP does (Server.holds)
+				word := s.keys.taken(s.cfg, key, ev.Addrs)
+				var gone []netip.Addr
+				saidAddrs, innerAddrs, gone = retake(saidAddrs, innerAddrs, word, ev.Six)
+				for _, ip := range gone {
+					s.hub.unregister(ip, pulse)
+				}
+				for _, ip := range word {
+					if hasAddr(innerAddrs, ip) {
+						s.hub.register(ip, pulse, deliver)
+					}
+				}
+			}
+			if now := time.Now(); ev.Type == link.EventKeepalive || ev.Type == link.EventData && now.Sub(reclaimed) >= reclaimEvery {
+				reclaimed = now
+				for _, ip := range innerAddrs { // as a session over UDP does (Server.reclaim)
+					s.hub.reclaim(ip, pulse, deliver)
 				}
 			}
 			if ev.Type != link.EventData {
@@ -454,7 +535,11 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 // newStreamServerHub builds a stream server bound to an existing hub (shared
 // with a UDP multi-client server in a dual UDP+TCP setup).
 func newStreamServerHub(ln net.Listener, hub *tunHub, cfg Config) *StreamServer {
-	return &StreamServer{ln: ln, keys: newKeyring(cfg), cfg: cfg, hub: hub, splices: make(chan struct{}, lookSpliceMax)}
+	s := &StreamServer{ln: ln, keys: newKeyring(cfg), cfg: cfg, hub: hub, splices: make(chan struct{}, lookSpliceMax)}
+	if cfg.Users != nil {
+		cfg.Users.add(s)
+	}
+	return s
 }
 
 // RunDualTunServer serves VPN clients over BOTH a UDP socket and a TCP stream
@@ -499,11 +584,14 @@ func RunDualTunServer(ctx context.Context, udp packetWire, tcpLn net.Listener, d
 // stream-transport session. A dropped stream is re-dialled with bounded
 // exponential backoff; each connection gets a fresh authenticated session.
 type StreamClient struct {
-	app     appPort
+	app     PacketIO
 	dial    func(context.Context) (net.Conn, error)
 	cfg     Config
 	started atomic.Bool
 	beat    time.Duration // keepalive interval override (see startStreamPulse); tests set it
+
+	mu            sync.Mutex
+	late, answers uint64 // what its sessions counted of their answers (newLink)
 
 	traffic // the application's bytes in and out
 }
@@ -516,18 +604,7 @@ type streamClientSession struct {
 
 // NewStreamClient builds a stream client. dial opens the (TCP, optionally TLS)
 // connection; build it with StreamDialer.
-func NewStreamClient(app appPort, dial func(context.Context) (net.Conn, error), cfg Config) *StreamClient {
-	return &StreamClient{app: app, dial: dial, cfg: cfg}
-}
-
-// NewStreamTunClient is the VPN-mode stream client: it carries a TUN device's IP
-// packets over a stream-transport session — the fallback used where UDP does
-// not get through. Pair it with StreamDialer (TLS on :443).
-func NewStreamTunClient(dev *tun.Device, dial func(context.Context) (net.Conn, error), cfg Config) *StreamClient {
-	var app appPort = newTunApp(dev, cfg)
-	if cfg.Router != nil { // per-app routing works on the stream path too
-		app = &routedApp{inner: app.(*tunApp), r: cfg.Router}
-	}
+func NewStreamClient(app PacketIO, dial func(context.Context) (net.Conn, error), cfg Config) *StreamClient {
 	return &StreamClient{app: app, dial: dial, cfg: cfg}
 }
 
@@ -590,7 +667,7 @@ func (c *StreamClient) connect(ctx context.Context) (*streamClientSession, error
 			conn.Close()
 			return nil, err
 		}
-		l, err := newStreamLink(sess)
+		l, err := c.newLink(sess)
 		if err != nil {
 			conn.Close()
 			return nil, err
@@ -627,7 +704,7 @@ func (c *StreamClient) connect(ctx context.Context) (*streamClientSession, error
 		conn.Close()
 		return nil, err
 	}
-	l, err := newStreamLink(sess)
+	l, err := c.newLink(sess)
 	if err != nil {
 		conn.Close()
 		return nil, err
@@ -646,46 +723,69 @@ func (c *StreamClient) connect(ctx context.Context) (*streamClientSession, error
 	return &streamClientSession{conn: conn, sc: sc, link: l}, nil
 }
 
-func newStreamLink(sess *crypto.Session) (*link.Link, error) {
+func newStreamLink(sess *crypto.Session, beat time.Duration) (*link.Link, error) {
 	// TCP handles segmentation/retransmission itself. Keep the authenticated
 	// frame format but remove UDP drop-window padding and the UDP-sized MTU,
 	// allowing one stream message up to the framing protocol's safe maximum.
 	l, err := link.New(sess, sizing.Window{}, sizing.MaxUDPPayload, sizing.Auto)
 	if err == nil {
-		l.SetLossless() // and so the post-quantum exchange sends nothing twice
+		if beat <= 0 {
+			beat = streamBeat
+		}
+		l.SetLossless(beat) // and so the post-quantum exchange sends nothing twice
+		// Each end hears of what it sends, and so knows when an answer is
+		// owed it (streamPulse).
+		l.WantReports(link.ReportEvery)
+	}
+	return l, err
+}
+
+// newLink is a stream link for a session of the client's, which starts from
+// the late answers its sessions before counted (link.SeedLateness).
+func (c *StreamClient) newLink(sess *crypto.Session) (*link.Link, error) {
+	l, err := newStreamLink(sess, c.beat)
+	if err == nil {
+		c.mu.Lock()
+		l.SeedLateness(c.late, c.answers)
+		c.mu.Unlock()
 	}
 	return l, err
 }
 
 func (c *StreamClient) supervise(ctx context.Context, s *streamClientSession) {
-	backoff := streamReconnectMin
 	for {
+		began := time.Now()
 		c.runSession(ctx, s)
 		if ctx.Err() != nil {
 			return
 		}
+		// A session that carried the tunnel and then ended is made again at
+		// once: the wait before it was a fifth of a second in which nothing
+		// crossed. One that ended as soon as it was made waits first, as a
+		// failed attempt does, or a server that takes connections and drops
+		// them would be dialled without pause.
+		wait, backoff := time.Duration(0), streamReconnectMin
+		if time.Since(began) < streamReconnectMin {
+			wait = streamReconnectMin
+		}
 		for {
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
 			}
 			next, err := c.connect(ctx)
 			if err == nil {
 				c.cfg.logf("stream reconnected")
 				s = next
-				backoff = streamReconnectMin
 				break
 			}
 			c.cfg.logf("stream reconnect: %v", err)
-			if backoff < streamReconnectMax {
-				backoff *= 2
-				if backoff > streamReconnectMax {
-					backoff = streamReconnectMax
-				}
-			}
+			wait, backoff = backoff, min(2*backoff, streamReconnectMax)
 		}
 	}
 }
@@ -694,11 +794,21 @@ func (c *StreamClient) runSession(ctx context.Context, s *streamClientSession) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 2)
-	pulse := startStreamPulse(c.beat, sessionCtx.Done(), s.link, s.sc, func(silent time.Duration) {
-		c.cfg.logf("stream silent for %v, dropping it", silent.Round(time.Millisecond))
+	pulse := startStreamPulse(c.beat, true, sessionCtx.Done(), s.link, s.sc, func() {
+		late, answers := s.link.Lateness()
+		c.cfg.logf("stream silent: %d question(s) unanswered, of a stream %d of whose %d answers came late; dropping it", s.link.Paths()[0].Asked, late, answers)
 		_ = s.conn.Close()
 	})
 	defer pulse.wait() // after the cancel and the close below
+	defer func() {
+		late, answers := s.link.Lateness()
+		c.mu.Lock()
+		c.late, c.answers = late, answers
+		c.mu.Unlock()
+	}()
+	if len(c.cfg.Inner) > 0 && s.link.SayAddrs(c.cfg.Inner) {
+		pulse.tell() // the addresses it holds, as the session begins: it is reached at them before it sends from them
+	}
 	go func() { done <- c.appToStream(sessionCtx, s.link, s.sc) }()
 	go func() { done <- c.streamToApp(s.link, s.sc, pulse) }()
 	remaining := 2
@@ -714,6 +824,12 @@ func (c *StreamClient) runSession(ctx context.Context, s *streamClientSession) {
 	_ = s.conn.Close()
 	// Do not start another session until both loops have stopped; otherwise two
 	// goroutines could concurrently consume packets from the application side.
+	// The one that reads it is told to look up now (ReadWaker): left to its
+	// wait it took up to a second to see the session gone, and nothing crossed
+	// until it had.
+	if w, ok := c.app.(ReadWaker); ok {
+		w.WakeRead()
+	}
 	for remaining > 0 {
 		<-done
 		remaining--
@@ -794,9 +910,9 @@ func StreamDialer(addr string, tlsConf *tls.Config) func(context.Context) (net.C
 // StreamDialerControl is StreamDialer with control run on each socket before
 // it connects (see Config.Control).
 func StreamDialerControl(addr string, tlsConf *tls.Config, control func(network, address string, c syscall.RawConn) error) func(context.Context) (net.Conn, error) {
-	// Kernel keepalives are what notices a dead idle stream when the server
-	// predates the stream's own (see streamPulse): half a minute, not the two
-	// and a half of the defaults.
+	// Kernel keepalives, half a minute and not the two and a half of the
+	// defaults: they notice a dead stream before the session on it is made,
+	// when the session's own questions (streamPulse) are not yet asked.
 	d := &net.Dialer{Control: control, KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second, Count: 3}}
 	return func(ctx context.Context) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, streamHandshakeTimeout)
@@ -829,12 +945,12 @@ const (
 // one of the server's keys. ok is false for any other: it has then been carried
 // to the real site until it ended, if the server has one, or left unanswered.
 func (s *StreamServer) acceptLook(conn net.Conn) (tc *mimic.TLSConn, sess *crypto.Session, key *serverKey, ok bool) {
-	tc, sess, k, seen, err := s.keys.look.AcceptTLS(conn, func(key int) bool { return s.keys.keys[key].refuse != "" }, streamJunk)
+	tc, sess, k, seen, err := s.keys.look.AcceptTLS(conn, func(key int) bool { return s.keys.list()[key].refuse != "" }, streamJunk)
 	switch {
 	case err == nil:
-		return tc, sess, s.keys.keys[k], true
+		return tc, sess, s.keys.list()[k], true
 	case errors.Is(err, mimic.ErrRefusedKey):
-		s.keys.noteRefused(s.cfg, s.keys.keys[k], conn.RemoteAddr())
+		s.keys.noteRefused(s.cfg, s.keys.list()[k], conn.RemoteAddr())
 	case errors.Is(err, mimic.ErrNotOurs):
 		if n, due := s.keys.failed.count(time.Now()); due {
 			s.cfg.logf("%d connection(s) did not open with a handshake of this build, the latest from %v: %v", n, conn.RemoteAddr(), err)

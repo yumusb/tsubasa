@@ -1,27 +1,26 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-// Package cc is the measurement core of tsubasa's congestion control. It turns
-// delivery feedback (ACKs reporting the highest packet the peer received on a
-// path, when by its own clock, how long it then held the ACK, and how many
-// packets and bytes it has had in all) into the signals a model-based
-// controller and a path scheduler need:
+// Package cc is what one end knows of a path it sends on, and how fast it
+// sends on it. An Estimator is a path's account: every datagram sent on it
+// is entered, and the peer's reports -- the highest packet it received on
+// the path, when by its own clock, how long it then held the report, and how
+// many packets and bytes it has had in all -- say what became of them:
 //
-//	BtlBw  -- bottleneck bandwidth, the windowed-max delivery rate (bytes/sec)
-//	MinRTT -- the windowed-min round-trip time
-//	Queue  -- the queueing delay on the way to the peer, and only on that way
-//	Loss   -- the fraction of what was sent that did not arrive
+//	the round trip, with the receiver's hold taken out
+//	the queue on the way to the peer, and only on that way
+//	the rate at which the peer took the bytes, by its own clock
+//	how much of what was sent arrived
 //
-// The round trip is measured with the receiver's hold taken out, and the queue
-// from the receiver's own arrival clock: the two clocks differ by an unknown
-// constant, which the minimum over a window removes. So a queue on the way back
-// -- the other direction's traffic -- is not read as one on the way out.
+// The queue and the rate are read on the receiver's clock: the two clocks
+// differ by an unknown constant, which the minimum over a window removes, and
+// the time a report spends coming back does not enter into either. So a
+// queue on the way back -- the other direction's traffic -- is not read as
+// one on the way out.
 //
-// These are exactly what Brutal makes the operator guess; here they are
-// measured (the BBR/Copa approach). A later pacer multiplies BtlBw by a gain and
-// uses RTT inflation above MinRTT -- not loss -- as the congestion signal, so a
-// lossy link does not trigger back-off (loss is recovered by package fec
-// instead). Estimator measures those signals and Pacer enforces the resulting
-// rate in the relay data path.
+// The account has one rate control (Rate), fed by nothing else, and whatever
+// sends on the path asks it how much may go: the stream layer for its
+// packets, the relay for application datagrams under congestion control.
+// There is one measurement of a path and one answer to how fast.
 package cc
 
 import (
@@ -34,23 +33,39 @@ import (
 type Estimator struct {
 	mu sync.Mutex
 
-	// sent is the last sendRing sends, each at the place its counter's low
-	// bits give: what a report needs is the send record of one recent packet,
-	// and this holds every packet up to sendRing-1 behind the newest. (It was
-	// a map that grew to as many entries and then dropped one at random for
-	// each new one: a report a thousand packets behind found its record nine
-	// times in ten, one ten thousand behind half the time, and every send
-	// paid for the map.) Made at the first send.
+	// sent is the last sends, each at the place its counter's low bits
+	// give: what a report needs is the send record of one recent packet, and
+	// this holds every packet up to its length less one behind the newest.
+	// (It was a map that grew to as many entries and then dropped one at
+	// random for each new one: a report a thousand packets behind found its
+	// record nine times in ten, one ten thousand behind half the time, and
+	// every send paid for the map.) Made at the first send, sendRing long,
+	// and longer when a window's worth on its way is more (lengthen).
 	sent []sendInfo
+	// What the packets between two reports were sent under: the last of
+	// them, a tagShare'th as many as sends, and the one sends go under now.
+	// A report ends it: the next send begins another.
+	tags  []sentTag
+	tag   sentTag
+	retag bool
 
-	minRTT    time.Duration
-	minRTTAt  time.Time
-	rttWindow time.Duration
-	lastRTT   time.Duration
+	lastRTT      time.Duration
+	rttSamples   uint64
+	srtt, rttvar time.Duration
 
-	btlBw    float64 // bytes/sec
-	btlBwAt  time.Time
-	bwWindow time.Duration
+	sum        uint64        // bytes sent on the path to fill it, in all: fillers are not counted
+	ackSum     uint64        // and up to the newest packet a report has named: the rest is on its way
+	lastSentAt time.Duration // when that packet went
+	// Sends are taken for held back by the sender -- less to send than
+	// fills the path -- until the receiver's bytes pass this; 0: they are not.
+	limitedUntil uint64
+	told         bool // a sender has said what it has waiting (Offer): limitedUntil means something
+	// Packets whose fate reports have told, and those of them that did not
+	// arrive: counted from the first report on, never aged or begun again.
+	fated, lost uint64
+	late        uint64 // arrived after a report had counted them out: owed to the next
+	rate        *Rate
+	heldAt      time.Time // when the rate last held a datagram back (Held)
 
 	epoch time.Time // the sender's clock zero for one-way delays: its first send
 
@@ -59,6 +74,10 @@ type Estimator struct {
 
 	last     Ack // the newest report: baseline for rate and loss
 	haveLast bool
+	// first: no report has come yet. The first is counted from nothing --
+	// a path's packets are numbered from its first -- where one after an
+	// outage or another flow only begins a count.
+	first bool
 
 	// Loss: packets sent and packets the receiver counted, each decayed with the
 	// same time constant so that the ratio follows the path.
@@ -89,6 +108,24 @@ type Sample struct {
 	RTT   time.Duration // round trip of the reported packet, the receiver's hold taken out; 0 if it was not tracked
 	Queue time.Duration // queueing delay on the way to the receiver, valid when RTT is
 }
+
+// sentTag is what the packets sent between two reports, under one state of
+// the rate control, have in common: what a report of one of them is
+// measured from.
+type sentTag struct {
+	n         uint32
+	delivered uint64        // the receiver's bytes, as the newest report had them
+	recvAt    time.Duration // and its clock at that report
+	sentAt    time.Duration // when the packet of that report went
+	clocked   bool          // recvAt is known
+	limited   bool          // sent with less to send than fills the path
+	phase     uint8         // the gain it was sent under (Rate.phase)
+	cycle     uint8         // and the gain cycle
+}
+
+// tagShare is how many sends are remembered to each tag: a report comes
+// every few packets.
+const tagShare = 8
 
 // lossTau is the time constant of the loss estimate. A path's loss moves over
 // minutes, not seconds (measured: a path's advantage over its neighbours lasts
@@ -135,21 +172,34 @@ func (w *windowedMin) min() (v time.Duration, ok bool) {
 type sendInfo struct {
 	ctr   uint64
 	at    time.Duration // since epoch
-	bytes int32
+	sum   uint64        // bytes sent on the path up to this one and with it
+	tag   uint32
+	bytes uint16
 	set   bool
+	told  bool // a report has named it: another measures no round trip by it
 }
 
-// sendRing is how many sends are remembered: at 1200 bytes a packet, a third
+// sendRing is how many sends are remembered at first: at 1200 bytes a packet, a third
 // of a second at 500 Mbit/s.
 const sendRing = 1 << 14
 
 // New returns an Estimator with 10-second min/max windows.
 func New() *Estimator {
 	return &Estimator{
-		rttWindow: 10 * time.Second,
-		bwWindow:  10 * time.Second,
-		owd:       windowedMin{window: 10 * time.Second},
+		owd:   windowedMin{window: 10 * time.Second},
+		rate:  NewRate(1200),
+		first: true,
 	}
+}
+
+// Sizes tells the account how large the path's datagrams are, which the
+// rate control's smallest and first windows are counted in.
+func (e *Estimator) Sizes(mss int) {
+	e.mu.Lock()
+	if r := e.rate; mss > 0 && r.mss != mss {
+		r.mss, r.initCwnd = mss, initCwndPackets*mss
+	}
+	e.mu.Unlock()
 }
 
 // NewAt is New with the sender's clock zero given. The estimators of the paths
@@ -162,17 +212,93 @@ func NewAt(epoch time.Time) *Estimator {
 }
 
 // OnSend records that the packet with monotonic counter ctr (wire size bytes)
-// left at time now.
-func (e *Estimator) OnSend(ctr uint64, bytes int, now time.Time) {
+// left at time now. filler: it was not sent because there was something to
+// send -- a keepalive, a report, a ping -- so what its delivery measures is
+// the sender's pause, not the path.
+func (e *Estimator) OnSend(ctr uint64, bytes int, now time.Time, filler bool) {
 	e.mu.Lock()
 	if e.epoch.IsZero() {
 		e.epoch = now
 	}
 	if e.sent == nil {
 		e.sent = make([]sendInfo, sendRing)
+		e.tags = make([]sentTag, sendRing/tagShare)
 	}
-	e.sent[ctr%sendRing] = sendInfo{ctr: ctr, at: now.Sub(e.epoch), bytes: int32(bytes), set: true}
+	at := now.Sub(e.epoch)
+	r := e.rate
+	idle := e.sum == e.ackSum
+	limited := filler || e.limitedUntil > 0 || r.mode == bbrProbeRTT
+	// A filler says nothing of whether the sender had anything to send: it
+	// leaves the gain cycle under way as it was, and what becomes of it is
+	// the path's, as with anything sent below the path's rate.
+	phase, cycle := r.phase(true), uint8(0)
+	if !filler {
+		phase, cycle = r.sendPhase(limited), r.cycleID(limited)
+	}
+	if g := &e.tag; e.retag || idle || g.n == 0 || g.limited != limited || g.phase != phase || g.cycle != cycle {
+		t := sentTag{n: g.n + 1, delivered: e.last.Bytes, recvAt: e.last.RecvAt, sentAt: e.lastSentAt,
+			clocked: e.haveLast, limited: limited, phase: phase, cycle: cycle}
+		if idle {
+			// Nothing is on its way: what is sent now is measured from
+			// now, and from when its first packet arrives at the soonest.
+			// The pause before it is the sender's.
+			t.sentAt = at
+			if d, ok := e.owd.min(); ok {
+				t.recvAt, t.clocked = at+d, true
+			} else {
+				t.clocked = false
+			}
+		}
+		e.tag, e.retag = t, false
+		e.tags[int(t.n)&(len(e.tags)-1)] = t
+	}
+	if phase == crPhase {
+		r.cr.sent += float64(bytes)
+	}
+	if !filler {
+		// A filler takes none of the path's window: an end that only
+		// reports and acknowledges hears of its own packets seldom, and
+		// what it has to say must not wait behind them.
+		e.sum += uint64(bytes)
+	}
+	si := &e.sent[ctr&uint64(len(e.sent)-1)]
+	if si.set && si.sum > e.ackSum && int(e.sum-e.ackSum) <= 2*r.cwnd() {
+		e.lengthen()
+		si = &e.sent[ctr&uint64(len(e.sent)-1)]
+	}
+	*si = sendInfo{ctr: ctr, at: at, sum: e.sum, tag: e.tag.n, bytes: uint16(min(bytes, math.MaxUint16)), set: true}
 	e.mu.Unlock()
+}
+
+// lengthen doubles how many sends are remembered, for a send that would
+// take the place of one no report has passed yet, of a sender its window
+// holds: no more is on its way than the window lets there be (twice it,
+// with a stripe's last repairs), so the rings are no longer than that. The
+// report of a send forgotten measures nothing and lets nothing more go: at
+// sendRing a round trip the window stayed shut, however fast the path. A
+// sender no window holds may hear no reports at all, and remembers no more
+// than it did.
+func (e *Estimator) lengthen() {
+	sent, tags := make([]sendInfo, 2*len(e.sent)), make([]sentTag, 2*len(e.tags))
+	for _, si := range e.sent {
+		if si.set {
+			sent[si.ctr&uint64(len(sent)-1)] = si
+		}
+	}
+	for _, g := range e.tags {
+		if g.n != 0 {
+			tags[int(g.n)&(len(tags)-1)] = g
+		}
+	}
+	e.sent, e.tags = sent, tags
+}
+
+// tagOf is the tag numbered n, if it is still kept.
+func (e *Estimator) tagOf(n uint32) *sentTag {
+	if g := &e.tags[int(n)&(len(e.tags)-1)]; g.n == n && n != 0 {
+		return g
+	}
+	return nil
 }
 
 // sentAt is the record of the send with counter ctr, if it is still kept.
@@ -180,20 +306,26 @@ func (e *Estimator) sentAt(ctr uint64) *sendInfo {
 	if e.sent == nil {
 		return nil
 	}
-	if si := &e.sent[ctr%sendRing]; si.set && si.ctr == ctr {
+	if si := &e.sent[ctr&uint64(len(e.sent)-1)]; si.set && si.ctr == ctr {
 		return si
 	}
 	return nil
 }
 
 // OnAck takes the receiver's report a, observed at now, and returns what it
-// says about the reported packet.
+// says about the reported packet. The rate control is told all of it.
 func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	var sample Sample
-	if si := e.sentAt(a.Ctr); si != nil {
+	var rs rateSample
+	r := e.rate
+	si := e.sentAt(a.Ctr)
+	if si != nil && si.told {
+		si = nil // a report of the same packet again measures nothing new
+	}
+	if si != nil {
 		// The receiver held the report for a.Hold: that is not the path's time.
 		// On a path faster than the clocks' steps the difference, or the whole
 		// elapsed time, can come out as nothing; a round trip is never nothing, and
@@ -202,8 +334,12 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 			rtt := max(elapsed-a.Hold, time.Microsecond)
 			sample.RTT = rtt
 			e.lastRTT = rtt
-			if e.minRTT == 0 || rtt < e.minRTT || now.Sub(e.minRTTAt) > e.rttWindow {
-				e.minRTT, e.minRTTAt = rtt, now
+			e.rttSamples++
+			if e.srtt == 0 {
+				e.srtt, e.rttvar = rtt, rtt/2
+			} else {
+				e.rttvar = (3*e.rttvar + (e.srtt - rtt).Abs()) / 4
+				e.srtt = (7*e.srtt + rtt) / 8
 			}
 			// Arrival by the receiver's clock less departure by this one: the way
 			// out's delay plus the constant by which the clocks differ. Its excess
@@ -211,8 +347,16 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 			owd := a.RecvAt - si.at
 			sample.Queue = owd - e.owd.add(owd, now)
 			e.queue = sample.Queue
+			rs.rtt = rtt
+			base := r.minRTT
+			if base == 0 || rtt < base {
+				base = rtt
+			}
+			rs.out = base + sample.Queue
+			rs.queue = sample.Queue
+			r.crRTT(rs.out)
 		}
-		si.set = false // a report of the same packet again measures nothing new
+		si.told = true
 	}
 
 	if e.haveLast && (a.Bytes < e.last.Bytes || a.Packets < e.last.Packets || a.Number < e.last.Number) {
@@ -221,18 +365,41 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 		// unsigned: their differences would wrap.
 		return sample
 	}
-	if e.haveLast {
-		// The rate at which the receiver took the bytes, by its own clock: the
-		// time the reports spent coming back does not enter into it. Nor does the
-		// hold: nothing arrives in order after a report's packet and before the
-		// report, so its totals are those of the moment that packet arrived.
-		dt := (a.RecvAt - e.last.RecvAt).Seconds()
-		db := float64(a.Bytes - e.last.Bytes)
-		if dt > 0 && db > 0 {
-			if rate := db / dt; rate > e.btlBw || now.Sub(e.btlBwAt) > e.bwWindow {
-				e.btlBw, e.btlBwAt = rate, now
+	if si != nil {
+		if g := e.tagOf(si.tag); g != nil {
+			// The rate at which the receiver took the bytes since the report
+			// this packet was sent after, by the receiver's own clock: the
+			// time the reports spent coming back does not enter into it. Nor
+			// does the hold: nothing arrives in order after a report's
+			// packet and before the report, so its totals are those of the
+			// moment that packet arrived. Before the receiver's clock is
+			// known, this end's, from the first send: the round trip in it
+			// makes the rate too low, not too high. And never over less
+			// time than the sending took.
+			interval := now.Sub(e.epoch) - g.sentAt
+			if g.clocked {
+				interval = a.RecvAt - g.recvAt
 			}
+			interval = max(interval, si.at-g.sentAt)
+			floor := r.minRTT
+			if floor <= 0 {
+				floor = time.Millisecond
+			}
+			if interval >= floor/2 && interval > 0 && a.Bytes > g.delivered {
+				rs.rate = float64(a.Bytes-g.delivered) / interval.Seconds()
+			}
+			rs.priorDelivered, rs.appLimited = g.delivered, g.limited
 		}
+		if si.sum > e.ackSum {
+			e.ackSum = si.sum
+		}
+		e.lastSentAt = si.at
+	}
+	if e.limitedUntil > 0 && a.Bytes > e.limitedUntil {
+		e.limitedUntil = 0
+	}
+	advanced := !e.haveLast || a.Bytes > e.last.Bytes || a.Number > e.last.Number
+	if e.haveLast || e.first {
 		if sent := a.Number - e.last.Number; sent > 0 {
 			e.decayLoss(now)
 			e.lossSent += float64(sent)
@@ -242,12 +409,76 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 				e.since[i].sent += float64(sent)
 				e.since[i].recv += float64(a.Packets - e.last.Packets)
 			}
+			e.span(a)
+		} else {
+			// Nothing new was sent, and more has arrived: packets a report
+			// had counted out. They are owed to the next span.
+			e.late += a.Packets - e.last.Packets
 		}
 	} else {
 		e.decayLoss(now) // the first report, or the first after SkipOutage: nothing to add, but time has passed
 	}
-	e.last, e.haveLast = a, true
+	e.last, e.haveLast, e.first = a, true, false
+	e.retag = true
+	if advanced {
+		r.onAck(now, a.Bytes, rs, int(e.sum-e.ackSum))
+	}
 	return sample
+}
+
+// span tells the rate control what became of the packets numbered above
+// the last report's, up to a's. Which arrived, the reports do not say: they
+// say how many did. Every packet of the span takes the same share. One that
+// arrives after a report has counted it out is counted to the next span: of
+// all that was sent, no more is taken for lost than was.
+func (e *Estimator) span(a Ack) {
+	from, to := e.last.Number, a.Number
+	sent := to - from
+	got := a.Packets - e.last.Packets + e.late
+	arrived := min(got, sent)
+	e.late = got - arrived
+	e.fated += sent
+	e.lost += sent - arrived
+	share := float64(arrived) / float64(sent)
+
+	if e.sent == nil {
+		return // reported on before anything was entered: there are no records to go by
+	}
+	// The bytes of each kind in the span, by the records still kept.
+	type kind struct {
+		phase, cycle uint8
+		bytes        float64
+	}
+	var kinds []kind
+	if ring := uint64(len(e.sent)); sent > ring {
+		from = to - ring
+	}
+	base := a.Ctr - a.Number
+	for n := from + 1; n <= to; n++ {
+		si := &e.sent[(base+n)&uint64(len(e.sent)-1)]
+		if !si.set || si.ctr != base+n {
+			continue
+		}
+		k := kind{phase: phaseUncounted}
+		if g := e.tagOf(si.tag); g != nil {
+			k.phase, k.cycle = g.phase, g.cycle
+		}
+		if i := len(kinds) - 1; i >= 0 && kinds[i].phase == k.phase && kinds[i].cycle == k.cycle {
+			kinds[i].bytes += float64(si.bytes)
+		} else {
+			k.bytes = float64(si.bytes)
+			kinds = append(kinds, k)
+		}
+	}
+	r := e.rate
+	for _, k := range kinds {
+		in := k.bytes * share
+		r.fateOf(k.phase, in, k.bytes-in)
+		r.cycleFateOf(k.cycle, k.phase, in, k.bytes-in)
+		if k.phase == crPhase {
+			r.crFate(in, k.bytes-in)
+		}
+	}
 }
 
 // Loss is the fraction of the packets sent on the path that the receiver has
@@ -325,10 +556,12 @@ func (e *Estimator) Out() (d time.Duration, ok bool) {
 // exchanged for another: the sends it remembers and its clock's zero stay.
 func (e *Estimator) Reset() {
 	e.mu.Lock()
-	e.minRTT, e.lastRTT, e.btlBw, e.queue = 0, 0, 0, 0
+	e.lastRTT, e.queue, e.srtt, e.rttvar = 0, 0, 0, 0
 	e.owd = windowedMin{window: e.owd.window}
 	e.lossSent, e.lossRecv, e.lossCounted, e.haveLast = 0, 0, 0, false
 	e.since = [Marks]struct{ sent, recv float64 }{}
+	e.last, e.lastSentAt, e.ackSum, e.limitedUntil, e.late, e.retag = Ack{}, 0, e.sum, 0, 0, true
+	e.rate = NewRate(e.rate.mss)
 	e.mu.Unlock()
 }
 
@@ -402,38 +635,32 @@ func (e *Estimator) LossSamples() float64 {
 // minLossPackets is how many packets a loss estimate needs behind it.
 const minLossPackets = 50
 
-// Queue is the last sample's queueing delay on the way to the peer.
-func (e *Estimator) Queue() time.Duration {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.queue
-}
-
-// MinRTT returns the windowed-minimum RTT (0 if none observed yet).
+// MinRTT is the path's round trip with no queue of this end's on it, as the
+// rate control holds it (0 before any).
 func (e *Estimator) MinRTT() time.Duration {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.minRTT
+	return e.rate.minRTT
 }
 
 // LastRTT returns the most recent RTT sample (0 if none yet).
+// RTTSamples is how many round trips have been sampled.
+func (e *Estimator) RTTSamples() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.rttSamples
+}
+
 func (e *Estimator) LastRTT() time.Duration {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.lastRTT
 }
 
-// BtlBw returns the windowed-maximum delivery rate in bytes/sec (0 if unknown).
+// BtlBw returns the rate the path delivers at, in bytes/sec, as the rate
+// control has it (0 if unknown).
 func (e *Estimator) BtlBw() float64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.btlBw
-}
-
-// BDP returns the bandwidth-delay product in bytes -- the natural in-flight
-// target a pacer aims for.
-func (e *Estimator) BDP() float64 {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.btlBw * e.minRTT.Seconds()
+	return e.rate.bw.get()
 }

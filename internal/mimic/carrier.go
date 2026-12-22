@@ -491,7 +491,7 @@ func (c *ClientHandshake) try(in []byte) (sess *crypto.Session, keep bool, err e
 // It keeps the responder that remembers the ephemeral keys it has accepted, so
 // it must live as long as a flight could be replayed.
 type Server struct {
-	psks        [][]byte
+	psks        atomic.Pointer[[][]byte] // as the responder has them (SetKeys)
 	resp        *crypto.Responder
 	shape       Shape
 	tlsFlights  atomic.Pointer[[]TLSFlight]    // the shapes its answers over TCP take, once told
@@ -501,8 +501,22 @@ type Server struct {
 // NewServer makes a server for the passwords psks, one per client, with the
 // shape its handshakes take.
 func NewServer(psks [][]byte, shape Shape) *Server {
-	return &Server{psks: psks, resp: crypto.NewMultiResponder(psks), shape: shape}
+	s := &Server{resp: crypto.NewMultiResponder(psks), shape: shape}
+	ks := append([][]byte(nil), psks...)
+	s.psks.Store(&ks)
+	return s
 }
+
+// SetKeys replaces the passwords, each keeping its place as the responder's
+// do (crypto.Responder.SetKeys).
+func (s *Server) SetKeys(psks [][]byte) {
+	ks := append([][]byte(nil), psks...)
+	s.psks.Store(&ks)
+	s.resp.SetKeys(psks)
+}
+
+// key is the password at place i.
+func (s *Server) key(i int) []byte { return (*s.psks.Load())[i] }
 
 // Responder is the responder the server accepts handshakes with, for a caller to
 // say what it announces.
@@ -595,9 +609,9 @@ func (s *Server) answerFlight(datagrams [][]byte, serverSCID []byte) (flight [][
 		// The server's connection ID is the one the client's data packets will
 		// be sent to, as a QUIC server's is: the session's first path's, or that
 		// of the path the handshake is for.
-		id := ConnID(s.psks[key], sess.ID(), 0)
+		id := ConnID(s.key(key), sess.ID(), 0)
 		if path != nil {
-			id = ConnID(s.psks[key], path.SID, path.Path)
+			id = ConnID(s.key(key), path.SID, path.Path)
 		}
 		serverSCID = id[:]
 	}
@@ -624,12 +638,12 @@ func (s *Server) answerFlight(datagrams [][]byte, serverSCID []byte) (flight [][
 	ack := []byte{FrameAck}
 	ack = appendVarint(ack, largest, 0)
 	ack = append(ack, 0, 0, 0) // no delay to speak of, no further ranges, the first range the one packet
-	hp, err := handshakeHP(s.psks[key], init.X25519, reply.X25519)
+	hp, err := handshakeHP(s.key(key), init.X25519, reply.X25519)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
 	// The reply's packet ends with the ServerHello's last bytes again, masked.
-	mask, err := helloTailMask(s.psks[key], init.X25519)
+	mask, err := helloTailMask(s.key(key), init.X25519)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}

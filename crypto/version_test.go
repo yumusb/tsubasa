@@ -79,56 +79,6 @@ func TestHandshakeSettlesOnTheHighestCommonVersion(t *testing.T) {
 	}
 }
 
-// 1.0.0-rc.2 announced its streams with bits this build has given up, because
-// their packets are no longer the ones read. With such a peer, at either end,
-// there is a session, no streams in it, and this build can tell why.
-func TestAPeerOfTheOldStreamsGetsASessionWithoutThem(t *testing.T) {
-	old := CapPQ | CapOldStream // what 1.0.0-rc.2 announced
-	for _, c := range []struct {
-		who            string
-		client, server Caps
-	}{{"an old client", old, Capabilities}, {"an old server", Capabilities, old}} {
-		i, _ := NewInitiator(versionPSK)
-		i.Announce(c.client)
-		r := NewResponder(versionPSK)
-		r.Announce(c.server)
-		hello, err := i.Hello()
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, srv, err := r.Accept(hello)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cli, err := i.Finish(resp)
-		if err != nil {
-			t.Fatal(err)
-		}
-		newer, older := srv, cli
-		if c.server == old {
-			newer, older = cli, srv
-		}
-		if cli.Has(CapStream) || srv.Has(CapStream) || cli.Has(CapDatagram) || srv.Has(CapDatagram) || cli.Has(1<<1) || srv.Has(1<<1) {
-			t.Errorf("%s: streams in the session (%05b, %05b)", c.who, cli.caps, srv.caps)
-		}
-		if !cli.Has(CapPQ) || !srv.Has(CapPQ) {
-			t.Errorf("%s: what both ends have is not in the session (%05b, %05b)", c.who, cli.caps, srv.caps)
-		}
-		if !newer.PeerAnnounced(CapOldStream) || newer.PeerAnnounced(CapStream) {
-			t.Errorf("%s: the newer end does not see what its peer announced (%05b)", c.who, newer.peer)
-		}
-		if older.PeerAnnounced(CapOldStream) || !older.PeerAnnounced(CapStream) {
-			t.Errorf("%s: the older end is told of streams it was not offered (%05b)", c.who, older.peer)
-		}
-		if pt, err := srv.Open(cli.Seal([]byte("as packets"))); err != nil || string(pt) != "as packets" {
-			t.Errorf("%s: data over the session: %q, %v", c.who, pt, err)
-		}
-	}
-	if Capabilities&CapOldStream != 0 {
-		t.Error("this build announces the streams of 1.0.0-rc.2")
-	}
-}
-
 // A session counts what arrived of its peer's packets and how many the peer
 // had sent by the highest of them: a packet lost on the way is the difference,
 // one that comes twice is counted once.
@@ -212,7 +162,7 @@ func TestHandshakeWithNoCommonVersionSaysSo(t *testing.T) {
 // a handshake may be longer than 128 bytes: both are how a later build adds to
 // the handshake without losing this one.
 func TestHandshakeSkipsWhatItDoesNotKnow(t *testing.T) {
-	versions := []byte{fieldVersions, 2, 1, 1}
+	versions := []byte{fieldVersions, 2, Version, Version}
 	unknown := []byte{0x7e, 5, 'l', 'a', 't', 'e', 'r'}
 	for name, fields := range map[string][]byte{
 		"unknown field first":  append(append([]byte{}, unknown...), versions...),
@@ -221,7 +171,7 @@ func TestHandshakeSkipsWhatItDoesNotKnow(t *testing.T) {
 	} {
 		hello := forgeInit(t, versionPSK, append(now8(), fields...))
 		_, sess, err := NewResponder(versionPSK).Accept(hello)
-		if err != nil || sess == nil || sess.Version() != 1 {
+		if err != nil || sess == nil || sess.Version() != Version {
 			t.Errorf("%s: %v", name, err)
 		}
 	}

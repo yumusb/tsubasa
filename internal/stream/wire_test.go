@@ -9,60 +9,60 @@ import (
 	"testing"
 )
 
-func parsePacket(p []byte) (uint64, uint64, []frame, error) {
-	return parsePacketInto(p, nil)
-}
+func parsePacket(p []byte) (uint64, uint64, []frame, error) { return parsePacketInto(p, nil) }
 
-func TestPacketFrameScratch(t *testing.T) {
-	var scratch [inlineFrames]frame
+// A packet's frames go in the room its reader gives them, as many as fit, and
+// those past it where append puts them: the same frames either way. (By
+// PatchouliTC, pull request 22.)
+func TestFramesGoInTheRoomGiven(t *testing.T) {
+	var room [inlineFrames]frame
 	for _, empty := range [][]byte{{0, 0}, {1, 0}} {
-		if _, _, fs, err := parsePacketInto(empty, scratch[:]); err != nil || fs != nil {
-			t.Fatalf("empty packet %x: frames=%v err=%v", empty, fs, err)
+		if _, _, fs, err := parsePacketInto(empty, room[:]); err != nil || len(fs) != 0 {
+			t.Fatalf("an empty packet %x: %d frames, %v", empty, len(fs), err)
 		}
 	}
-	p := reportPart(nil, appendSeen(nil, 1, 2))
-	p = append(p, 7, 1) // packet number and distance to the watermark
+	p := reportPart(nil, appendTally(nil, &tally{largest: 9, next: 7}))
+	p = append(p, 7, 1) // the packet's number, and its watermark one below
 	for i := 1; i <= 16; i++ {
 		p = appendDatagram(p, 3, []byte{byte(i)})
-		pn, below, got, err := parsePacketInto(p, scratch[:])
+		pn, below, got, err := parsePacketInto(p, room[:])
 		if err != nil || pn != 7 || below != 1 || len(got) != i+1 {
-			t.Fatalf("%d datagrams: pn=%d below=%d frames=%d err=%v", i, pn, below, len(got), err)
+			t.Fatalf("%d datagrams: packet %d, below %d, %d frames, %v", i, pn, below, len(got), err)
 		}
-		if len(got) <= len(scratch) && &got[0] != &scratch[0] {
-			t.Fatal("short frame list did not use scratch")
+		if len(got) <= len(room) && &got[0] != &room[0] {
+			t.Fatalf("%d frames, room for %d: not put there", len(got), len(room))
 		}
-		_, _, want, _ := parsePacket(p)
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("scratch changed the frames for %d datagrams", i)
+		if _, _, want, _ := parsePacket(p); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%d datagrams: the frames put in the room are not those parsed alone", i)
 		}
 	}
 }
 
 func BenchmarkParsePacket(b *testing.B) {
 	data := appendMember(appendStream([]byte{7, 1}, 3, 0, make([]byte, 1200), false), 1, 1)
-	mixed := append(reportPart(nil, appendSeen(nil, 1, 2)), data...)
+	reported := append(reportPart(nil, appendTally(nil, &tally{largest: 9, next: 7})), data...)
 	batch := []byte{7, 1}
 	for range 16 {
 		batch = appendDatagram(batch, 3, make([]byte, 64))
 	}
 	batch = appendMember(batch, 1, 1)
-	for _, tc := range []struct {
+	for _, c := range []struct {
 		name string
 		p    []byte
-	}{{"data", data}, {"mixed", mixed}, {"batch", batch}} {
-		b.Run(tc.name+"/nil", func(b *testing.B) {
+	}{{"data", data}, {"reported", reported}, {"batch", batch}} {
+		b.Run(c.name+"/alone", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, _, _, err := parsePacket(tc.p); err != nil {
+				if _, _, _, err := parsePacket(c.p); err != nil {
 					b.Fatal(err)
 				}
 			}
 		})
-		b.Run(tc.name+"/scratch", func(b *testing.B) {
+		b.Run(c.name+"/room", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				var scratch [inlineFrames]frame
-				if _, _, _, err := parsePacketInto(tc.p, scratch[:]); err != nil {
+				var room [inlineFrames]frame
+				if _, _, _, err := parsePacketInto(c.p, room[:]); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -71,9 +71,9 @@ func BenchmarkParsePacket(b *testing.B) {
 }
 
 func TestPacketRoundTrip(t *testing.T) {
-	told := &tally{largest: 1200, delay: 2500, settled: 1190, next: 1100, missing: 41, bytes: 1 << 31, ahead: 9000, more: true,
+	told := &tally{largest: 1200, settled: 1190, next: 1100, more: true,
 		stripes: []heldStripe{{first: 936, packets: 60, repairs: 3}, {first: 1000, whole: true}, {first: 1064, repairs: 1}}}
-	p := reportPart(nil, appendSeen(appendTally(nil, told), 37, 512))
+	p := reportPart(nil, appendTally(nil, told))
 	own := len(p)
 	p = binary.AppendUvarint(p, 77)
 	p = binary.AppendUvarint(p, 12) // the watermark: packet 65
@@ -86,16 +86,14 @@ func TestPacketRoundTrip(t *testing.T) {
 	p = appendRepair(p, 1000, 300, 256, 0xC0FFEE01, []byte("coded symbol"))
 	p = appendMember(p, 255, 12)
 	pn, below, fs, err := parsePacket(p)
-	if err != nil || pn != 77 || below != 12 || len(fs) != 10 {
+	if err != nil || pn != 77 || below != 12 || len(fs) != 9 {
 		t.Fatalf("pn %d, watermark %d below it, %d frames, err %v", pn, below, len(fs), err)
 	}
 	// The reports first, as they are in the packet.
 	if w := fs[0]; w.typ != fTally || !reflect.DeepEqual(w.tally, told) {
 		t.Fatalf("tally: %+v, want %+v", w.tally, told)
 	}
-	if s := fs[1]; s.typ != fSeen || s.off != 37 || s.max != 512 {
-		t.Fatalf("seen: %+v", s)
-	}
+	fs = append(fs[:1:1], append([]frame{{}}, fs[1:]...)...) // the rest by the places they had with a second report before them
 	if fs[2].typ != fOpen || fs[2].id != 3 || fs[2].addr != "example.com:443" {
 		t.Fatalf("open: %+v", fs[2])
 	}
@@ -125,7 +123,7 @@ func TestPacketRoundTrip(t *testing.T) {
 		t.Fatalf("the packet without its reports: pn %d, %d frames, err %v", pn, len(fs), err)
 	}
 	// Reports alone have no number.
-	if pn, _, fs, err := parsePacket(p[:own]); err != nil || pn != 0 || len(fs) != 2 || len(ownPart(p[:own])) != 0 {
+	if pn, _, fs, err := parsePacket(p[:own]); err != nil || pn != 0 || len(fs) != 1 || len(ownPart(p[:own])) != 0 {
 		t.Fatalf("reports alone: pn %d, %d frames, err %v", pn, len(fs), err)
 	}
 	// Each part holds its own kind of frame and no other.
@@ -136,9 +134,6 @@ func TestPacketRoundTrip(t *testing.T) {
 	if _, _, _, err := parsePacket(reportPart(nil, []byte{fPing})); err == nil {
 		t.Fatal("a PING was read among the reports")
 	}
-	if _, _, _, err := parsePacket(reportPart(nil, appendSeen(nil, 9, 8))); err == nil {
-		t.Fatal("a count of 9 lost of 8 was read")
-	}
 	if _, _, _, err := parsePacket(binary.AppendUvarint(binary.AppendUvarint(reportPart(nil, appendTally(nil, &tally{largest: 1, settled: 2, next: 2})), 0), 0)); err == nil {
 		t.Fatal("content numbered 0 was read")
 	}
@@ -146,7 +141,7 @@ func TestPacketRoundTrip(t *testing.T) {
 
 // Every truncation of a valid packet is refused, never a panic.
 func TestTruncatedPacketsAreRefused(t *testing.T) {
-	p := reportPart(nil, appendTally(nil, &tally{largest: 9, delay: 7, settled: 8, next: 3, missing: 2, bytes: 5000, ahead: 1200,
+	p := reportPart(nil, appendTally(nil, &tally{largest: 9, settled: 8, next: 3,
 		stripes: []heldStripe{{first: 1, packets: 2}, {first: 5, whole: true}}}))
 	p = binary.AppendUvarint(binary.AppendUvarint(p, 1), 0)
 	p = appendOpen(p, 1, "a.b:1")
@@ -168,7 +163,7 @@ func TestTruncatedPacketsAreRefused(t *testing.T) {
 }
 
 func FuzzParsePacket(f *testing.F) {
-	p := reportPart(nil, appendTally(nil, &tally{largest: 9, delay: 7, settled: 8, next: 3, bytes: 5000, stripes: []heldStripe{{first: 1, packets: 2}}}))
+	p := reportPart(nil, appendTally(nil, &tally{largest: 9, settled: 8, next: 3, stripes: []heldStripe{{first: 1, packets: 2}}}))
 	f.Add(binary.AppendUvarint(binary.AppendUvarint(p, 1), 0))
 	f.Fuzz(func(t *testing.T, b []byte) { _, _, _, _ = parsePacket(b) })
 }

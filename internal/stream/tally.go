@@ -9,10 +9,15 @@ import (
 
 // A report is the state of the receiver's account, whole each time it is
 // sent: how far the numbers that reached it go, up to where nothing more is
-// waited for, how much has come, and what it holds of each stripe it does
-// not know to be whole. It is not a list of what arrived since the last one.
-// A report that is lost took nothing with it that the next does not say, and
-// none is numbered, kept or acknowledged.
+// waited for, and what it holds of each stripe it does not know to be
+// whole. It is not a list of what arrived since the last one. A report that
+// is lost took nothing with it that the next does not say, and none is
+// numbered, kept or acknowledged.
+//
+// It says which packets the far end has, and nothing of the path: when they
+// arrived, how fast, how many of all that were sent. That is the tunnel's
+// to say, in its own report of the path, which goes with this one
+// (Config.Reporting) and counts every datagram, not only this layer's.
 //
 // What "nothing more is waited for" means is the receiver's to say: it sees
 // the order packets come in, and the sender only what it is told. Packets
@@ -36,12 +41,8 @@ const (
 // tally is what a report says.
 type tally struct {
 	largest uint64 // the largest number that has arrived
-	delay   uint64 // microseconds since it did
 	settled uint64 // below this number nothing more is waited for
 	next    uint64 // every number below this one, from the watermark up, is there: arrived or rebuilt
-	missing uint64 // numbers below settled that have not arrived, of all there have been
-	bytes   uint64 // of the packets that arrived, all there have been
-	ahead   uint64 // and of those at or above settled
 	// The stripes it has something of and does not know to be whole, from
 	// the one next is in, oldest first; with more, there are others after
 	// the last named, of which nothing is said.
@@ -67,8 +68,7 @@ type heldStripe struct {
 // gap is largest less the stripe's first packet for the first stripe, and
 // for the others the first packet less that of the stripe before.
 func appendTally(b []byte, t *tally) []byte {
-	b = putUv(putUv(putUv(putUv(append(b, fTally), t.largest), t.delay), t.largest+1-t.settled), t.largest+1-t.next)
-	b = putUv(putUv(putUv(b, t.missing), t.bytes), t.ahead)
+	b = putUv(putUv(putUv(append(b, fTally), t.largest), t.largest+1-t.settled), t.largest+1-t.next)
 	n := uint64(len(t.stripes)) << 1
 	if t.more {
 		n |= 1
@@ -106,9 +106,7 @@ func readTallyInto(r *reader, dst *tally) *tally {
 		t = &tally{}
 	}
 	t.largest = r.uv()
-	t.delay = r.uv()
 	settled, next := r.uv(), r.uv()
-	t.missing, t.bytes, t.ahead = r.uv(), r.uv(), r.uv()
 	n := r.uv()
 	if r.err != nil || settled > t.largest+1 || next > t.largest+1 || n>>1 > maxStripesNamed {
 		return nil
@@ -152,11 +150,12 @@ type arrivals struct {
 	topAt   time.Time // and when
 	settled uint64    // below this nothing more is waited for
 	next    uint64    // every number below this, from the watermark up, is here (Conn.recvNext)
-	sizes   []uint16  // from settled up: the size of each number that has arrived, 0 for one that has not
+	here    []bool    // from settled up: whether each number has arrived
 	open    int       // how many of those have not
-	missing uint64    // numbers the settled mark passed that had not arrived, less those that came after all
-	bytes   uint64    // of all that arrived
-	ahead   uint64    // of those at or above settled
+
+	// The numbers the settled mark has passed, and those of them that had
+	// not arrived: what the way here loses, as this end counts it.
+	passed, gone uint64
 
 	// Each number that was the largest when it arrived, and when: the last
 	// arrivalSpan or so. The settled mark has gone past the first `past`.
@@ -177,7 +176,7 @@ func (a *arrivals) lateness() time.Duration { return max(a.late, a.lateWas) }
 
 // add counts a packet that arrived. fresh says that it is not known to have
 // been here before, which below the settled mark only the caller can tell.
-func (a *arrivals) add(pn uint64, size int, now time.Time, fresh bool) {
+func (a *arrivals) add(pn uint64, now time.Time, fresh bool) {
 	if a.settled == 0 {
 		a.settled = 1 // packets are numbered from 1
 	}
@@ -186,23 +185,16 @@ func (a *arrivals) add(pn uint64, size int, now time.Time, fresh bool) {
 			a.settleTo(pn - arrivalSpan) // too far ahead of what is open to keep it all open
 		}
 		i := pn - a.settled
-		for uint64(len(a.sizes)) <= i {
-			a.sizes = append(a.sizes, 0)
+		for uint64(len(a.here)) <= i {
+			a.here = append(a.here, false)
 			a.open++
 		}
-		if a.sizes[i] != 0 {
-			return // here already
+		if a.here[i] {
+			return
 		}
-		a.sizes[i] = uint16(min(max(size, 1), 1<<16-1))
+		a.here[i] = true
 		a.open--
-		a.ahead += uint64(a.sizes[i])
-		a.bytes += uint64(a.sizes[i])
-	} else if fresh {
-		a.bytes += uint64(size)
-		if a.missing > 0 {
-			a.missing-- // counted missing, and it came after all
-		}
-	} else {
+	} else if !fresh {
 		return
 	}
 	if a.lateIn++; a.lateIn >= lateSpan {
@@ -253,21 +245,20 @@ func (a *arrivals) settleTo(w uint64) (lost bool) {
 		return false
 	}
 	n := w - a.settled
-	for _, s := range a.sizes[:min(n, uint64(len(a.sizes)))] {
-		if s != 0 {
-			a.ahead -= uint64(s)
-		} else {
+	a.passed += n
+	for _, here := range a.here[:min(n, uint64(len(a.here)))] {
+		if !here {
 			a.open--
-			a.missing++
+			a.gone++
 			lost = true
 		}
 	}
-	if n > uint64(len(a.sizes)) {
-		a.missing += n - uint64(len(a.sizes))
+	if n > uint64(len(a.here)) {
 		lost = true
-		a.sizes = a.sizes[:0]
+		a.gone += n - uint64(len(a.here))
+		a.here = a.here[:0]
 	} else {
-		a.sizes = a.sizes[n:]
+		a.here = a.here[n:]
 	}
 	a.settled = w
 	for a.past < len(a.tops) && a.tops[a.past].n < w {
@@ -308,8 +299,7 @@ func (c *Conn) appendReport(b []byte, now time.Time) []byte {
 	// brought it and could not be kept. The report says no more than next's
 	// place among what did arrive.
 	next := c.recvNext()
-	t := tally{largest: a.top, delay: uint64(now.Sub(a.topAt) / time.Microsecond), settled: a.settled, next: min(next, a.top+1),
-		missing: a.missing, bytes: a.bytes, ahead: a.ahead}
+	t := tally{largest: a.top, settled: a.settled, next: min(next, a.top+1)}
 	c.setsBelow(next)
 	n := min(len(c.sets), maxStripesNamed)
 	t.more = n < len(c.sets)
@@ -324,10 +314,10 @@ func (c *Conn) appendReport(b []byte, now time.Time) []byte {
 // ---- the sender's reading of it ----
 
 // farState is the far end's account as its last report said it. The next
-// is not to say less: reports have no numbers, and over several paths an
-// older one may come after a newer.
+// is not to say less: reports have no numbers, and an older one may come
+// after a newer.
 type farState struct {
-	largest, settled, next, bytes, ahead, missing uint64
+	largest, settled, next uint64
 }
 
 // sent is the packet numbered pn, if the far end's settled mark has not
@@ -339,105 +329,43 @@ func (c *Conn) sent(pn uint64) *sentPacket {
 	return c.unacked[pn-c.unacked[0].pn]
 }
 
-// onTally takes a report: everything the sender knows of what became of
-// its packets.
+// onTally takes a report: everything the sender knows of which of its
+// packets the far end has.
 func (c *Conn) onTally(t *tally, now time.Time) {
 	if t.largest > c.pn {
 		c.gone()
 		return
 	}
 	was := c.far
-	if t.bytes < was.bytes || t.settled < was.settled || t.next < was.next || t.largest < was.largest {
+	if t.settled < was.settled || t.next < was.next || t.largest < was.largest {
 		return // older than one heard already
 	}
-	c.far = farState{t.largest, t.settled, t.next, t.bytes, t.ahead, t.missing}
-	// What has arrived, by the far end's count of bytes.
-	if t.bytes > was.bytes {
-		c.delivered, c.deliveredAt = t.bytes, now
-		c.ptoCount = 0
-	}
-	// The round trip and the rate, by the packet that is now the largest
-	// to have arrived: when it went, and how much had arrived by then.
-	var rs rateSample
+	c.far = farState{t.largest, t.settled, t.next}
 	if p := c.sent(t.largest); p != nil && t.largest > was.largest {
 		c.markHeard(p.mark)
-		sample := now.Sub(p.at)
-		if sample <= 0 {
-			// Shorter than the clock can tell (Windows reads it in steps of
-			// half a millisecond): a round trip all the same.
-			sample = time.Microsecond
-		}
-		c.updateRTT(sample, time.Duration(t.delay)*time.Microsecond)
-		c.crRTT(sample)
-		rs.rtt = c.latestRTT
-		if c.minRTT > 0 && c.latestRTT > 8*c.minRTT+20*time.Millisecond {
-			c.note("rtt sample %v for pn %d (held %dus, min %v)", c.latestRTT, t.largest, t.delay, c.minRTT)
-		}
-		c.firstSentAt = p.at
-		interval := p.at.Sub(p.firstSentAt)
-		if ack := now.Sub(p.deliveredAt); ack > interval {
-			interval = ack
-		}
-		floor := c.minRTT
-		if floor <= 0 {
-			floor = time.Millisecond
-		}
-		if interval >= floor/2 && interval > 0 && c.delivered > p.delivered {
-			rs.rate = float64(c.delivered-p.delivered) / interval.Seconds()
-		}
-		rs.priorDelivered = p.delivered
-		rs.appLimited = p.appLimited
 	}
-	if c.appLimitedUntil > 0 && c.delivered > c.appLimitedUntil {
-		c.appLimitedUntil = 0
-	}
-	c.settle(t, &was)
-	c.inflight = max(c.listed-int(t.ahead), 0)
+	c.settle(t)
 	c.stripesHeld(t, now)
-	if t.bytes > was.bytes || t.settled > was.settled {
-		before := c.cc.bw.get()
-		c.cc.onAck(now, c.delivered, rs, c.inflight)
-		if after := c.cc.bw.get(); after < before/2 {
-			c.note("bw %.0f -> %.0f: sample %.0f app-limited %v round %d", before, after, rs.rate, rs.appLimited, c.cc.round)
-		}
-	}
 }
 
-// settle takes out of the account of what is on its way the packets the far
-// end waits for no longer: each has arrived or is lost. Which, the report
-// does not say: it says how many numbers are missing below the mark and how
-// many bytes arrived there. Every packet settled together takes the same
-// share of each.
-func (c *Conn) settle(t *tally, was *farState) {
+// settle takes off the list the packets the far end waits for no longer:
+// each has arrived or is lost, and its stripe says which.
+func (c *Conn) settle(t *tally) {
 	n, sent := 0, 0
 	for n < len(c.unacked) && c.unacked[n].pn < t.settled {
 		sent += c.unacked[n].size
 		n++
 	}
-	missing := int64(t.missing) - int64(was.missing)
-	if missing < 0 {
-		c.spurious += uint64(-missing) // counted missing, and they came after all
-		missing = 0
-	}
-	c.lostCount = t.missing
 	if n == 0 {
 		return
 	}
-	arrived := float64(t.bytes-t.ahead) - float64(was.bytes-was.ahead)
-	share := min(max(arrived/float64(sent), 0), 1)
 	for i, p := range c.unacked[:n] {
-		got := float64(p.size) * share
-		c.cc.fateOf(p.phase, got, float64(p.size)-got)
-		c.cc.cycleFateOf(p.cycle, p.phase, got, float64(p.size)-got)
-		c.crFate(p, got, float64(p.size)-got)
 		c.unacked[i] = nil
 		p.release()
 	}
-	c.loss.fates(n, int(min(missing, int64(n))))
 	c.unacked = c.unacked[n:]
 	c.listed -= sent
 	c.settled += uint64(sent)
-	c.lostBytes = c.settled - min(c.settled, t.bytes-t.ahead)
 	c.compact()
 }
 

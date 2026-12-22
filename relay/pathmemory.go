@@ -7,6 +7,8 @@ import (
 	"time"
 
 	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
+
+	"github.com/AFK-in-RL/tsubasa/internal/cc"
 )
 
 // What a server remembers of each client's path, for the next stream
@@ -32,7 +34,7 @@ type pathKey struct {
 }
 
 type pathMemory struct {
-	r  rstream.Resume
+	r  cc.Resume
 	at time.Time
 }
 
@@ -72,7 +74,7 @@ func pathKeys(key *serverKey, a netip.Addr) []pathKey {
 
 // recallPath returns what is remembered of the path a client of key at a is
 // on, scaled for how wide a match it was; level says which (0: the address).
-func (s *Server) recallPath(key *serverKey, a netip.Addr, now time.Time) (r *rstream.Resume, level int) {
+func (s *Server) recallPath(key *serverKey, a netip.Addr, now time.Time) (r *cc.Resume, level int) {
 	s.streamMu.Lock()
 	defer s.streamMu.Unlock()
 	for i, k := range pathKeys(key, a) {
@@ -110,7 +112,7 @@ func (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, no
 				}
 			}
 		}
-		s.pathMem[k] = pathMemory{rstream.Resume{Bandwidth: st.Bandwidth, MinRTT: st.MinRTT, Loss: max(st.Loss, 0), Seen: st.PacketLoss}, now}
+		s.pathMem[k] = pathMemory{cc.Resume{Bandwidth: st.Bandwidth, MinRTT: st.MinRTT, Loss: max(st.Loss, 0), Seen: st.PacketLoss}, now}
 	}
 }
 

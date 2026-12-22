@@ -7,6 +7,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,19 +16,36 @@ import (
 	"github.com/AFK-in-RL/tsubasa/streamconn"
 )
 
-// chanApp is an in-memory appPort for tests: push a datagram on `in`, read what
+// chanApp is an in-memory PacketIO for tests: push a datagram on `in`, read what
 // the transport delivers back on `out`.
 type chanApp struct {
 	in  chan []byte
 	out chan []byte
+
+	once sync.Once
+	wake chan struct{}
+}
+
+func (a *chanApp) woken() chan struct{} {
+	a.once.Do(func() { a.wake = make(chan struct{}, 1) })
+	return a.wake
 }
 
 func (a *chanApp) ReadPacket() ([]byte, error) {
 	select {
 	case p := <-a.in:
 		return p, nil
+	case <-a.woken():
+		return nil, errUpTimeout
 	case <-time.After(500 * time.Millisecond):
 		return nil, errUpTimeout // lets the loop re-check ctx
+	}
+}
+
+func (a *chanApp) WakeRead() {
+	select {
+	case a.woken() <- struct{}{}:
+	default:
 	}
 }
 func (a *chanApp) WritePacket(p []byte) error {

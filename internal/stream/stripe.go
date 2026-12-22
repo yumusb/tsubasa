@@ -8,6 +8,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/internal/cc"
 	"github.com/AFK-in-RL/tsubasa/internal/fec"
 )
 
@@ -106,7 +107,8 @@ const (
 	// repairHeader is the most a repair takes besides its symbol: frame
 	// type, first packet, span, count, seed, length.
 	repairHeader = 1 + 10 + 2 + 2 + 4 + 3
-	reportRepeat = 3 // reports that go, by themselves if need be, when a stripe becomes whole
+	reportRepeat = 3  // reports that go, by themselves if need be, when a stripe becomes whole
+	reportMost   = 16 // and the most that go for anything a report says
 	// markDelay: a sender with every stripe whole and nothing sent since to
 	// say so sends a ping after this long, for the watermark in it: the far
 	// end keeps the last packets of a burst until it hears they are done
@@ -142,10 +144,19 @@ var bulk = 0.5
 // four lost for a second, the repairs of the next half second were still
 // sized for that, on a path that by then lost one in ten -- at 9 Mbit/s,
 // half a megabyte sent in place of data. So the last 64 packets are counted
-// by themselves, and when their share is further from the long one than
-// chance takes a share of 64 (three standard errors), the path has changed:
+// by themselves, and when the long share makes as many lost as theirs, or a
+// count further from it, less likely than cc.LossAlarm, the path has changed:
 // the long share starts again from theirs, and once more 64 packets on, when
 // all 64 are of the path as it has become.
+//
+// The question is asked after every packet. Asked whether the last 64 were
+// three standard errors from the long share -- of a count that is far from
+// normal at a few per cent: on a path losing 2 % that is five lost, which
+// chance gives one window in a hundred -- it was answered yes several times
+// a second at 100 Mbit/s, and the share sized repairs at under 0.4 % a tenth
+// of the time and over 6 % another tenth. At one window in two thousand it
+// takes seven lost there; a path that begins to lose a fifth after losing
+// nothing is seen at its third loss, and one that stops, after 64 packets.
 type lossShare struct {
 	share  float64
 	seen   int    // packets it rests on, up to lossSpan
@@ -188,18 +199,22 @@ func (l *lossShare) fate(lost bool) {
 	if l.filled < lossRecent {
 		return
 	}
-	late := float64(bits.OnesCount64(l.recent)) / lossRecent
+	k := bits.OnesCount64(l.recent)
 	if l.settle > 0 {
 		if l.settle--; l.settle == 0 {
-			l.share, l.seen = late, lossRecent
+			l.share, l.seen = float64(k)/lossRecent, lossRecent
 		}
 		return
 	}
-	if l.seen > lossRecent {
-		p := min(max(l.share, 1.0/lossRecent), 1-1.0/lossRecent) // a share of none or all has no error to speak of
-		if d := late - l.share; d*d > 9*p*(1-p)/lossRecent {
-			l.share, l.seen, l.settle = late, lossRecent, lossRecent
-		}
+	if l.seen <= lossRecent {
+		return
+	}
+	// How likely the long share makes this many lost, or a count further
+	// from it, of 64. A share of none or all would make any other count
+	// impossible: it is held a packet in the span from either.
+	p := min(max(l.share, 1.0/lossSpan), 1-1.0/lossSpan)
+	if cc.TooFew(lossRecent, k, p) || cc.TooMany(lossRecent, k, p) {
+		l.share, l.seen, l.settle = float64(k)/lossRecent, lossRecent, lossRecent
 	}
 }
 
@@ -233,63 +248,20 @@ func (l *lossShare) sized(margin bool) float64 {
 	return min(p, maxLoss)
 }
 
-// What the path does to this end's packets the far end counts, and says in
-// its reports (tally.go): the sender needs nothing more for the packets it
-// numbers. An end that mostly listens numbers few: a request, and then
-// reports, which have no numbers. Its own count of a path losing a fifth
-// stayed at a handful of packets, most of them delivered, and its next
-// request went out with no repair behind it; lost, it waited for a probe
-// timeout. The tunnel below counts every datagram it carries, of this
-// connection and of every other, reports among them: its count of what
-// arrived here (Config.Arrived) goes back with each report, and with
-// whatever else goes once there is more to it than was last said (fSeen).
-// The far end sizes its repairs by it while its own count rests on less
-// (sizing).
-const (
-	seenEvery = 16 // numbered packets arrived before the count goes back without a report to go with
-	seenRoom  = 5  // the bytes of an fSeen at most
-)
-
-// appendSeen writes the tunnel's count of what arrived here over its last
-// lossSpan datagrams and more, not over the session's whole life.
-func (c *Conn) appendSeen(b []byte) []byte {
-	if c.cfg.Arrived == nil {
-		return b
-	}
-	got, n := c.cfg.Arrived()
-	if t := &c.tunnel; n < t[1].of || got < t[1].got {
-		*t = [2]struct{ got, of uint64 }{} // another session's count: it begins again
-	} else if n-t[1].of >= lossSpan {
-		t[0], t[1] = t[1], struct{ got, of uint64 }{got, n}
-	}
-	dn, dg := n-c.tunnel[0].of, got-c.tunnel[0].got
-	if dn == 0 || dg > dn {
-		return b
-	}
-	m := min(dn, lossSpan)
-	return appendSeen(b, uint64(float64(dn-dg)/float64(dn)*float64(m)+0.5), m)
-}
-
-// sizing is the loss repairs are sized by: this end's own count of what
-// became of its packets, or the far end's count of them when that rests on
-// more.
+// sizing is the loss repairs are sized by: the path's, as its account has
+// counted what became of this end's datagrams. Until it has counted any, the
+// way back's, as this end has counted the peer's packets: a way never
+// counted loses as the other does.
 //
-// Before either end has counted anything of this direction -- a
-// connection's first request -- the other direction stands in for it, as
-// the tunnel below has counted that: a path that loses a fifth of what
-// comes is not taken to lose nothing of what goes. A request sent on that
-// guess carries a few small repairs it may not have needed; one sent
-// without waits, when it is lost, for a probe timeout with nothing to tell
-// it sooner.
+// An end that listens says little, and what it says is how far its reader
+// has read, which the peer waits on. Its account, which had counted nothing,
+// sized those for a path that loses nothing: on one losing 60 % each went
+// alone, the first five were all lost one time in thirteen, and the peer
+// stood at the end of its first window until a probe timeout said so.
 func (c *Conn) sizing() *lossShare {
-	if c.told.seen > c.loss.seen {
-		return &c.told
-	}
-	if c.loss.seen == 0 && c.cfg.Arrived != nil {
-		if got, n := c.cfg.Arrived(); n >= lossRecent && got < n {
-			c.standIn = lossShare{share: float64(n-got) / float64(n), seen: lossHint}
-			return &c.standIn
-		}
+	if a := &c.arr; c.loss.seen == 0 && a.passed > 0 {
+		c.back = lossShare{share: float64(a.gone) / float64(a.passed), seen: int(min(a.passed, lossSpan))}
+		return &c.back
 	}
 	return &c.loss
 }
@@ -452,7 +424,7 @@ func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, must bool) {
 // stripeSize is how many packets a stripe is closed at: those of a round
 // trip at the rate the path carries, within stripeMin and stripeMax.
 func (c *Conn) stripeSize() int {
-	return min(max(c.cc.bdp()/c.cc.mss, stripeMin), stripeMax)
+	return min(max(c.pv.BDP/c.pv.MSS, stripeMin), stripeMax)
 }
 
 // stripeFull closes the open stripe when it has its count of packets, or
@@ -467,7 +439,7 @@ func (c *Conn) stripeFull(now time.Time) {
 // aheadConf is the chance to which a stripe closing now is supplied ahead of
 // loss: sure when the sender has less to send than the path carries.
 func (c *Conn) aheadConf() float64 {
-	if c.appLimitedUntil > 0 {
+	if c.limited {
 		return sure
 	}
 	return bulk
@@ -554,14 +526,14 @@ func (c *Conn) stripeGrants(s *stripe, poke, fly int) bool {
 			srcs = s.fly
 		}
 		p := c.sizing().sized(s.tail || s.size <= small)
-		if s.aim < sure && c.cc.fateRuns > 0 {
+		if s.aim < sure && c.pv.LossKnown {
 			// As likely as not, the repairs the path's loss will make
 			// necessary: the loss the path has whatever is sent, as the rate
 			// control tells it from what its own probing overflows. Sized by
 			// all that is lost, a path that loses nothing of itself got a
 			// repair or two behind every stripe for the packets its queue
 			// drops once in each cycle of probing, 1.3 % of the rate.
-			p = min(p, c.cc.lossDown)
+			p = min(p, c.pv.LossBelow)
 		}
 		if covered(p, s.need(), srcs, fly) < s.aim {
 			return true
@@ -806,7 +778,7 @@ func covered(p float64, need, srcs, reps int) float64 {
 		return 0
 	}
 	// atLeast[m]: the chance that m or more of the repairs arrive.
-	atLeast := binomRow(reps, 1-p)
+	atLeast := cc.BinomRow(reps, 1-p)
 	sum := 0.0
 	for m := reps; m >= 0; m-- {
 		sum += atLeast[m]
@@ -825,37 +797,12 @@ func covered(p float64, need, srcs, reps int) float64 {
 		return at(need)
 	}
 	chance := 0.0
-	for y, py := range binomRow(srcs, p) { // y of the packets on their way lost
+	for y, py := range cc.BinomRow(srcs, p) { // y of the packets on their way lost
 		if py > 0 {
 			chance += py * at(need+2*y)
 		}
 	}
 	return chance
-}
-
-// binomRow is the chance of each count 0..n of n things happening, each with
-// chance q (0 < q < 1): from the likeliest count outwards, each from its
-// neighbour, so that neither end of a long row is lost to rounding.
-func binomRow(n int, q float64) []float64 {
-	row := make([]float64, n+1)
-	if n == 0 {
-		row[0] = 1
-		return row
-	}
-	mode := int(float64(n+1) * q)
-	if mode > n {
-		mode = n
-	}
-	lg := func(x int) float64 { v, _ := math.Lgamma(float64(x) + 1); return v }
-	row[mode] = math.Exp(lg(n) - lg(mode) - lg(n-mode) + float64(mode)*math.Log(q) + float64(n-mode)*math.Log1p(-q))
-	odds := q / (1 - q)
-	for i := mode; i < n; i++ {
-		row[i+1] = row[i] * float64(n-i) / float64(i+1) * odds
-	}
-	for i := mode; i > 0; i-- {
-		row[i-1] = row[i] * float64(i) / float64(n-i+1) / odds
-	}
-	return row
 }
 
 // ---- the receiver ----
@@ -1130,29 +1077,51 @@ func (c *Conn) setWhole(set *recvSet) {
 // sender has shown that it does not know one to be.
 func (c *Conn) reportWhole(uint64) {
 	c.tellWhole = reportRepeat
-	c.ackNow = true
+	c.ackNow, c.news = true, true
 }
 
-// reportsSent notes that a report went out. Any report names what is whole,
-// and while the sender sends, reports go; but a response rebuilt at its end
-// is followed by nothing. Then reportRepeat of them go by themselves, a
-// little apart, so that one burst of loss does not take them all and leave
-// the sender to ask.
+// reportsSent notes that a report went out. Any report says all there is to
+// say, and while the sender sends, reports go: one lost is made up for by
+// the next. But the last of them is followed by nothing -- a response
+// rebuilt at its end, a flight after which the sender waits to hear what
+// became of it -- and lost, it leaves the sender to ask, a probe timeout
+// later. So what a report says for the first time goes more than once, the
+// others by themselves and a little apart: as many times as it takes for
+// one to arrive (reportTimes), and three when a stripe has become whole, so
+// that one burst of loss does not take them all. Those go whatever arrives
+// meanwhile, as they did; the others only while nothing does, and what
+// arrives is reported in its own time.
+//
+// It went once. A sender whose first flight had filled its window, on a
+// path losing 70 % each way, heard of it three times in ten, and otherwise
+// stood for the half second of a probe timeout, then for one, two and four:
+// of 200 such streams eight had not been opened after six seconds.
 func (c *Conn) reportsSent(now time.Time) {
-	if c.tellWhole == 0 {
-		return
+	if c.news {
+		c.news = false
+		c.retell = max(c.retell, c.reportTimes())
 	}
-	if c.tellWhole--; c.tellWhole > 0 && c.ackDue.IsZero() {
-		c.ackDue = now.Add(c.reportGap())
+	c.repeating = false
+	c.tellWhole, c.retell = max(c.tellWhole-1, 0), max(c.retell-1, 0)
+	if (c.tellWhole > 0 || c.retell > 0) && c.ackDue.IsZero() {
+		c.ackDue, c.repeating = now.Add(c.reportGap()), true
 	}
+}
+
+// reportTimes is how many times a report goes for one of them to arrive as
+// surely as a stripe is supplied to: once on a path that loses nothing.
+// Said again is all the repair a report has.
+func (c *Conn) reportTimes() int {
+	p := c.sizing().sized(true)
+	n := 1
+	for miss := p; miss > 1-sure && n < reportMost; n++ {
+		miss *= p
+	}
+	return n
 }
 
 // reportGap is how far apart the reports that repeat one go when nothing
 // else sends one: a sixteenth of a round trip, 2 to 20 ms.
 func (c *Conn) reportGap() time.Duration {
-	srtt := c.srtt
-	if srtt == 0 {
-		srtt = c.cfg.InitialRTT
-	}
-	return min(max(srtt/16, 2*time.Millisecond), 20*time.Millisecond)
+	return min(max(c.rtt()/16, 2*time.Millisecond), 20*time.Millisecond)
 }

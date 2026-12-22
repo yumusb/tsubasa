@@ -125,7 +125,7 @@ var kernels = func() []kernel {
 			mul: func(dst, src []byte, c byte) {
 				mulGFNI(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			}},
-		{name: "avx2", block: 32, usable: cpu.X86.HasAVX2, why: "no AVX2",
+		{name: "avx2", block: 32, tail: true, usable: cpu.X86.HasAVX2, why: "no AVX2",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddAVX2(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},

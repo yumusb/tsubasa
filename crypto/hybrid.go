@@ -283,8 +283,9 @@ func (r *Responder) acceptHybrid(in *HybridInit, only int, replyLen int) (reply 
 	var pt []byte
 	key = -1
 	aad := concat(in.X25519, in.KEMKey)
-	for i, psk := range r.psks {
-		if only >= 0 && i != only {
+	psks := *r.psks.Load()
+	for i, psk := range psks {
+		if (only >= 0 && i != only) || psk == nil {
 			continue
 		}
 		aead, err := newGCM(hybridInitKey(psk, in.X25519))
@@ -299,7 +300,7 @@ func (r *Responder) acceptHybrid(in *HybridInit, only int, replyLen int) (reply 
 	if key < 0 {
 		return nil, nil, 0, nil, ErrAuth
 	}
-	psk := r.psks[key]
+	psk := psks[key]
 	versions, peerCaps, now, err := r.vet(in.X25519, pt)
 	if err != nil {
 		return nil, nil, 0, nil, err

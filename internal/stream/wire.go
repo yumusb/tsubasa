@@ -43,7 +43,6 @@ const (
 	fAckFreq  = 0x09 // how often the sender of it wants its packets acknowledged: sequence, every so many packets, at most so many microseconds late
 	fDatagram = 0x0A // a datagram on a stream, sent once (datagram.go): stream, length, data
 	fMember   = 0x0B // the packet is of a stripe: its index there, and how far below its number the stripe's first packet is; the last frame of the packet
-	fSeen     = 0x0C // of the last so many packet numbers the sender of this has judged, how many never arrived (stripe.go, inbound)
 	fTally    = 0x0D // the state of the account of what has arrived at the sender of this, and what it holds of each stripe (tally.go)
 	fWindows  = 0x0E // how far ahead of its reader the sender of this lets a stream be sent, and all streams together: said once
 	fGone     = 0x0F // the receiver has been talking to another connection: its report named a packet the sender never sent
@@ -136,10 +135,6 @@ func appendRepair(b []byte, first, span uint64, k int, seed uint32, coded []byte
 	return append(b, coded...)
 }
 
-func appendSeen(b []byte, lost, of uint64) []byte {
-	return putUv(putUv(append(b, fSeen), lost), of)
-}
-
 // memberRoom is the most a MEMBER frame takes: a packet that may be of a
 // stripe is filled that much short of the packet size.
 const memberRoom = 1 + 2 + 3
@@ -180,12 +175,15 @@ func appendReset(b []byte, id uint64, code byte) []byte {
 	return append(b, code)
 }
 
+// inlineFrames is room for the frames most packets have: a STREAM and its
+// MEMBER, a TALLY ahead of them, and one more.
 const inlineFrames = 4
 
 // parsePacketInto splits a packet into its number, how far below that the
-// sender's watermark is, and its frames. The frames may alias out.
-func parsePacketInto(p []byte, out []frame) (pn, below uint64, frames []frame, err error) {
-	return parsePacketIntoWithTally(p, out, nil)
+// sender's watermark is, and its frames, which it appends to room: a packet
+// of no more frames than room has space for takes no allocation.
+func parsePacketInto(p []byte, room []frame) (pn, below uint64, frames []frame, err error) {
+	return parsePacketIntoWithTally(p, room, nil)
 }
 
 func parsePacketIntoWithTally(p []byte, out []frame, tallyDst *tally) (pn, below uint64, frames []frame, err error) {
@@ -201,9 +199,6 @@ func parsePacketIntoWithTally(p []byte, out []frame, tallyDst *tally) (pn, below
 			return 0, 0, nil, err
 		}
 		if r.b = r.b[n:]; len(r.b) == 0 {
-			if len(out) == 0 {
-				return 0, 0, nil, nil
-			}
 			return 0, 0, out, nil // reports alone
 		}
 	}
@@ -214,9 +209,6 @@ func parsePacketIntoWithTally(p []byte, out []frame, tallyDst *tally) (pn, below
 	}
 	if out, err = parseFrames(r, out, false, nil); err != nil {
 		return 0, 0, nil, err
-	}
-	if len(out) == 0 {
-		return pn, below, nil, nil
 	}
 	return pn, below, out, nil
 }
@@ -245,7 +237,7 @@ func ownPart(p []byte) []byte {
 }
 
 // isReport says that a frame is of what arrived at its sender.
-func isReport(typ byte) bool { return typ == fTally || typ == fSeen || typ == fGone }
+func isReport(typ byte) bool { return typ == fTally || typ == fGone }
 
 // parseFrames reads frames to the end of r, onto out: reports and nothing
 // else in a packet's reports, and none of them in the rest.
@@ -285,12 +277,6 @@ func parseFrames(r *reader, out []frame, reports bool, tallyDst *tally) ([]frame
 				tallyUsed = true
 			}
 			if f.tally = readTallyInto(r, dst); f.tally == nil {
-				return nil, errShort
-			}
-		case fSeen:
-			f.off = r.uv()
-			f.max = r.uv()
-			if f.off > f.max {
 				return nil, errShort
 			}
 		case fAckFreq:

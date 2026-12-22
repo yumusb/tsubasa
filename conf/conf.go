@@ -21,7 +21,8 @@
 //	123  | -7         -> int
 //	1.5               -> float
 //	30m | 1h30m       -> duration (via Dur, time.ParseDuration semantics)
-//	["a", "b", 3]     -> array (read with Strs; elements are strings)
+//	["a", "b", 3]     -> array (read with Strs; elements are strings), over
+//	                     several lines if need be, each with its comment
 //
 // Not supported (by design — keep it tiny): nested/dotted table headers,
 // arrays-of-tables ([[x]]), multi-line strings, inline tables, datetimes.
@@ -64,8 +65,11 @@ func ParseFile(path string) (*Doc, error) {
 func Parse(b []byte) (*Doc, error) {
 	d := &Doc{vals: map[string][]string{}, array: map[string]bool{}}
 	section := ""
-	for n, raw := range strings.Split(string(b), "\n") {
-		line := strings.TrimSpace(stripComment(raw))
+	lines := strings.Split(string(b), "\n")
+	for next := 0; next < len(lines); {
+		n := next // the line the key is on, which an error names
+		next++
+		line := strings.TrimSpace(stripComment(lines[n]))
 		if line == "" {
 			continue
 		}
@@ -92,6 +96,19 @@ func Parse(b []byte) (*Doc, error) {
 			full = section + "." + key
 		}
 		rhs := strings.TrimSpace(line[eq+1:])
+		// An array goes on to its closing bracket. A line that opens a table
+		// is none of it: the bracket was left out. Joined by newlines, which
+		// no quoted string may hold.
+		for strings.HasPrefix(rhs, "[") && !strings.HasSuffix(rhs, "]") && next < len(lines) {
+			more := strings.TrimSpace(stripComment(lines[next]))
+			if strings.HasPrefix(more, "[") {
+				break
+			}
+			next++
+			if more != "" {
+				rhs += "\n" + more
+			}
+		}
 		vals, err := parseValue(rhs)
 		if err != nil {
 			return nil, fmt.Errorf("line %d: %w", n+1, err)

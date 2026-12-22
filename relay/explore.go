@@ -43,17 +43,15 @@ import (
 // tryMost. A flow in use that dies is a change in what there is to find, and
 // the count begins again.
 //
-// A server that predates the question does not answer it, and one with a
-// single port says so: the client then goes on as before, with the flows its
-// Paths gave it.
+// A server with a single port says so: the client then goes on as before,
+// with the flows its Paths gave it.
 type explorer struct {
 	said  atomic.Pointer[portsSaid] // the server's answer, from the loop that reads the wire
 	paths chan struct{}             // closed when the first flow is tried: the client now has paths to keep measured
 	once  sync.Once
 
 	// The rest is exploreLoop's own.
-	l     *link.Link // the session it is about
-	asked int        // times asked
+	l *link.Link // the session it is about
 
 	ports   map[uint8]uint16 // the port each drawn flow goes to (portOf)
 	dead    map[uint16]bool  // ports a flow to which has died, and none since has been heard on
@@ -83,10 +81,9 @@ var (
 )
 
 const (
-	tryFor   = 40 * time.Second // a trial not judged by then, of time with traffic, is taken for not wanted
-	usedFor  = 3 * time.Second  // a flow the peer's traffic came on this long before it last came at all is one the peer uses
-	leftFor  = 30 * time.Second // and one it came on within this, one the peer has left and may come back to: not drawn again yet
-	askTimes = 8                // the question is asked this many times
+	tryFor  = 40 * time.Second // a trial not judged by then, of time with traffic, is taken for not wanted
+	usedFor = 3 * time.Second  // a flow the peer's traffic came on this long before it last came at all is one the peer uses
+	leftFor = 30 * time.Second // and one it came on within this, one the peer has left and may come back to: not drawn again yet
 )
 
 // portsSaid is a server's ports as it gave them on a session.
@@ -130,12 +127,11 @@ func (c *Client) exploreLoop(ctx context.Context) {
 func (c *Client) askPorts(l *link.Link, tun wireConn) {
 	e := &c.exp
 	if e.l != l {
-		e.l, e.asked = l, 0
+		e.l = l
 		e.ports, e.dead = make(map[uint8]uint16), make(map[uint16]bool)
 	}
-	if said := e.said.Load(); (said == nil || said.l != l) && e.asked < askTimes {
-		e.asked++
-		_, _ = tun.Write(l.EncodePortsAsk(1))
+	if said := e.said.Load(); said == nil || said.l != l {
+		tellTo(tun, l.EncodePortsAsk(1)) // once: the link says it again until the server has it
 	}
 }
 
@@ -144,16 +140,13 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 	e := &c.exp
 	now := time.Now()
 	if e.l != l {
-		e.l, e.asked, e.trial, e.inUse, e.draws, e.adopted, e.tried = l, 0, 0, 0, 0, 0, 0
+		e.l, e.trial, e.inUse, e.draws, e.adopted, e.tried = l, 0, 0, 0, 0, 0
 		e.ports, e.dead = make(map[uint8]uint16), make(map[uint16]bool)
 		e.next, e.seen = now.Add(e.wait()), time.Time{}
 	}
 	said := e.said.Load()
 	if said == nil || said.l != l {
-		if e.asked < askTimes {
-			e.asked++
-			_, _ = mw.Write(l.EncodePortsAsk(c.cfg.paths()))
-		}
+		tellTo(mw, l.EncodePortsAsk(c.cfg.paths())) // once: the link says it again until the server has it
 		return
 	}
 	ports := said.ports

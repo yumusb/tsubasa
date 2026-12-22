@@ -4,6 +4,7 @@ package link
 
 import (
 	"bytes"
+	"math"
 	"math/rand"
 	"sync"
 	"testing"
@@ -139,8 +140,8 @@ func TestSplitDatagramKeepsOrderedSequence(t *testing.T) {
 	if !done {
 		t.Fatal("split payload never completed")
 	}
-	if !ev.Ordered || ev.Seq != 0 || !bytes.Equal(ev.Data, app) {
-		t.Fatalf("split event ordered=%v seq=%d len=%d", ev.Ordered, ev.Seq, len(ev.Data))
+	if ev.Seq != 0 || !bytes.Equal(ev.Data, app) {
+		t.Fatalf("split event seq=%d len=%d", ev.Seq, len(ev.Data))
 	}
 
 	next, err := cli.Encode([]byte("next"))
@@ -149,8 +150,8 @@ func TestSplitDatagramKeepsOrderedSequence(t *testing.T) {
 	}
 	evs, err := srv.Decode(next[0])
 	ev = one(t, evs, err)
-	if !ev.Ordered || ev.Seq != 1 || string(ev.Data) != "next" {
-		t.Fatalf("next event ordered=%v seq=%d data=%q", ev.Ordered, ev.Seq, ev.Data)
+	if ev.Seq != 1 || string(ev.Data) != "next" {
+		t.Fatalf("next event seq=%d data=%q", ev.Seq, ev.Data)
 	}
 }
 
@@ -165,102 +166,83 @@ func one(t *testing.T, evs []Event, err error) Event {
 	return evs[0]
 }
 
-func TestStatusRoundTrip(t *testing.T) {
-	cli, srv := pair(t)
-	in := HopStatus{Hop: 1, MinRTT: 137 * time.Millisecond, Loss: 0.0625,
-		BtlBw: 12500000, Win: sizing.Window{Lo: 312, Hi: 532}} // 100 Mbit/s
-	wire := srv.EncodeStatus(in)
-	if len(wire) >= 312 && len(wire) <= 532 {
-		t.Fatalf("status wire %d landed in window", len(wire))
-	}
-	evs, err := cli.Decode(wire)
+// declaredAs picks the event a declaration became out of those its datagram
+// gave: the declaration, and the word to answer at once.
+func declaredAs(t *testing.T, evs []Event, err error, typ EventType) Event {
+	t.Helper()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("decode: %v", err)
 	}
-	if len(evs) != 1 || evs[0].Type != EventStatus {
-		t.Fatalf("want one EventStatus, got %+v", evs)
+	if len(evs) != 2 || evs[0].Type != typ || evs[1].Type != EventAnswer {
+		t.Fatalf("a declaration by itself gave %+v", evs)
 	}
-	got := evs[0].Status
-	if got.Hop != 1 || got.MinRTT != 137*time.Millisecond || got.Win != in.Win {
-		t.Fatalf("status mismatch: %+v", got)
-	}
-	if d := got.Loss - in.Loss; d < -0.001 || d > 0.001 {
-		t.Fatalf("loss %.4f, want ~%.4f", got.Loss, in.Loss)
-	}
-	if d := got.BtlBw - in.BtlBw; d < -2000 || d > 2000 { // kbit/s quantization
-		t.Fatalf("btlbw %.0f, want ~%.0f", got.BtlBw, in.BtlBw)
-	}
+	return evs[0]
 }
 
-// TestEmbeddedRepairRecovers drives adaptive repair-in-padding: with embed mode
-// on, gen-0's repairs ride later (gen-1) data frames as FECDATAR. Dropping a
-// gen-0 source — whose only protection is those embedded repairs — must still be
-// reconstructed at the receiver.
-func TestEmbeddedRepairRecovers(t *testing.T) {
+// A relay says how the hops beyond it are doing when it is asked, and not
+// otherwise; all of them each time; and it is not asked again while its
+// answer is on the way.
+func TestHopsAreToldWhenAsked(t *testing.T) {
 	cli, srv := pair(t)
-	cli.EnableFEC(4, 4) // 4 sources/gen, 4 repairs/gen
-	srv.EnableFEC(4, 4)
-	cli.SetEgressLoss(10000) // 1% > threshold -> embed mode on
-
-	// 8 small sources: the first 4 fill gen 0 (its repairs queue), the next 4
-	// become FECDATAR carrying those gen-0 repairs.
-	wires := make([][]byte, 0, 8)
-	payloads := make([][]byte, 8)
-	sawEmbedded := false
-	for i := 0; i < 8; i++ {
-		p := bytes.Repeat([]byte{byte('A' + i)}, 50)
-		payloads[i] = p
-		ws, err := cli.Encode(p)
-		if err != nil {
+	in := []HopStatus{
+		{Hop: 0, MinRTT: 137 * time.Millisecond, Loss: 0.0625, BtlBw: 12500000, Win: sizing.Window{Lo: 312, Hi: 532}}, // 100 Mbit/s
+		{Hop: 1, MinRTT: 40 * time.Millisecond},
+	}
+	asked := 0
+	srv.HopsFrom(func() []HopStatus { asked++; return in })
+	if srv.Due() || cli.Due() || len(srv.Tell()) != 0 {
+		t.Fatal("something to say of the hops with nobody asking")
+	}
+	if !cli.AskHops() || cli.AskHops() {
+		t.Fatal("asked not at all, or twice before an answer")
+	}
+	ask := cli.Tell()
+	if len(ask) != 1 {
+		t.Fatalf("%d datagrams for the question", len(ask))
+	}
+	evs, err := srv.Decode(ask[0])
+	if err != nil || asked != 1 || len(said(evs, EventAnswer)) != 1 {
+		t.Fatalf("the question: %v, asked %d times, events %+v", err, asked, evs)
+	}
+	answer := srv.TellOn(0)
+	if answer == nil {
+		t.Fatal("no answer")
+	}
+	if len(answer) >= 312 && len(answer) <= 532 {
+		t.Fatalf("the answer, of %d bytes, is of a size the path loses", len(answer))
+	}
+	evs, err = cli.Decode(answer)
+	got := said(evs, EventHops)
+	if err != nil || len(got) != 1 || len(got[0].Hops) != 2 {
+		t.Fatalf("the answer: %v, %+v", err, evs)
+	}
+	if h := got[0].Hops; h[0].Hop != 0 || h[0].MinRTT != 137*time.Millisecond || h[0].Win != in[0].Win || h[0].BtlBw != 12500000 ||
+		math.Abs(h[0].Loss-0.0625) > 1e-4 || h[1].Hop != 1 || h[1].MinRTT != 40*time.Millisecond {
+		t.Fatalf("hops %+v, told as %+v", h, in)
+	}
+	if srv.TellOn(0) != nil {
+		t.Fatal("answered twice")
+	}
+	if !cli.AskHops() {
+		t.Fatal("not asked again once answered")
+	}
+	// An end with no hops beyond it answers that it has none.
+	srv.AskHops()
+	for _, w := range srv.Tell() {
+		if _, err := cli.Decode(w); err != nil {
 			t.Fatal(err)
 		}
-		if len(ws) != 1 {
-			t.Fatalf("source %d produced %d wires, want 1", i, len(ws))
-		}
-		if i >= 4 && len(ws[0]) > 312 { // FECDATAR (inflated) vs a small plain FECDATA
-			sawEmbedded = true
-		}
-		wires = append(wires, ws[0])
 	}
-	_ = sawEmbedded // recovery below only succeeds if repairs were actually embedded
-
-	// Deliver everything EXCEPT gen-0 source #1 (wire index 1). Its repairs only
-	// exist inside the FECDATAR frames (indices 4..7), so recovery proves embedding.
-	got := make(map[byte]bool)
-	reconstructed := 0
-	for i, w := range wires {
-		if i == 1 {
-			continue // drop gen-0 source #1
-		}
-		evs, err := srv.Decode(w)
-		if err != nil {
-			t.Fatalf("decode wire %d: %v", i, err)
-		}
-		for _, ev := range evs {
-			if ev.Type == EventData && len(ev.Data) > 0 {
-				got[ev.Data[0]] = true
-			}
-		}
+	evs, err = srv.Decode(cli.TellOn(0))
+	if got := said(evs, EventHops); err != nil || len(got) != 1 || len(got[0].Hops) != 0 {
+		t.Fatalf("the answer of an end with none: %v, %+v", err, evs)
 	}
-	_, rec := srv.Delivery()
-	reconstructed = int(rec)
-
-	for i := 0; i < 8; i++ {
-		if !got[byte('A'+i)] {
-			t.Fatalf("payload %d ('%c') not delivered (embedded-repair recovery failed)", i, 'A'+i)
-		}
-	}
-	if reconstructed == 0 {
-		t.Fatal("nothing was reconstructed — the embedded repair did not recover the dropped source")
-	}
-	t.Logf("delivered all 8 sources with #1 dropped; %d reconstructed via embedded repairs", reconstructed)
 }
 
-// A keepalive delivers nothing, but says the peer is there: the stream transport
-// tells a live session from a dead one by it.
+// A keepalive delivers nothing, but says the peer is there.
 func TestKeepaliveDecodesToItsOwnEvent(t *testing.T) {
 	cli, srv := pair(t)
-	evs, err := srv.Decode(cli.Keepalive())
+	evs, err := srv.Decode(probe(cli))
 	if err != nil || len(evs) != 1 || evs[0].Type != EventKeepalive || evs[0].Data != nil {
 		t.Fatalf("keepalive: events=%+v err=%v", evs, err)
 	}
@@ -293,34 +275,33 @@ func TestProbeAndCfgDecode(t *testing.T) {
 	}
 
 	evs, err = srv.Decode(cli.EncodeShapeCfg(sizing.Window{Lo: 312, Hi: 532}, 1452))
-	ev = one(t, evs, err)
+	ev = declaredAs(t, evs, err, EventShapeCfg)
 	if ev.Type != EventShapeCfg || ev.Win.Lo != 312 || ev.Win.Hi != 532 || ev.MaxWire != 1452 {
 		t.Fatalf("shapecfg decode: %+v", ev)
 	}
 
 	evs, err = srv.Decode(cli.EncodeShapeCfg(sizing.Window{Lo: -1, Hi: 70000}, 70000))
-	ev = one(t, evs, err)
+	ev = declaredAs(t, evs, err, EventShapeCfg)
 	if ev.Type != EventShapeCfg || ev.Win.Lo != 0 || ev.Win.Hi != 0xFFFF || ev.MaxWire != 0xFFFF {
 		t.Fatalf("shapecfg clamp decode: %+v", ev)
 	}
 
 	evs, err = srv.Decode(cli.EncodeFecCfg(70000, 1_000_000))
-	ev = one(t, evs, err)
+	ev = declaredAs(t, evs, err, EventFecCfg)
 	if ev.Type != EventFecCfg || ev.Redundancy != 0xFFFF || ev.LossPPM != 1_000_000 {
 		t.Fatalf("feccfg clamp decode: %+v", ev)
 	}
 
-	evs, err = srv.Decode(cli.EncodeStatus(HopStatus{
+	hops := parseHops(appendHops(nil, []HopStatus{{
 		Hop:    300,
 		MinRTT: 70_000 * time.Millisecond,
 		Loss:   2,
 		BtlBw:  1e20,
 		Win:    sizing.Window{Lo: 70000, Hi: 70001},
-	}))
-	ev = one(t, evs, err)
-	if ev.Type != EventStatus || ev.Status.Hop != 0xFF || ev.Status.MinRTT != 0xFFFF*time.Millisecond ||
-		ev.Status.Loss != 1 || ev.Status.Win.Lo != 0xFFFF || ev.Status.Win.Hi != 0xFFFF {
-		t.Fatalf("status clamp decode: %+v", ev)
+	}}))
+	if h := hops[0]; len(hops) != 1 || h.Hop != 0xFF || h.MinRTT != 0xFFFF*time.Millisecond ||
+		h.Loss != 1 || h.BtlBw != 0xFFFFFFFF*125 || h.Win.Lo != 0xFFFF || h.Win.Hi != 0xFFFF {
+		t.Fatalf("a hop out of range: %+v", hops)
 	}
 }
 

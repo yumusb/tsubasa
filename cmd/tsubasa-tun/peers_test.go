@@ -52,6 +52,8 @@ func TestPeersFileRejectsWhatItCannotEnforce(t *testing.T) {
 		"an unknown key":            "[alice]\npassword = \"x\"\nips = [\"10.9.0.2\"]\nroutes = [\"0.0.0.0/0\"]\n",
 		"an address with host bits": "[alice]\npassword = \"x\"\nips = [\"10.9.0.2/24\"]\n",
 		"a hostname":                "[alice]\npassword = \"x\"\nips = [\"alice.example\"]\n",
+		"none beside an address":    "[alice]\npassword = \"x\"\nips = [\"none\", \"10.9.0.2\"]\n",
+		"no addresses as a list":    "[alice]\npassword = \"x\"\nips = []\n",
 	} {
 		d, err := conf.Parse([]byte(body))
 		if err != nil {
@@ -59,6 +61,23 @@ func TestPeersFileRejectsWhatItCannotEnforce(t *testing.T) {
 		}
 		if peers, err := peersFromDoc(d, derive); err == nil {
 			t.Errorf("%s was accepted: %+v", name, peers)
+		}
+	}
+}
+
+// A client with no inner address says so, and is served streams only.
+func TestPeersFileClientServedStreamsOnly(t *testing.T) {
+	d, err := conf.Parse([]byte("[carol]\npassword = \"c\"\nips = \"none\"\n[dave]\npassword = \"d\"\nips = [\"none\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	peers, err := peersFromDoc(d, func(pw string) []byte { return []byte(pw) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range peers {
+		if !p.StreamsOnly || len(p.AllowedIPs) != 0 {
+			t.Errorf("%s: streams only %v, addresses %v; want streams only and none", p.Name, p.StreamsOnly, p.AllowedIPs)
 		}
 	}
 }

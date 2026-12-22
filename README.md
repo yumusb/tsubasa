@@ -153,7 +153,7 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
   its first flight Chrome 158's QUIC Initial as captured, and under TCP
   headers with Chrome's TLS ClientHello. To a prober, the server is that
   site.
-- **Can pace itself on delay** (`-cc`): experimental, and off by default.
+- **Can pace what it carries at the path's measured rate** (`-cc`): experimental, and off by default.
 
 ## Quick start
 
@@ -184,17 +184,28 @@ Then point the application at `127.0.0.1:15301`; for WireGuard, that is the
 peer's `Endpoint`. The client finds the path's dropped sizes and its packet
 size limit by itself; add `-v` to watch.
 
+This pair carries one UDP port, packet by packet, and makes up what the path
+loses of them. It needs no adapter and no privilege, and it has no streams:
+what runs over it -- WireGuard, another tunnel -- goes on doing its own
+retransmitting on top, as TCP inside a VPN does. TCP is carried as streams
+only by yamabiko, to a `tsubasa-tun` server started with `-streams` (below).
+The nearest the table above has to this pair is TCP carried as packets
+(`tsubasa-tun`, TCP BBR): 53.3 Mbit/s where a fifth is lost, against 84.8 as
+streams. Another tunnel stacked on the pair was not measured.
+
 **Or carry everything, as a VPN.** The server becomes the internet gateway
 (Linux, as root):
 
 ```sh
-TSUBASA_PASSWORD='…' tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec
+TSUBASA_PASSWORD='…' tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -streams
 TSUBASA_PASSWORD='…' tsubasa-tun -mode client -tun-addr 10.9.0.2/24 \
     -server server.example:15300 -routes 0.0.0.0/0 -fec
 ```
 
 The routes, NAT and forwarding it sets up are removed when it exits. The
 password is read from `TSUBASA_PASSWORD` so that it does not show in `ps`.
+`-streams` costs a `tsubasa-tun` client nothing; it is what a yamabiko client
+of the same server needs (next).
 
 **Or be the far end of [yamabiko](https://github.com/AFK-in-RL/yamabiko),** the client for a
 computer: it decides what goes through the tunnel and what stays, and at the
@@ -204,6 +215,12 @@ far end it needs this and nothing else (Linux, as root):
 TSUBASA_PASSWORD='a long random secret' \
   tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
 ```
+
+With `-streams`, yamabiko's TCP crosses as streams, and yamabiko says so in
+its log when it starts (`the exit takes streams`). A server started without
+it serves yamabiko all the same and carries its TCP as packets: slower where
+the path loses, by the last two columns of the table above, and nothing else
+says so.
 
 [`deploy/exit.toml.example`](deploy/exit.toml.example) is the same as a
 config file (`tsubasa-tun -config FILE`), each line explained, with the
@@ -225,6 +242,8 @@ builds release archives.
 
 ## Documentation
 
+- **[Setups](docs/setups.md)**: which program goes where, what the host at the
+  far end has to have, and what to look at when it does not come up.
 - **[How it works](docs/how-it-works.md)**: each mechanism, its options, and
   what it measured.
 - **[PROTOCOL.md](PROTOCOL.md)**: the wire format, for anyone writing another
@@ -255,8 +274,9 @@ builds release archives.
   beside it has run on Linux, FreeBSD and Windows; on macOS its address and
   routes have passed their test on a Mac. yamabiko refuses IPv6 while its
   tunnel is up, or carries it where its config says so (run on Linux and
-  FreeBSD). Sending
-  under TCP headers needs Linux and root. Pacing (`-cc`) is experimental.
+  FreeBSD). Sending under TCP headers needs root on Linux, or on Windows, as
+  a client alone, an administrator and WinDivert's driver. Pacing (`-cc`) is
+  experimental.
 - **The adapter on macOS is new.** Its device and its routes are tested on a
   Mac as root, and yamabiko's adapter mode has run there end to end;
   `tsubasa-tun` itself has not been run on a Mac. A Mac is a client: there

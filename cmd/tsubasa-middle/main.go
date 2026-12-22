@@ -16,7 +16,7 @@
 //
 // Toward the client side a middle listens as tsubasa-server does (-transport),
 // and toward -next it is a client as tsubasa-client is (-up-transport, -paths,
-// -keepalive, -failover, -hop, several addresses): each hop of a chain is set
+// -keepalive, -hop, several addresses): each hop of a chain is set
 // for the path it crosses.
 //
 //	TSUBASA_PASSWORD=… tsubasa-middle -listen :15300 -next landing.example:15300
@@ -46,9 +46,8 @@ func main() {
 	listen := flag.String("listen", ":15300", "downstream UDP address to listen on (faces the client side); HOST:FIRST-LAST for a range of ports, as on tsubasa-server")
 	next := flag.String("next", "", "next-hop tsubasa-server/middle address(es) (host:port, comma-separated: one is used at a time, and the next when it falls silent; required)")
 	transport := flag.String("transport", "udp", "wire transport to listen with, as on tsubasa-server: udp | faketcp | auto. faketcp carries the wire under TCP headers, for paths that discard UDP (Linux, root); auto listens on both UDP and faketcp")
-	upTransport := flag.String("up-transport", "", "wire transport toward -next, as on tsubasa-client: udp | faketcp | auto (UDP, and fake-TCP once UDP stops getting through). Empty: udp where -transport is auto, and otherwise what -transport says")
+	upTransport := flag.String("up-transport", "", "wire transport toward -next, as on tsubasa-client: udp | faketcp | auto (UDP, and fake-TCP where it is counted to deliver more). Empty: udp where -transport is auto, and otherwise what -transport says")
 	keepalive := flag.Duration("keepalive", 15*time.Second, "toward -next: keepalive interval, so that a chain that sits idle keeps its session there (0 disables)")
-	failover := flag.Duration("failover", 5*time.Second, "toward -next: after this much silence while sending, the session is made again, with the next address where there are several")
 	hop := flag.Duration("hop", 0, "toward -next: after about this long (give or take a third) a session that has carried something is left for a new one, from fresh source ports and with a handshake of its own (0: never)")
 	window := flag.String("window", "auto", "drop window as IPv4 total length LO-HI; 'auto' lets calibration set it")
 	calibrate := flag.Bool("calibrate", true, "self-calibrate the upstream segment: probe and track the next hop's drop window")
@@ -58,8 +57,7 @@ func main() {
 	fecMin := flag.Int("fec-min", 0, "FEC: the least repairs per generation asked of the peer. It governs the redundancy the PEER adds to its egress: each side measures its own inbound loss and tells the sender what to use, so raise this here to get better protection on what you receive. 0: one, and once the path has lost nothing of some thousands of packets (3 over -fec-target) a repair only where it costs little, until a packet goes missing again: a full stream keeps one to a wider generation, a thin one sends none; 1 or more: never fewer")
 	fecTarget := flag.Float64("fec-target", 0.001, "FEC residual-loss budget: the fraction of datagrams the redundancy asked of the peer may still leave unrecovered (0.001 = 99.9% delivered). Repairs are sized for the tail of the measured loss, not its mean; like -fec-min, this governs what you receive")
 	harq := flag.Bool("harq", true, "FEC HARQ: ask the peer for fresh repairs for generations still undecodable, and answer its requests (with -fec; takes effect only when both ends run it; -harq=false turns it off)")
-	ccOn := flag.Bool("cc", false, "EXPERIMENTAL: pace egress with the Copa congestion controller on both segments (see docs/how-it-works.md for what it costs in rate)")
-	ccCompete := flag.Bool("cc-compete", false, "CC: compete with buffer-filling cross-traffic on both segments (needs -cc)")
+	ccOn := flag.Bool("cc", false, "EXPERIMENTAL: pace datagrams at each segment's measured rate (see docs/how-it-works.md)")
 	obfsOn := flag.Bool("obfs", false, "wrap both segments' wire in PSK-keyed obfuscation")
 	look := flag.String("look", "", "how the wire looks to someone watching it (set on both ends): empty, as -obfs says; quic, a session opens as a browser's QUIC handshake and every packet after is a QUIC short-header packet, in the obfuscation's place. UDP transport only; the handshake's datagrams are 1250 bytes, so the path must carry those")
 	lookName := flag.String("look-name", "", "with -look quic: the server name this node's handshake to the next hop asks for")
@@ -67,11 +65,12 @@ func main() {
 	obfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node's egress: none|tls (peers decode either, so it need NOT match)")
 	paths := flag.Int("paths", 1, "towards the next hop: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")
 	reorder := flag.Bool("reorder", true, "resequence received DATA on both segments so path reordering does not false-trigger retransmits in an inner TCP tunnel")
+	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver waits for a missing datagram before giving it up and passing on what is held behind it (0 = the default, 40ms)")
+	reorderDepth := flag.Int("reorder-depth", 0, "how many datagrams ahead of a missing one the receiver holds before giving it up without waiting longer (0 = the default, 256; made a power of two)")
 	mtu := flag.Int("mtu", 1452, "max UDP payload to put on the wire (avoid IP fragmentation)")
 	policy := flag.String("policy", "auto", "reshaping policy: auto|padup|split")
 	idle := flag.Duration("idle", 2*time.Minute, "drop downstream sessions idle longer than this")
 	workers := flag.Int("workers", 1, "parallel downstream receive workers via SO_REUSEPORT for multi-core (Linux; 1 = single)")
-	status := flag.Duration("status", 2*time.Second, "how often to emit this node's segment status downstream")
 	password := flag.String("password", "", "downstream PSK password (prefer TSUBASA_PASSWORD env)")
 	upPassword := flag.String("up-password", "", "upstream PSK password toward -next (prefer TSUBASA_UP_PASSWORD env; defaults to downstream password)")
 	verbose := flag.Bool("v", false, "verbose logging")
@@ -141,23 +140,24 @@ func main() {
 	}
 	fec := relay.FECConfig{Enabled: *fecOn, MaxGen: *fecGen, MinRedundancy: *fecMin, ResidualTarget: *fecTarget, HARQ: *harq}
 	// Downstream-facing: we are the responder; the downstream peer calibrates and
-	// pushes us its window via SHAPECFG, so we do not calibrate this side.
+	// tells us its window, so we do not calibrate this side.
 	downCfg := relay.Config{
 		PSK: crypto.DerivePSK(downPw),
 		Win: win, MaxWire: *mtu, Policy: pol,
-		Idle: *idle, FEC: fec, CC: *ccOn, CCCompete: *ccCompete, Workers: *workers, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix,
+		Idle: *idle, FEC: fec, CC: *ccOn, Workers: *workers, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix,
 		Look: *look, LookTarget: *lookSite,
-		Transport: *transport,
-		Reorder:   *reorder,
+		Transport:   *transport,
+		Reorder:     *reorder,
+		ReorderHold: *reorderHold, ReorderDepth: *reorderDepth,
 	}
 	// Upstream-facing: we are the initiator toward the next hop, so we calibrate
 	// this segment ourselves (just like a client does).
 	upCfg := relay.Config{
 		PSK: crypto.DerivePSK(upPw), Win: win, MaxWire: *mtu, Policy: pol,
-		Calibrate: *calibrate, FEC: fec, CC: *ccOn, CCCompete: *ccCompete, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix,
+		Calibrate: *calibrate, FEC: fec, CC: *ccOn, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix,
 		Look: *look, LookName: *lookName,
-		Transport: up, Failover: *failover, Hop: *hop,
-		Reorder: *reorder, Paths: *paths,
+		Transport: up, Hop: *hop,
+		Reorder: *reorder, ReorderHold: *reorderHold, ReorderDepth: *reorderDepth, Paths: *paths,
 	}
 	upCfg.Calib.DiscoverMTU = *pmtu
 	if *verbose {
@@ -179,7 +179,6 @@ func main() {
 	serve := func() error {
 		run := func(conn wire, cfg relay.Config) error {
 			m := relay.NewMiddleTo(conn, nexts, cfg, upCfg)
-			m.SetStatusInterval(*status)
 			m.SetKeepalive(*keepalive)
 			log.Printf("tsubasa-middle [%s]: %s <- downstream | upstream [%s] -> %v | window IPtot %s (wire [%d,%d]) | fec=%v | cc=%v | mtu %d",
 				cfg.Transport, conn.LocalAddr(), up, nexts, *window, win.Lo, win.Hi, *fecOn, *ccOn, *mtu)

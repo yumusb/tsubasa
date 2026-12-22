@@ -14,7 +14,7 @@ the programs named; "both ends" means the two ends must agree.
 - [Several routes at once](#several-routes-at-once)
 - [A session left for a new one](#a-session-left-for-a-new-one)
 - [Measuring as it runs](#measuring-as-it-runs)
-- [Pacing on delay (experimental)](#pacing-on-delay-experimental)
+- [Pacing (experimental)](#pacing-experimental)
 - [Relaying through other hosts](#relaying-through-other-hosts)
 - [Several servers](#several-servers)
 - [Tuning itself](#tuning-itself)
@@ -70,8 +70,8 @@ sweep in the data plane. Over the encrypted session it asks the server (via a
 `PROBEREQ` control frame) to send back `PROBE` datagrams at a spread of wire
 sizes; sizes whose probes never arrive are inside the drop window. A coarse sweep
 locates the window, then a binary search pins each edge **to the byte**. The
-client then shapes its own egress and sends a `SHAPECFG` telling the server to
-shape the return path too — so one measurement tunes **both directions**. It
+client then shapes its own egress and tells the server to shape the return
+path too — so one measurement tunes **both directions**. It
 re-checks periodically, so if the provider moves the window, tsubasa follows.
 
 ```
@@ -79,7 +79,7 @@ client                                   server
   ──PROBEREQ {320,384,448,512,…}──▶
   ◀──PROBE@320 ✓ ─ (PROBE@384 ✗ dropped) ─ PROBE@512 ✗ ─ PROBE@576 ✓──
   …binary-search the edges…  →  window wire [340,540]
-  ──SHAPECFG [340,540]──────────▶   (server now pads its egress past 540)
+  ──keep out of [340,540]───────▶   (server now pads its egress past 540)
 ```
 
 A probe that never arrives proves a drop only if its request arrived, and the
@@ -262,7 +262,9 @@ the other end's reports -- how many of the packets sent on it arrived, and
 how long they took -- and sends on the path that loses least and on every
 other that is nearly as good and not much slower, in turn. The rest carry a
 keepalive every tenth of a second while there is traffic, so that a path that
-improves is noticed, and one that stops answering is dropped within a second.
+improves is noticed, and one that stops answering is dropped once more of
+its questions go unanswered than chance explains: within a second on a clean
+path.
 Each end chooses for its own direction: on the shorter path above it was the
 way back that lost, so it was the server's choice that mattered.
 
@@ -353,82 +355,97 @@ Through `tsubasa-tun` on an emulated path of 100 Mbit/s and 120 ms, hopping
 every 5 s where one would every few minutes, a download ran at 85 Mbit/s,
 as with no hop, and none of 4800 UDP datagrams was lost; with that path
 losing 20 % each way, 2 of 19 200 datagrams were lost one way and 1 of
-12 800 the other, which is what it loses with no hop. A server older than
-1.0.0-rc.3 closes the old session when the new one is made, and a hop there
-loses what is sent in the two round trips a session takes to make.
+12 800 the other, which is what it loses with no hop.
 
 ## Measuring as it runs
 
 *Option: `-report <interval>` on the client.*
 
-tsubasa measures the path as it runs — delivery feedback (ACKs) yields a
-windowed min-RTT and bottleneck bandwidth (the "measure, don't guess" inputs a
-congestion controller needs). With `-report 1h` the client accumulates that and
-prints a scorecard each interval:
+The scorecard reads what the session decides by: each path's account (below)
+and what each way lost, once a second. With `-report 1h` the client prints one
+each interval:
 
 ```
 ═══ tsubasa scorecard · ran 1h0m0s ═══
-  path       minRTT 41ms · p50 44ms · p95 58ms · jitter 17ms
-  bandwidth  avg 92.4 · peak 118.0 Mbit/s
-  loss       channel 2.10% · residual 0.08% (after FEC)
-  window     IP-total [340,560] (dodged)
-  delivered  4821093 datagrams · 41277 recovered by FEC
-  SCORE      93 / 100  (A — healthy)
+  path 0*    own 60ms · this end's queue 0s · varies ±8ms · way out at least 0.3 Mbit/s (never full)
+             came 19.2 Mbit/s at most in a second (18.3 on average) · went 0.3 (0.2)
+             lost before repair: 5.11% of what was sent, 0.92% of what came
+  datagrams  none received: streams resend what they lose
+  available  all of 1h0m0s
+  window     none detected
+  SCORE      83 / 100  (B — good)
 ```
 
-The score is a transparent heuristic weighted toward **residual loss** (what the
-application still sees after FEC) and latency jitter — i.e. it scores *experience*,
-not raw throughput.
+Each end's account measures its own sending, so a path's line says what this
+end's way out carries -- with the path full, or only "at least" what it was
+seen to carry when the sender held back -- and, beside it, what came and went
+on the path. Each way's loss is its own: what this end sent, by the peer's
+reports, and what came, by this end's count. Repair is counted against the
+datagrams that came; streams resend what they lose. "Available" is the time
+something got through: the time the session's every way was asked and did
+not answer counts as all of it lost.
 
-## Pacing on delay (experimental)
+The score is a transparent heuristic weighted toward what the application
+still loses after repair, that time included, and the round trip's excess
+over the path's own while traffic moves -- it scores *experience*, not raw
+throughput.
 
-*Options: `-cc` (both ends), `-cc-compete`.*
+### One account of each path
 
-**Experimental in 1.0: off by default, and best left off unless bounding
-delay through a slow bottleneck matters more to you than rate.** It does bound
-delay, and what that costs is measured below; the estimator and controller it
-rests on are the part of tsubasa most likely to change.
+Each end keeps one account of each path it sends on, and everything it sends
+there is entered in it. The peer's reports say what became of it: the
+highest packet that arrived on the path, when by the peer's own clock, how
+long the peer then waited before reporting, and how many packets and bytes
+have arrived in all. From them the account has the round trip, the wait
+taken out; the queue on the way out, from arrival time less departure time,
+which leaves out the way back; the rate the peer took the bytes at, by the
+peer's clock, so that a report slow to come back does not make it lower;
+and how many of the packets arrived.
 
-The same min-RTT / bandwidth estimates drive a **delay-based, loss-insensitive
-Copa-style controller** (`internal/cc`): it paces egress at the rate the
-queueing delay implies and treats RTT inflation — not loss — as the congestion
-signal, so a lossy link never triggers false back-off (loss is FEC's job). It is
-*unreliable* by design (never retransmits), which avoids the TCP-meltdown of
-nested reliable tunnels. The control law is validated in a closed-loop fluid sim
-(full utilization, ~2 ms standing queue); end-to-end through a bufferbloating
-bottleneck, pacing held **RTT at 100 ms versus 538 ms un-paced** (a 5× win).
-Enable with `-cc` on both ends. Best paired with a transport that has no CC of
-its own (WireGuard, raw UDP) rather than nested under QUIC.
+How fast to send is decided once, on that account, by one rate control
+(after BBR): the stream layer sends its packets by it, and `-cc` paces
+application datagrams by it. A queue on the way back — the other
+direction's traffic — lengthens the round trip and slows neither. A
+datagram that was not sent because there was something to send, such as a
+keepalive, a report with nothing to ride or a stream acknowledgement alone,
+takes no room on the path in the account, and how fast such datagrams
+arrive is not taken for how fast the path is.
 
-What it acts on is the queue on the way out, and only that. Each end reports,
-for the packets it receives, when they arrived by its own clock and how long
-it waited before reporting; the sender takes the round trip with that wait
-removed, and takes the queueing delay from arrival time less departure time,
-which does not include the way back. Before this it read the whole round trip:
-a report held for up to 20 ms looked like delay, and a queue in the other
-direction slowed this one.
+## Pacing (experimental)
 
-Measured through a loopback path with a 30 ms round trip and a bottleneck that
-queues: sending one way it filled bottlenecks of 60 KB/s, 500 KB/s, 2 MB/s and
-8 MB/s to 99 % or more with nothing dropped, holding the round trip within a
-few milliseconds of its minimum at the three larger ones and at about 100 ms
-at 60 KB/s (the standing queue its δ asks for, which is most of a second's
-worth of packets at that rate; a smaller δ shortens it). With both directions
-loaded through a 500 KB/s bottleneck, both carried it in full. Not yet
-measured on a real long path under load, which is why it stays experimental.
+*Option: `-cc` (both ends).*
 
-A delay controller will, however, yield to buffer-filling (loss-based) cross-
-traffic that never lets the queue drain. `-cc-compete` adds Copa's competitive
-mode: when the bottleneck queue stays full for several RTTs, tsubasa lowers its
-δ to hold a fair share, restoring the small-queue default the moment the queue
-drains again (signalling the cross-traffic is gone). Off by default — a private
-line is best served by the low-latency default; turn it on for a contended path.
+**Off by default.** Without it, what the adapter carries goes on the wire as
+it comes, and the congestion control of the applications inside — their
+TCP — is what keeps the path from overfilling, by the losses and delays a
+full queue makes. With it, application datagrams go at the rate of the
+path's account (above), the rate streams go by, and one that would wait
+more than 50 ms for its turn is not sent, as a full queue would not take it.
+
+The rate control has to know whether the sender sends all the path takes:
+what a sender with less to send measures is how fast it sent, not how fast
+the path is. Streams know what waits behind them. Application datagrams
+come one at a time with nothing to say what is behind them, so two things
+stand for it: the rate has just held one of them back, or they wait in a
+queue on the way out. Before the first round trip nothing is assumed
+either way.
+
+Measured in network namespaces of one Linux host (60 ms round trip,
+100 Mbit/s each way, a queue of 40000 packets, error correction and
+obfuscation on), a download through yamabiko the adapter's way read 78.1 to
+78.7 Mbit/s without `-cc` and 78.0 to 79.0 with it; small requests made
+during it took 0.41 s at the median without `-cc` and 0.17 to 0.20 s with
+it, against 0.12 s on the idle path. Through a 60 KB/s loopback bottleneck
+that queues up to half a second, offered three to five times its rate, the
+round trip held at 110 to 123 ms with `-cc` and 536 ms without. Not yet
+measured on a real long path under load, which is why it stays
+experimental.
 
 ## Relaying through other hosts
 
-*Program: `tsubasa-middle`, with `-next`, `-up-password`, `-status`; toward the
+*Program: `tsubasa-middle`, with `-next` and `-up-password`; toward the
 client side `-listen` and `-transport`, as on `tsubasa-server`; toward the next
-hop `-up-transport`, `-paths`, `-keepalive`, `-failover` and `-hop`, as on
+hop `-up-transport`, `-paths`, `-keepalive` and `-hop`, as on
 `tsubasa-client`.*
 
 A real deployment is often a chain — e.g. a host near the client, one at the
@@ -454,7 +471,7 @@ listens as `tsubasa-server` does, on one port or a range, over UDP or under TCP
 headers (`-transport`). Toward `-next` it does what `tsubasa-client` does:
 
 - it takes several addresses, and goes to the next when the one in use falls
-  silent while it is sending (`-next a,b`, `-failover`);
+  silent while it is sending and the next answers (`-next a,b`);
 - to a next hop that listens on several ports it finds the flows that lose
   least, each way, and it may open several paths (`-paths`);
 - it says it is there when it has nothing to send (`-keepalive`, every 15 s),
@@ -466,10 +483,12 @@ headers (`-transport`). Toward `-next` it does what `tsubasa-client` does:
 What a client sends before the relay's next hop has answered waits for the
 answer, some hundreds of datagrams at most.
 
-Crucially the chain is **link-aware**: each node measures its upstream segment and
-emits a `STATUS` frame downstream; middles forward the statuses they receive one
-hop closer to the origin, which assembles a per-hop picture and folds it into the
-scorecard:
+Crucially the chain is **link-aware**: each node measures its upstream segment,
+and says how it and the segments beyond it are doing when the node below asks.
+The origin asks while its scorecard or its panel is being looked at, and each
+relay asks the next when it is asked itself, so a chain nobody is looking at
+sends nothing about itself. The origin assembles a per-hop picture and folds it
+into the scorecard:
 
 ```
   chain      3 hops (client outward)
@@ -551,14 +570,25 @@ there, as a chain was before, 27.1 Mbit/s and 1464 ms.
 
 ## Several servers
 
-*Options: `-server a,b,…` and `-failover` on the client.*
+*Option: `-server a,b,…` on the client.*
 
 A client may be given several server addresses (comma-separated `-server`, e.g.
-one that reaches the exit over a leased line and one over the public internet). It uses one at a time and
-fails over to the next when the active path goes silent — specifically when it is
-actively sending yet has received nothing for `-failover`, so an idle path is
-never rotated. A single end-to-end flow can't split its bytes across two egress
-IPs, so this buys **resilience** (survive a dead path), not aggregate bandwidth.
+one that reaches the exit over a leased line and one over the public internet).
+It uses one at a time, and finds out that it no longer answers by asking: a
+report of what arrived that is a round trip late, past the interval the client
+asked for reports at, is followed by keepalives that ask for an answer at
+once, and once more go unanswered in a row than
+chance would leave so less than once in a million -- by what the path has lost
+each way -- every way to the server is taken for gone. The client then asks
+that server for a new session and, if it was sending, the next server too. It
+goes to the next only when the next answers and its own has not made a session
+in as long as that took the last time and a round trip more, and stays where
+it was when the silent session answers again
+meanwhile: a line that carried nothing for a moment answers all of them once
+it carries again, and the client keeps its server, its exit, and the
+connections that leave by it. A single end-to-end flow can't split its bytes
+across two egress IPs, so this buys **resilience** (survive a dead path), not
+aggregate bandwidth.
 Spreading one session over several routes to the same server is what `-paths`
 does (above).
 
@@ -566,24 +596,19 @@ does (above).
 
 *Option: `-autotune <interval>` on the client.*
 
-The knobs above — congestion-control aggressiveness, FEC redundancy floor,
-obfuscation shaping — interact with a given path in ways that are hard to guess
-ahead of time. `-autotune <interval>` lets the client find good values
-empirically: it sweeps a small config space, scores each candidate over a short
-window using the same scorecard `-report` prints, and commits the highest-scoring
-one. The scorecard *is* the objective function, so it optimises for experience
-(residual loss + jitter), not a proxy metric.
+Which of the obfuscation's two prefixes a path treats better is hard to guess
+ahead of time, and costs nothing to try: both are the same length and the peer
+reads either. `-autotune <interval>` has the client try each for a short
+window, score it with the same scorecard `-report` prints (what is still lost
+after repair, and jitter), and keep the better.
 
-It then holds the chosen config until the interval elapses — or until the live
-score drops materially below the chosen baseline, which triggers an early
-re-tune. So the slow optimiser is itself adaptive to a changing path.
+It then holds the choice until the interval elapses — or until the live score
+drops materially below the chosen baseline, which triggers an early re-tune.
 
-Crucially it sets only *bases*: the fast control loops keep adapting around them
-(Copa still paces and competitive mode still lowers δ; the FEC loop still raises
-redundancy above the chosen floor; calibration, PMTU and failover all keep
-running). It is tune-then-adapt, not tune-then-freeze. The swept dimensions are
-exactly the ones you enabled: Copa δ if `-cc`, the FEC floor if `-fec`, the
-obfuscation prefix if `-obfs`.
+Nothing else is tried this way. The repairs asked of the peer follow the loss
+that is counted, all the time. (The tuner once tried a floor of three repairs
+to a generation beside the usual one; the scorecard has no rate in it, and
+with that floor a download was a few per cent slower and no response quicker.)
 
 ## Obfuscation
 
@@ -723,8 +748,8 @@ only for the process lifetime. The built-in gateway setup is not available on
 Windows; use a Linux landing or configure Windows forwarding/NAT separately.
 
 ```sh
-# landing (becomes the internet egress)
-TSUBASA_PASSWORD=… tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway
+# landing (becomes the internet egress; -streams is for yamabiko clients, whose TCP then goes as streams)
+TSUBASA_PASSWORD=… tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -streams
 # origin (routes its traffic out the landing)
 TSUBASA_PASSWORD=… tsubasa-tun -mode client -tun-addr 10.9.0.2/24 \
     -server landing.example:15300 -routes 0.0.0.0/0
@@ -746,13 +771,47 @@ the second client connected from the first one's address and the first one's
 connections timed out from then on; under `-peers` the attempt failed, the
 first client was undisturbed, and the server logged who had tried which
 address. Up to 64 clients. A datagram from an address the server has no
-session with has to be tried under every key -- 44 us for the 65 keys of a
-full server on a desktop core, less with `-obfs` -- and anyone can send those, so the time
-such trials may take is capped at a tenth of each second: past that, datagrams
-that would need one are dropped untried until the budget refills, and a
-client that returns from an address the server knows it by is served
-regardless. Under such a flood a client connecting from a new address may
+session with has to be tried under every key -- about 0.7 us a key on a
+desktop core, 46 us for 64 keys; with `-obfs`, about 0.1 us a key -- and anyone
+can send those, so the time such trials may take is capped at a tenth of each
+second: past that, datagrams that would need one are dropped untried until the
+budget refills, and a client that returns from an address the server knows it
+by -- from any port of it, as each new session comes from a socket of its own --
+is tried under its own key first and served regardless. Under such a flood a client connecting from a new address may
 need several tries; sessions that are up are not touched.
+
+A client that only opens connections through the server, and sends nothing
+as packets of the tunnel -- yamabiko's proxy, an application of its own -- has
+no inner address. The file says so for it, `ips = "none"`, rather than leaving
+it out: its packets are then refused, from any address, and it is served
+streams alone, which the server must take (`-streams`).
+
+**Changing clients while the server runs.** `-control 127.0.0.1:PORT` (or
+`unix:PATH`, whose file mode says who may use it; no other address is taken)
+serves a small HTTP interface beside the tunnel, for a program that manages
+the clients:
+
+- `POST /v1/reload` reads the `-peers` file again, as SIGHUP does. A client
+  that stayed as it was keeps its sessions; one removed, given `refuse`, or
+  given another password or other addresses has its sessions closed, with
+  what the server had opened for them, at once, and its handshakes go
+  unanswered as a wrong password's do. The answer names the clients added,
+  changed and removed, the sessions closed, and the counts of those removed.
+  A file that does not parse changes nothing, and the answer says where.
+- `GET /v1/users`: each client's sessions and connections open now, and the
+  bytes of the tunnel its sessions received from it and sent to it since it
+  was added -- what crossed the network, but for a few bytes of wrapping a
+  datagram. They only grow; a client whose password changed goes on with its
+  counts.
+- `GET /v1/flows`: each connection the server opened for a client, with the
+  client's name, `tcp` or `udp`, where the client asked to go, and its bytes.
+
+The file stays the record: the server keeps no copy, and after a restart
+reads it as it stands. To change it, write it anew to a temporary file and
+rename that over it, then ask. A key given up keeps its place, empty, until
+the server is started again, so that nothing in the middle of a handshake is
+taken for another's. Within `/v1` fields are only added, never removed or
+given another meaning.
 
 Clients of one server are kept apart unless the server says otherwise: a
 packet from one for an address another holds is dropped, and a stream to such
@@ -783,8 +842,9 @@ the same TUN, which is the fallback for a path that blocks UDP outright.
 
 ## Streams
 
-*Options: `-streams`, `-tail-repair` and `-max-rate` on a `tsubasa-tun`
-server; `[streams]` and `max-rate` in yamabiko's config.*
+*Options: `-streams`, `-tail-repair`, `-max-rate` and `-conn-window` on a
+`tsubasa-tun` server; `[streams]`, `max-rate` and `conn-window` in
+yamabiko's config.*
 
 Everything above carries packets and leaves reliability to what is inside
 them. For a TCP connection that makes two layers doing parts of one job: the
@@ -815,35 +875,58 @@ makes the bytes arrive whole, and it is the one that measures the path:
   falls silent, or has less to send than the path carries, it sends enough
   to make the stripe sure, since they go in place of nothing and a loss
   there would cost the far end a round trip of waiting. Off, repairs go only
-  for what has been found lost.
+  for what has been found lost. The loss they are sized by is the share of
+  about the last 512 packets, started again from the last 64 when the share
+  makes their count less likely than one in two thousand: a path that
+  begins or stops losing is followed within 64 packets, and one that loses
+  at random keeps its share.
 - **The receiver says how its account stands, not what arrived.** A report
-  gives how far the packet numbers that reached it go, how many are
-  missing, how many bytes came, and what it holds of each stripe it does not
-  know to be whole. It is no list of packets, it is not itself acknowledged, and one
-  that is lost took nothing with it that the next does not say. The rate,
-  the round trip, the loss and what is still on its way are all read off
-  it. How long a packet out of order is waited for before it counts as lost
+  gives how far the packet numbers that reached it go and what it holds of
+  each stripe it does not know to be whole. It is no list of packets, it is
+  not itself acknowledged, and one that is lost took nothing with it that
+  the next does not say. The rate, the round trip, the loss and what is
+  still on its way are the path's account's (above), which counts every
+  datagram on the path; the tunnel's report of it goes with the stream
+  layer's own. How long a packet out of order is waited for before it counts as lost
   is the receiver's to measure, from how late such packets have lately
   been: packets that took ways of different delay arrive out of order by
   the difference, whatever the rate.
-- **It paces by the rate the path was measured to deliver, and does not
-  take loss alone for congestion.** On a path that loses a share of its
+- **It paces by the rate the path was measured to deliver, does not take
+  loss alone for congestion, and is slowed by a queue on the way out only.**
+  An upload made while a download comes the other way goes at the path's
+  rate. Cruising, it keeps on the way out as much queue as its own pacing
+  leaves between its packets, a couple of milliseconds, so that the path
+  never waits for it; and a round trip no longer than the shortest by more
+  than that keeps the shortest valid, so the path is emptied to measure it
+  again only when such round trips stop coming. On a path that loses a share of its
   packets at random it sends that much more than its estimate, so that the
   estimate arrives. Loss that rises with the rate is a limiter's, and is
   not made up for: a stream compares what becomes of what it sends below
   its rate, at it and above it, and where the extra does not arrive it
   comes down to what the path delivered, and tries above again less often
-  each time that fails.
+  each time that fails. A start that ended below a path losing much at
+  random -- nothing made up for yet, what arrived grew too slowly to say the
+  path was not full -- learns while draining what the path loses below its
+  rate, and starts again with that made up for, unless the start lost
+  markedly more: then it was past a limiter.
 - A path it has used before is taken up again at the rate it had, also by a
   client that comes back from another address of the same network.
 - **A stream's window follows its reader.** How far ahead of its reader a
   stream lets the far end send is four times what the reader takes in a
-  round trip, a first flight at least and 8 MB at most, and 32 MB for all
-  the streams of a connection. A reader that takes all that arrives is sent
-  to as fast as the path carries; one that stops is owed no more than it
-  was taking, so that downloads left paused do not stop the connections
-  beside them. An end set to other windows than these tells its peer, which
-  sends by them.
+  round trip, a first flight at least and a quarter of the connection's
+  window at most; the connection's, for all its streams together, is 32 MB
+  (`-conn-window`, `conn-window`; yamabiko told to keep within a memory
+  limit, as on a phone, takes a quarter of that limit). A reader that
+  takes all that arrives is sent to as fast as the path carries; one that
+  stops is owed no more than it was taking. What a stream was let send
+  cannot be taken back, so a sender uses it a piece at a time: each time
+  the far end speaks of a stream, which it does as its reader reads, the
+  stream may be sent a quarter of what the other streams leave of the
+  connection's window, and no more until it speaks again. Streams nobody
+  reads, opened so or paused, take a quarter of what is left each, and
+  however many there are the rest are still sent to; four used to take
+  all of it. An end set to other windows tells its peer, which sends by
+  them.
 - Given the speed a host's port is sold at (`-max-rate 100M` on the server,
   shared by its clients; yamabiko's `max-rate` for uploads), it never
   sends above it, counted on the wire with IP and UDP headers. Below it the
@@ -895,20 +978,15 @@ slower in the other two (4.1–4.2 against 6.9 Mbit/s, on 1.0.0-rc.2; not
 measured again since), and why is not known; with streams, one path is the
 setting to start from.
 
-**Both ends need this build.** The stripes are not the stream packets
-1.0.0-rc.2 to rc.2.5 read. Between an end of this build and an end of those
-the session comes up and carries packets as before, what would have gone as
-a stream goes as packets, and this build's end says in its log which
-release its peer is.
-
 ## When UDP does not get through
 
 *Option: `-transport udp|faketcp|auto`.*
 
 Datagram relays (`tsubasa-client`, `tsubasa-server`, `tsubasa-tun`) also accept
-`-transport udp|faketcp|auto`. `faketcp` rewrites the UDP-style wire as a fake
-TCP flow for UDP-scrubbing paths; `auto` starts on UDP and switches to fake-TCP
-after probing. Server-side `auto` listens on both UDP and fake-TCP. The raw
+`-transport udp|faketcp|auto`. `faketcp` carries the UDP-style wire as a fake
+TCP flow, for paths that treat UDP worse than TCP; `auto` on a server listens
+on both UDP and fake-TCP, and on a client is UDP, and fake-TCP where that
+delivers more (below). The raw
 fake-TCP wire serves on Linux, and dials from Linux and from Windows. On Linux
 it needs root (CAP_NET_RAW + CAP_NET_ADMIN for the temporary RST-drop rule,
 which is comment-tagged, scoped to the one port, and removed on exit). On
@@ -921,11 +999,51 @@ a batch: between two network namespaces of a one-core host, where the CPU is
 what runs out, fake-TCP carried 67 to 74 Mbit/s and UDP 133 to 140.
 It is live-validated on a real international path with the client behind
 a cloud NAT: the wire came up in ~1 s and carried 800/1200-byte datagrams at
-100 %, and with UDP scrubbed mid-session `auto` detected it in 4 s and converged
-onto fake-TCP in ~12 s with traffic fully restored. One caveat worth knowing:
-`auto` only switches while the application keeps sending — the signature is
-"actively sending yet hearing nothing", so an app that stalls when the tunnel
-dies can keep it from ever firing.
+100 %.
+
+A client with `-transport auto` is on UDP unless fake-TCP is counted to
+deliver more, and on fake-TCP until UDP is. What is counted is what the
+application got: its bytes through the tunnel in each two seconds, both ways
+and after repair, and where those do not tell the wires apart, the round
+trip. When UDP has lost packets and is carrying traffic, the client sees
+whether a fake-TCP connection gets through, makes its session on fake-TCP,
+and keeps it there only if each of four counts is clearly better than what
+UDP did in its last two minutes: more bytes than the most of those by more
+than they differ among themselves (or no fewer than the least, and a round
+trip shorter than their shortest by more than those differ). The first count
+that is not sends the session back: a fake-TCP that is no faster has had the
+session for four seconds, and is not tried again for ten minutes. After four
+such counts the session goes back to UDP all the same, for two counts: UDP
+has to deliver less again than the least fake-TCP did, or what was counted
+was the traffic growing, as a download does that has not come to its rate,
+and the session stays on UDP. From fake-TCP, UDP is tried the same way, by
+the clock.
+
+The loss a path shows decides nothing by itself. A path that loses packets
+at random loses them under TCP headers too, and the error correction has
+made them good already; a path that holds UDP to a rate shows a few percent,
+the senders having slowed to what gets through, and delivers a fraction of
+what the other wire would. (Until 310 a client went to fake-TCP when UDP lost
+15 % or more and a TCP connection got through, and stayed there.) UDP that
+answers nothing at all is another matter: fake-TCP is taken as soon as a
+connection gets through.
+
+Between network namespaces, over a path of 30 Mbit/s and 30 ms that held UDP
+to 5 Mbit/s and left TCP alone, a download ran at 2 to 3 Mbit/s for seven
+seconds, at 27 for the ten it was on trial on fake-TCP, at 2 to 5 for the
+six it was back on UDP, and at 27 from its twenty-eighth second on. With 3 %
+of the packets lost on both wires instead, one trial of four seconds was
+made and lost, and the download ran at 23.6 to 23.8 Mbit/s, as it does with
+`-transport udp` (23.7). With UDP dropped in the middle of a download, the
+client saw in four seconds that nothing was answered and had its session on
+fake-TCP two seconds later. Over a real path of 230 ms that holds both wires
+to the same rate, a download of a minute was begun eight times: five trials
+were won by the download's own growth, and each time the session, sent back,
+found UDP delivering as much and stayed; none ended on fake-TCP, and the
+downloads ran as fast as with `-transport udp`. One thing to know: a trial
+is made only while traffic flows, and a client on fake-TCP whose fake-TCP in
+its turn becomes the slower wire learns it at the next trial of UDP, up to
+ten minutes on.
 
 Give fake-TCP a look. A censor is known to block a TCP flow whose first data
 looks random, letting through those that begin as TLS or HTTP do, and the
@@ -982,7 +1100,9 @@ long random password is still the right choice.
 **The handshake carries a protocol version.** Each end says which versions it
 speaks and the two settle on the highest in common, along with the optional
 parts ("capabilities") both implement; an end that meets a field it does not
-know skips it. This is version 1. When the two ends share no version, the
+know skips it. This is version 2 (version 1 was 1.0.0-rc.3 and the builds
+numbered 300, and differs in how the two ends tell each other things beside
+the traffic). When the two ends share no version, the
 server answers -- sealed under the key, so only the right peer can read it --
 with the versions it does speak, and both logs say so; nothing is left to look
 like a wrong password or a dead server. Builds from before this field existed
@@ -1079,21 +1199,20 @@ it: `-calibrate=false -window 340-560` on **both** ends. For a lossy link, add
 
 Useful flags (all binaries): `-window auto|LO-HI|none` (LO-HI in IP total length),
 `-mtu` (wire UDP payload ceiling, default 1452), `-policy auto|padup|split`, `-fec`
-(+`-fec-gen`/`-fec-min`/`-fec-target`/`-harq`), `-cc` (Copa pacing, both ends), `-cc-compete` (compete
-with buffer-fillers), `-obfs` (outer obfuscation, both ends) + `-obfs-prefix
+(+`-fec-gen`/`-fec-min`/`-fec-target`/`-harq`), `-cc` (pacing at the path's rate, both ends), `-obfs` (outer obfuscation, both ends) + `-obfs-prefix
 none|tls` (the obfuscation prefix), `-look quic` (the QUIC look in its place,
 both ends; `-look-name` on a client, `-look-site` on a server), `-v` (verbose). Client/middle: `-calibrate`
 (default on), `-pmtu` (path-MTU discovery, default on). Client: `-server a,b,...`
-(multi-route), `-failover`, `-report <dur>` (scorecard), `-autotune <dur>`
-(empirically tune CC/FEC/obfs, then keep adapting), `-keepalive`, `-paths N`
+(multi-route), `-report <dur>` (scorecard), `-autotune <dur>`
+(tries the obfuscation's prefixes and keeps the better; needs `-obfs`), `-keepalive`, `-paths N`
 (several flows of one session), `-hop <dur>` (a new session from fresh ports
 every so often). Client and server: `-transport udp|faketcp|auto`; a server
 may listen on a range of ports (`-listen :15300-15307`). Middle: `-next a,b,...`,
-`-up-password`, `-status`, `-transport` for its listening and `-up-transport`,
-`-paths`, `-keepalive`, `-failover`, `-hop` toward `-next`. Server/middle: `-idle`, `-workers N` (Linux multi-core
+`-up-password`, `-transport` for its listening and `-up-transport`,
+`-paths`, `-keepalive`, `-hop` toward `-next`. Server/middle: `-idle`, `-workers N` (Linux multi-core
 receive via SO_REUSEPORT). `tsubasa-tun` (VPN mode): `-mode
 client|server`, `-tun`/`-tun-addr`, `-gateway`, `-multi`, `-peers FILE` (server),
-`-routes` (client); `-streams`, `-tail-repair`, `-max-rate` and `-tcp-listen`
+`-routes` (client); `-streams`, `-tail-repair`, `-max-rate`, `-conn-window` and `-tcp-listen`
 on a server; `-via` on a client and `-carry-listen` on a server for a
 session carried by a chain of relays.
 
@@ -1136,9 +1255,9 @@ UDP. Internally:
 | `internal/frame` | inner format (`DATA`/`FRAG`/`FEC`/control) with padding hidden in AEAD|
 | `crypto`| the handshake (X25519 with the password through Argon2id, HKDF-SHA256, then ML-KEM-768), AES-256-GCM data plane, replay window |
 | `internal/fec`   | generation-based GF(256) random linear code: encode + recover, with a kernel for each processor's vector instructions |
-| `internal/cc`    | RTT/bandwidth estimator + Copa-style delay-based controller (+ competitive mode) |
+| `internal/cc`    | each path's account (round trip, queue on the way out, delivered rate, loss) and the one rate control on it; the pacer `-cc` uses |
 | `internal/report`| the test-while-running scorecard, including the per-hop chain view    |
-| `link`  | fuses them into Encode (1 app datagram → N wire) / Decode; per-hop `STATUS` |
+| `link`  | fuses them into Encode (1 app datagram → N wire) / Decode; what the two ends tell each other beside the traffic |
 | `internal/calib` | self-calibration: window sweep + byte-exact edges + path-MTU discovery |
 | `internal/obfs`  | optional outer obfuscation: PSK-keyed keystream XOR + an adaptive prefix (random or TLS-record) |
 | `internal/mimic` | the looks: Chrome's QUIC first flight, or its TLS ClientHello over TCP, carrying the handshake; data packets in QUIC's form or TLS records; and the relay of everything else to a real site |
@@ -1191,9 +1310,9 @@ UDP. Internally:
   anyway).
 - **Calibration measures one direction and assumes symmetry.** The client probes
   the server→client (return) path — where these filters usually sit — and shapes
-  both directions from that one measurement. `SHAPECFG` is best-effort: it
-  rides the session and is re-sent each calibration round and on re-handshake,
-  but is not acknowledged.
+  both directions from that one measurement. What it found is told to the
+  server behind the session's packets until the server has acknowledged it,
+  and again when it changes.
 - **Path-MTU discovery is heuristic.** `-pmtu` (default on) finds the largest
   wire size whose probes survive the path and caps egress there; `-mtu` is the
   ceiling it never exceeds. On a path that *reassembles* fragments rather than
@@ -1209,33 +1328,27 @@ UDP. Internally:
   times: a few percent. Sizing for `-fec-target` rather than the mean makes a lossy link
   dearer: at 8 % loss a generation carries six repairs rather than two, about
   +25 % wire bytes; loosen it (e.g. `-fec-target 0.01`) to trade residual loss
-  back for bandwidth. Standalone repair symbols are as large as the biggest datagram they
-  cover. When the link is actually lossy, tsubasa instead **adaptively inflates
-  data frames and rides the repairs inside them** (FECDATAR): driven by the
-  measured egress loss, so it spends the extra bytes only when loss warrants, and
-  the redundancy travels *with* the data (lower-latency, fewer packets) instead of
-  batched at generation-end. Note this is a deliberate bandwidth-for-resilience
-  trade that kicks in automatically above ~0.3 % loss — it is not "free padding"
-  (minimal pad-up leaves no usable room; the inflation is the cost). Pair FEC with
-  `-cc` (or a self-pacing transport like WireGuard) rather than blasting unpaced.
+  back for bandwidth. Repair symbols are as large as the biggest datagram they
+  cover, and each goes as a datagram of its own when its generation closes.
+  Pair FEC with `-cc` (or a self-pacing transport like WireGuard) rather than
+  blasting unpaced.
 - **HARQ trades lateness for loss.** A datagram rebuilt from a retransmitted
   repair reaches the application a round trip or more after its neighbours, out of
   order — up to ~350 ms late on the shorter real path — and for a real-time stream that
   can be as good as lost. A sender keeps each generation's sources for twice the
   receiver's deadline (800 ms by default, never more than 8 MiB) and spends at most
   half a repair per source it sends on answers.
-- **Streams carry TCP, for yamabiko, between ends of this build.** UDP stays
-  in packets unless asked otherwise, `tsubasa-tun` as a client opens none,
-  and with an end of 1.0.0-rc.2 to rc.2.5 none is opened. A stream that is
-  never read from its first byte comes to hold a whole window, and four of
-  those still stop the other streams of their connection. The rate has not
-  been tried on a real path that loses more than half its packets.
+- **Streams carry TCP, for yamabiko.** UDP stays in packets unless asked
+  otherwise, and `tsubasa-tun` as a client opens none. The rate has not been
+  tried on a real path that loses more than half its packets.
 - **The handshake crypto is not formally analysed, and nobody outside the
   project has reviewed it.** It reuses vetted primitives but the choreography
   is bespoke (it is written down in `PROTOCOL.md`); treat it as defence for a
   private link, not as a hardened public transport.
-- **`tsubasa-tun` routes IPv4 and nothing else.** It installs the IPv4 routes
-  it is given; IPv6 traffic goes where it went before. (`yamabiko` refuses
-  IPv6 while its tunnel is up; its own limits are in
+- **`tsubasa-tun` routes what it is told to and nothing else.** It installs
+  the routes it is given (`-routes`, IPv6 ones where `-tun-addr` has an IPv6
+  address too); given IPv4 routes alone, IPv6 goes where it went before.
+  (`yamabiko` refuses IPv6 while its tunnel is up, or carries it where its
+  configuration says so; its own limits are in
   [its README](https://github.com/AFK-in-RL/yamabiko).) See `THREAT-MODEL.md` for the
   security-side gaps.

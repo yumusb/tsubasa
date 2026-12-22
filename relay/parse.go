@@ -17,6 +17,26 @@ import (
 // payload, so we subtract this to convert.
 const ipUDPHeader = 28
 
+// ParseConnWindow parses how much a stream connection lets its peer send
+// ahead of what is read, as 32M (K, M or G: 1024, 1024², 1024³ bytes); ""
+// and "0" are 0, the stream layer's own. Less than 256K is refused: a
+// stream has a quarter of it, which would be a few packets.
+func ParseConnWindow(s string) (uint64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "0" {
+		return 0, nil
+	}
+	shift := map[byte]uint{'k': 10, 'K': 10, 'm': 20, 'M': 20, 'g': 30, 'G': 30}[s[len(s)-1]]
+	v, err := strconv.ParseUint(s[:len(s)-1], 10, 64)
+	if shift == 0 || err != nil || v > 1<<(40-shift) {
+		return 0, fmt.Errorf("%q: want a whole number and K, M or G, as 32M", s)
+	}
+	if v<<shift < 256<<10 {
+		return 0, fmt.Errorf("%q: 256K at the least", s)
+	}
+	return v << shift, nil
+}
+
 // ParseWindowIPTotal parses "lo-hi" expressed as IPv4 total length (the unit
 // qbreak headlines) and converts it to a wire/UDP-payload window. "", "none"
 // and "0" yield an inactive window (no shaping).

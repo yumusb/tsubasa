@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
@@ -35,6 +36,10 @@ type Peer struct {
 	// answer, and the reason is logged. For telling an operator that a client
 	// still uses a credential the server no longer takes.
 	Refuse string
+	// StreamsOnly says, as it must be said, that the client has no inner
+	// address: its inner packets are refused, and it is served streams alone
+	// (Config.Streams).
+	StreamsOnly bool
 }
 
 // MaxClients is how many clients with keys of their own a server takes, and
@@ -49,19 +54,32 @@ const (
 // serverKey is one key a server accepts, and what a session under it may do.
 type serverKey struct {
 	name    string         // "" for the shared key
+	psk     []byte         // the key itself
 	allowed []netip.Prefix // inner addresses the key is bound to; nil: any not held by a peer
 	refuse  string         // non-empty: handshakes under this key are refused, with this reason
+	streams bool           // streams only: no inner address, and no inner packet taken
 	obf     wireShaper     // what wraps packets under this key: the obfuscation, or the QUIC look's shaper (nil: nothing)
+
+	// Since when the key is taken, whether it no longer is (a reload took
+	// its client away: users.go), and the bytes its sessions that have
+	// ended sent and received.
+	since   time.Time
+	removed atomic.Bool
+	in, out atomic.Uint64
 }
 
 // keyring is every key a server accepts: the shared Config.PSK, if there is one,
 // then the peers'. A handshake authenticates under exactly one.
 type keyring struct {
-	keys     []*serverKey
+	// The keys in the places the responder knows them by: a key keeps its
+	// place for the life of the ring, one given up stays there removed, and
+	// those added come after (update).
+	keys     atomic.Pointer[[]*serverKey]
 	resp     *crypto.Responder
-	look     *mimic.Server  // the QUIC look's handshake, under the same keys (nil without the look)
-	syn      *synGate       // which fake-TCP SYNs are clients' (syntoken.go)
-	reserved []netip.Prefix // every address some peer holds
+	look     *mimic.Server                  // the QUIC look's handshake, under the same keys (nil without the look)
+	syn      *synGate                       // which fake-TCP SYNs are clients' (syntoken.go)
+	reserved atomic.Pointer[[]netip.Prefix] // every address some peer holds
+	mu       sync.Mutex                     // serializes updates
 
 	refused eventLog // handshakes under a refused key
 	unowned eventLog // inner packets from addresses the sender does not hold
@@ -124,37 +142,40 @@ func (g *trialGate) refill(now time.Time) {
 // errBusy is a handshake dropped untried: see trialGate.
 var errBusy = errors.New("relay: over the time allowed for unauthenticated handshakes; not tried")
 
+// newServerKey is the key of a client, or the shared one (name "").
+func newServerKey(cfg Config, p Peer) *serverKey {
+	sk := &serverKey{name: p.Name, psk: p.PSK, refuse: p.Refuse, streams: p.StreamsOnly, since: time.Now()}
+	if len(p.AllowedIPs) > 0 {
+		sk.allowed = append([]netip.Prefix(nil), p.AllowedIPs...)
+	}
+	switch {
+	case cfg.lookSegments():
+		sk.obf = mimic.NewRecordShaper(p.PSK)
+	case cfg.lookQUIC():
+		sk.obf = mimic.NewDataShaper(p.PSK, false)
+	case cfg.Obfs:
+		sk.obf = obfs.New(p.PSK, cfg.obfsMode())
+	}
+	return sk
+}
+
 func newKeyring(cfg Config) *keyring {
 	k := &keyring{}
-	var psks [][]byte
-	add := func(name string, psk []byte, allowed []netip.Prefix, refuse string) {
-		sk := &serverKey{name: name, refuse: refuse}
-		if len(allowed) > 0 {
-			sk.allowed = append([]netip.Prefix(nil), allowed...)
-			k.reserved = append(k.reserved, allowed...)
-		}
-		switch {
-		case cfg.lookSegments():
-			sk.obf = mimic.NewRecordShaper(psk)
-		case cfg.lookQUIC():
-			sk.obf = mimic.NewDataShaper(psk, false)
-		case cfg.Obfs:
-			sk.obf = obfs.New(psk, cfg.obfsMode())
-		}
-		k.keys = append(k.keys, sk)
-		psks = append(psks, psk)
-	}
+	var keys []*serverKey
 	if len(cfg.PSK) > 0 || len(cfg.Peers) == 0 {
-		add("", cfg.PSK, nil, "")
+		keys = append(keys, newServerKey(cfg, Peer{PSK: cfg.PSK}))
 	}
 	for _, p := range cfg.Peers {
-		add(p.Name, p.PSK, p.AllowedIPs, p.Refuse)
+		keys = append(keys, newServerKey(cfg, p))
 	}
+	k.keys.Store(&keys)
+	k.reserve(keys)
+	psks := keyPSKs(keys)
 	k.resp = crypto.NewMultiResponder(psks)
 	k.syn = newSynGate(psks)
 	caps := cfg.announced(crypto.Capabilities)
 	if !cfg.Streams {
-		caps &^= crypto.CapStream | crypto.CapDatagram | crypto.CapOldStream // a server takes streams only when told to
+		caps &^= crypto.CapStream | crypto.CapDatagram // a server takes streams only when told to
 	}
 	k.resp.Announce(caps)
 	if cfg.Look != "" {
@@ -162,6 +183,32 @@ func newKeyring(cfg Config) *keyring {
 		k.look.Responder().Announce(caps)
 	}
 	return k
+}
+
+// list is the ring's keys, in their places.
+func (k *keyring) list() []*serverKey { return *k.keys.Load() }
+
+// keyPSKs is what the responder is given of keys: each in its place, nil for
+// one removed.
+func keyPSKs(keys []*serverKey) [][]byte {
+	psks := make([][]byte, len(keys))
+	for i, sk := range keys {
+		if !sk.removed.Load() {
+			psks[i] = sk.psk
+		}
+	}
+	return psks
+}
+
+// reserve notes every address some key that is taken holds.
+func (k *keyring) reserve(keys []*serverKey) {
+	var held []netip.Prefix
+	for _, sk := range keys {
+		if !sk.removed.Load() {
+			held = append(held, sk.allowed...)
+		}
+	}
+	k.reserved.Store(&held)
 }
 
 // accept completes a handshake-init under one of the ring's keys (only >= 0: that
@@ -180,12 +227,15 @@ func (k *keyring) accept(cfg Config, pkt []byte, only int, from fmt.Stringer) (r
 		// A response beside the error is for a peer that authenticated and cannot
 		// be served (no protocol version in common): it is sent, so that the peer
 		// learns why -- unless its key is one this server refuses in silence.
-		if resp != nil && k.keys[i].refuse == "" {
-			return resp, nil, k.keys[i], err
+		if keys := k.list(); resp != nil && keys[i].refuse == "" && !keys[i].removed.Load() {
+			return resp, nil, keys[i], err
 		}
 		return nil, nil, nil, err
 	}
-	key = k.keys[i]
+	key = k.list()[i]
+	if key.removed.Load() {
+		return nil, nil, nil, crypto.ErrAuth // taken away between the responder's look and this one: as a key it never had
+	}
 	if key.refuse != "" {
 		k.noteRefused(cfg, key, from)
 		return nil, nil, nil, fmt.Errorf("relay: handshake under a refused key (%s)", key.who())
@@ -213,16 +263,18 @@ func (sk *serverKey) who() string {
 // address no peer holds. With no addresses bound at all, everything passes, as it
 // did before there were peers. A nil ring admits everything.
 func (k *keyring) admit(cfg Config, key *serverKey, pkt []byte) bool {
-	if k == nil || len(k.reserved) == 0 {
+	if key != nil && key.streams {
+		if n, due := k.unowned.count(time.Now()); due {
+			cfg.logf("dropped %d inner packet(s) of a client served streams only, the latest from %s", n, key.who())
+		}
+		return false
+	}
+	if k == nil || len(*k.reserved.Load()) == 0 {
 		return true
 	}
 	src, _, ok := innerIPs(pkt)
 	if ok {
-		if key.allowed != nil {
-			ok = containsAddr(key.allowed, src)
-		} else {
-			ok = !containsAddr(k.reserved, src)
-		}
+		ok = k.mayHold(key, src)
 	} else {
 		ok = key.allowed == nil // a bound peer sends only what can be checked
 	}
@@ -234,6 +286,44 @@ func (k *keyring) admit(cfg Config, key *serverKey, pkt []byte) bool {
 		}
 	}
 	return ok
+}
+
+// mayHold reports whether a session under key may have inner address a: a
+// peer bound to addresses only those, and anyone else only one no peer holds.
+func (k *keyring) mayHold(key *serverKey, a netip.Addr) bool {
+	if key != nil && key.streams {
+		return false
+	}
+	if k == nil {
+		return true
+	}
+	held := *k.reserved.Load()
+	if len(held) == 0 {
+		return true
+	}
+	if key.allowed != nil {
+		return containsAddr(key.allowed, a)
+	}
+	return !containsAddr(held, a)
+}
+
+// taken is what a server takes of a client's word for the inner addresses it
+// holds: those its key may have. Networks wider than an address are not
+// taken yet.
+func (k *keyring) taken(cfg Config, key *serverKey, said []netip.Prefix) (word []netip.Addr) {
+	for _, p := range said {
+		if !p.IsSingleIP() || len(word) == maxInnerAddrs {
+			continue
+		}
+		if !k.mayHold(key, p.Addr()) {
+			if n, due := k.unowned.count(time.Now()); due {
+				cfg.logf("%d inner address(es) declared or sent from that the sender does not hold, the latest by %s: %v", n, key.who(), p.Addr())
+			}
+			continue
+		}
+		word = append(word, p.Addr())
+	}
+	return word
 }
 
 func containsAddr(prefixes []netip.Prefix, a netip.Addr) bool {
@@ -254,6 +344,12 @@ func (c Config) validatePeers() error {
 	for i, p := range c.Peers {
 		if len(p.PSK) != crypto.PSKSize {
 			return fmt.Errorf("relay config: peer %q: PSK must be %d bytes, got %d", p.Name, crypto.PSKSize, len(p.PSK))
+		}
+		if p.StreamsOnly && len(p.AllowedIPs) > 0 {
+			return fmt.Errorf("relay config: peer %q is served streams only and holds inner addresses", p.Name)
+		}
+		if p.StreamsOnly && !c.Streams {
+			return fmt.Errorf("relay config: peer %q is served streams only, and the server takes no streams: it could do nothing", p.Name)
 		}
 		if bytes.Equal(p.PSK, c.PSK) {
 			return fmt.Errorf("relay config: peer %q has the shared key", p.Name)

@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/internal/cc"
 )
 
 // simLink is one direction of an emulated path: a rate it serialises packets
@@ -25,6 +27,7 @@ import (
 type simLink struct {
 	once       sync.Once
 	fifo       chan timedPacket
+	ended      chan struct{} // closed when run has returned
 	mu         sync.Mutex
 	rate       float64 // bytes per second; 0: no limit
 	delay      time.Duration
@@ -49,9 +52,14 @@ type simLink struct {
 	tokens                  float64
 	tokensAt                time.Time
 	policed                 int
+	// The tunnel under the connections (way_test.go): this direction, and
+	// the other, whose reports this one's packets take along.
+	way, back *way
 }
 
-func (l *simLink) send(p []byte) error {
+func (l *simLink) send(p []byte, filler bool) error {
+	sentAt := time.Now()
+	tp := timedPacket{p: append([]byte(nil), p...), ctr: l.way.sent(len(p), sentAt, filler), report: l.back.report(sentAt)}
 	l.mu.Lock()
 	l.sent++
 	lost := l.rng.Float64() < l.loss || (l.drop != nil && l.drop(p))
@@ -102,40 +110,59 @@ func (l *simLink) send(p []byte) error {
 		extra = l.slowExtra
 	}
 	l.mu.Unlock()
+	tp.arrive = arrive
 	if extra > 0 {
-		cp := append([]byte(nil), p...)
-		time.AfterFunc(time.Until(arrive.Add(extra)), func() {
-			l.mu.Lock()
-			d := l.deliver
-			l.mu.Unlock()
-			d(cp)
-		})
+		time.AfterFunc(time.Until(arrive.Add(extra)), func() { l.arrived(tp) })
 		return nil
 	}
 	l.once.Do(func() {
-		l.fifo = make(chan timedPacket, 1<<16)
+		l.fifo, l.ended = make(chan timedPacket, 1<<16), make(chan struct{})
 		go l.run()
 	})
-	l.fifo <- timedPacket{append([]byte(nil), p...), arrive}
+	l.fifo <- tp
 	return nil
 }
 
 type timedPacket struct {
 	p      []byte
 	arrive time.Time
+	ctr    uint64
+	report *cc.Ack // of the other direction, as the far end's tunnel sent it along
+}
+
+// arrived is a packet at the far end: its tunnel counts it and takes the
+// report that came with it, then the connection has the packet.
+func (l *simLink) arrived(tp timedPacket) {
+	now := time.Now()
+	l.way.arrived(tp.ctr, len(tp.p), now)
+	if tp.report != nil {
+		l.back.est.OnAck(*tp.report, now)
+	}
+	l.mu.Lock()
+	deliver := l.deliver
+	l.mu.Unlock()
+	deliver(tp.p)
+}
+
+// stop ends the delivery once nothing sends any more: for a test that waits
+// for its goroutines to end (a bubble of testing/synctest).
+func (l *simLink) stop() {
+	l.once.Do(func() {})
+	if l.fifo != nil {
+		close(l.fifo)
+		<-l.ended
+	}
 }
 
 // run delivers in order, each packet at its time (or as soon after as the
 // clock allows: what is due together goes together).
 func (l *simLink) run() {
+	defer close(l.ended)
 	for tp := range l.fifo {
 		if d := time.Until(tp.arrive); d > 0 {
 			time.Sleep(d)
 		}
-		l.mu.Lock()
-		deliver := l.deliver
-		l.mu.Unlock()
-		deliver(tp.p)
+		l.arrived(tp)
 	}
 }
 
@@ -172,8 +199,12 @@ func pair(t testing.TB, p pathSpec, mut func(*Config)) (*Conn, *Conn, *simLink, 
 	t.Helper()
 	up := &simLink{rate: p.rate, delay: p.delay, loss: p.loss, queueLimit: p.queueLimit, rng: mrand.New(mrand.NewSource(1))}
 	down := &simLink{rate: p.rate, delay: p.delay, loss: p.loss, queueLimit: p.queueLimit, rng: mrand.New(mrand.NewSource(2))}
+	up.way, down.way = newWay(), newWay()
+	up.back, down.back = down.way, up.way
 	ccfg := Config{Client: true, Send: up.send, MaxPacket: func() int { return 1300 }}
 	scfg := Config{Client: false, Send: down.send, MaxPacket: func() int { return 1300 }}
+	up.way.config(&ccfg, down.way)
+	down.way.config(&scfg, up.way)
 	if mut != nil {
 		mut(&ccfg)
 		mut(&scfg)
@@ -459,7 +490,7 @@ func dump(t *testing.T, name string, c *Conn) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t.Logf("%s: inflight %d cwnd %d unacked %d ctrl %d connSent %d connPeerMax %d probes %d pto %d",
-		name, c.inflight, c.cc.cwnd(), len(c.unacked), len(c.ctrl), c.connSent, c.connPeerMax, c.probesDue, c.ptoCount)
+		name, c.pv.InFlight, c.pv.Window, len(c.unacked), len(c.ctrl), c.connSent, c.connPeerMax, c.probesDue, c.ptoCount)
 	for id, s := range c.streams {
 		s.mu.Lock()
 		t.Logf("  %s stream %d local %v addr %q: sent %d (%d not yet there) buf %d wclosed %v finSent %v finAcked %v peerMax %d open %v/%v | recv next %d high %d max %d fin %v/%d segs %d readBuf %d consumed %d err %v",
@@ -626,10 +657,12 @@ func TestLatePingAcksDoNotLowerTheRate(t *testing.T) {
 	}
 }
 
-// Which packets stand for the path's rate: one with stream data in it, sent
-// while the sender had more, does; a ping, probe or window update does not.
-func TestDatalessPacketsAreAppLimited(t *testing.T) {
-	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+// Which packets stand for the path's rate: one with stream data in it does;
+// a ping, probe or window update does not, and the tunnel is told so with
+// each.
+func TestDatalessPacketsAreFillers(t *testing.T) {
+	var fillers []bool
+	c := newConn(Config{Client: true, Send: func(_ []byte, filler bool) error { fillers = append(fillers, filler); return nil }})
 	now := time.Now()
 	c.pingDue = true
 	if sent, _ := c.sendPacket(now, 1200, true); !sent {
@@ -649,13 +682,8 @@ func TestDatalessPacketsAreAppLimited(t *testing.T) {
 	if sent, _ := c.sendPacket(now, 1200, true); !sent {
 		t.Fatal("the window update did not go")
 	}
-	if len(c.unacked) != 3 {
-		t.Fatalf("%d packets tracked, want 3", len(c.unacked))
-	}
-	for i, want := range []bool{true, false, true} {
-		if c.unacked[i].appLimited != want {
-			t.Errorf("packet %d (%v): app-limited %v, want %v", i, c.unacked[i].frames, c.unacked[i].appLimited, want)
-		}
+	if want := []bool{true, false, true}; fmt.Sprint(fillers) != fmt.Sprint(want) {
+		t.Fatalf("a ping, a data packet and a window update went as fillers %v, want %v", fillers, want)
 	}
 }
 
@@ -666,11 +694,11 @@ func TestBatchedSending(t *testing.T) {
 	var calls, pkts atomic.Int64
 	batched := func(c *Config) {
 		send := c.Send
-		c.SendBatch = func(ps [][]byte) error {
+		c.SendBatch = func(ps [][]byte, filler []bool) error {
 			calls.Add(1)
 			pkts.Add(int64(len(ps)))
-			for _, p := range ps {
-				_ = send(p)
+			for i, p := range ps {
+				_ = send(p, filler[i])
 			}
 			return nil
 		}
@@ -691,21 +719,6 @@ func TestBatchedSending(t *testing.T) {
 		t.Fatalf("%d packets in %d calls: nothing was batched", pkts.Load(), calls.Load())
 	}
 	t.Logf("%d packets in %d calls", pkts.Load(), calls.Load())
-}
-
-// A round trip shorter than the clock can tell is still one: before, a
-// sample of zero was thrown away and on a fast path none was ever taken.
-func TestRoundTripsBelowTheClocksResolutionCount(t *testing.T) {
-	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
-	now := time.Now()
-	c.pingDue = true
-	if sent, _ := c.sendPacket(now, 1200, true); !sent {
-		t.Fatal("nothing sent")
-	}
-	c.onTally(&tally{largest: c.pn, settled: c.pn + 1, next: c.pn + 1, bytes: 1}, now) // reported within the same clock reading
-	if c.srtt <= 0 {
-		t.Fatalf("srtt %v after a report of the packet", c.srtt)
-	}
 }
 
 var lastTailDump [2]string
@@ -815,7 +828,7 @@ func TestClosingStopsThePeersSending(t *testing.T) {
 func TestReassemblyOfOverlappingPieces(t *testing.T) {
 	rng := mrand.New(mrand.NewSource(5))
 	for round := 0; round < 50; round++ {
-		c := newConn(Config{Send: func([]byte) error { return nil }})
+		c := newConn(Config{Send: func([]byte, bool) error { return nil }})
 		s := newStream(c, 2, "x:1", false)
 		data := randomBytes(20000 + rng.Intn(80000))
 		type piece struct{ off, end int }
@@ -841,7 +854,7 @@ func TestReassemblyOfOverlappingPieces(t *testing.T) {
 	}
 	// A retransmission that starts where a shorter piece did and goes further:
 	// the longer one is what fills the stream.
-	c := newConn(Config{Send: func([]byte) error { return nil }})
+	c := newConn(Config{Send: func([]byte, bool) error { return nil }})
 	s := newStream(c, 2, "x:1", false)
 	data := randomBytes(3000)
 	for _, p := range [][2]int{{1000, 1500}, {1000, 2000}, {0, 1000}, {2000, 3000}} {
@@ -893,21 +906,6 @@ func TestShortBurstsDoNotShrinkTheRate(t *testing.T) {
 	}
 }
 
-// In ProbeRTT the sender holds itself to half the path's worth: what it sends
-// then says nothing of the path's rate.
-func TestProbeRTTPacketsAreAppLimited(t *testing.T) {
-	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
-	s, _ := c.Open("x:1")
-	s.sendQ.push(randomBytes(4000))
-	c.cc.mode = bbrProbeRTT
-	if sent, _ := c.sendPacket(time.Now(), 1200, true); !sent {
-		t.Fatal("nothing sent")
-	}
-	if p := c.unacked[len(c.unacked)-1]; !p.appLimited {
-		t.Fatal("a data packet sent in ProbeRTT counted as a measure of the path")
-	}
-}
-
 // A burst of one packet is followed, once the sender has been silent for a
 // moment, by the repairs that make it sure to arrive. A full packet: none
 // where the path loses one in a hundred (it is sure enough alone), its two
@@ -931,7 +929,7 @@ func TestALonePacketIsFollowedByItsRepairs(t *testing.T) {
 		{0.30, 60, false, 0},
 	} {
 		var out [][]byte
-		conn := newConn(Config{Client: true, TailRepair: c.ahead, Send: func(p []byte) error { out = append(out, append([]byte(nil), p...)); return nil }})
+		conn := newConn(Config{Client: true, TailRepair: c.ahead, Send: func(p []byte, _ bool) error { out = append(out, append([]byte(nil), p...)); return nil }})
 		conn.loss.share, conn.loss.seen = c.loss, lossSpan
 		s, _ := conn.Open("x:1")
 		s.sendQ.push(randomBytes(c.bytes))
@@ -1042,27 +1040,27 @@ func TestRepairsFollowTheLastPacketAtOnce(t *testing.T) {
 // application-limited: it has data, and what it measures is the path. One
 // with nothing to send is.
 func TestFlowControlPausesAreNotAppLimited(t *testing.T) {
-	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+	c := newConn(Config{Client: true, Send: func([]byte, bool) error { return nil }})
 	s, _ := c.Open("x:1")
 	s.openSent = true
 	s.peerMax = 0 // the peer's window is closed
 	s.sendQ.push(randomBytes(4000))
 	c.sendAll(time.Now())
-	if c.appLimitedUntil != 0 {
+	if c.limited {
 		t.Fatal("data held back by the peer's window counted as nothing to send")
 	}
-	idle := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+	idle := newConn(Config{Client: true, Send: func([]byte, bool) error { return nil }})
 	is, _ := idle.Open("x:1")
 	is.openSent = true
 	idle.sendAll(time.Now())
-	if idle.appLimitedUntil == 0 {
+	if !idle.limited {
 		t.Fatal("a sender with nothing to send was not application-limited")
 	}
 }
 
 // startWindow is the goodput of the first 2.5 s of a transfer over spec, with
 // the sender told r of the path (nil: nothing).
-func startWindow(t *testing.T, spec pathSpec, r *Resume) (float64, Stats) {
+func startWindow(t *testing.T, spec pathSpec, r *cc.Resume) (float64, Stats) {
 	cl, sv, _, _ := pair(t, spec, func(c *Config) {
 		if c.Client {
 			c.Resume = r
@@ -1110,7 +1108,7 @@ func TestResumeStartsNearTheRememberedRate(t *testing.T) {
 
 func resumedStart(t *testing.T) string {
 	cold, _ := startWindow(t, resumePath, nil)
-	warm, st := startWindow(t, resumePath, &Resume{Bandwidth: 5e6, MinRTT: 230 * time.Millisecond, Loss: 0.075})
+	warm, st := startWindow(t, resumePath, &cc.Resume{Bandwidth: 5e6, MinRTT: 230 * time.Millisecond, Loss: 0.075})
 	t.Logf("first 2.5 s: %.1f Mbit/s cold, %.1f Mbit/s resumed (%s)", cold, warm, st.Resume)
 	if st.Resume != "validated" {
 		t.Fatalf("resume outcome %q, want validated", st.Resume)
@@ -1139,7 +1137,7 @@ func resumedStart(t *testing.T) string {
 func TestResumeRetreatsFromAnOverstatedMemory(t *testing.T) {
 	cl, sv, _, _ := pair(t, resumePath, func(c *Config) {
 		if c.Client {
-			c.Resume = &Resume{Bandwidth: 50e6, MinRTT: 230 * time.Millisecond, Loss: 0.075}
+			c.Resume = &cc.Resume{Bandwidth: 50e6, MinRTT: 230 * time.Millisecond, Loss: 0.075}
 		}
 	})
 	data := randomBytes(4 << 20)
@@ -1171,11 +1169,11 @@ func TestResumeRetreatsFromAnOverstatedMemory(t *testing.T) {
 // retreats, as it should: the path has changed.
 func TestResumeIsJudgedAgainstTheLossThatWasSeen(t *testing.T) {
 	lossy := pathSpec{rate: 40e6 / 8, delay: 115 * time.Millisecond, loss: 0.18, queueLimit: 200 * time.Millisecond}
-	_, st := startWindow(t, lossy, &Resume{Bandwidth: 4e6, MinRTT: 230 * time.Millisecond, Seen: 0.18})
+	_, st := startWindow(t, lossy, &cc.Resume{Bandwidth: 4e6, MinRTT: 230 * time.Millisecond, Seen: 0.18})
 	if st.Resume != "validated" {
 		t.Errorf("a path losing 18%%, remembered as losing 18%% of its packets: resume outcome %q, want validated", st.Resume)
 	}
-	_, st = startWindow(t, lossy, &Resume{Bandwidth: 4e6, MinRTT: 230 * time.Millisecond})
+	_, st = startWindow(t, lossy, &cc.Resume{Bandwidth: 4e6, MinRTT: 230 * time.Millisecond})
 	if st.Resume != "retreated" {
 		t.Errorf("a path losing 18%%, remembered as losing nothing: resume outcome %q, want retreated", st.Resume)
 	}
@@ -1183,7 +1181,7 @@ func TestResumeIsJudgedAgainstTheLossThatWasSeen(t *testing.T) {
 
 // A memory of another path (a round trip a tenth of this one's) is not used.
 func TestResumeIgnoresAnotherPathsMemory(t *testing.T) {
-	_, st := startWindow(t, resumePath, &Resume{Bandwidth: 5e6, MinRTT: 23 * time.Millisecond, Loss: 0.075})
+	_, st := startWindow(t, resumePath, &cc.Resume{Bandwidth: 5e6, MinRTT: 23 * time.Millisecond, Loss: 0.075})
 	if st.Resume != "not used: the round trip differs" {
 		t.Fatalf("resume outcome %q", st.Resume)
 	}
@@ -1211,15 +1209,14 @@ func reorderedTransfer(t *testing.T) string {
 		t.Fatalf("read %d bytes: %v", len(got), err)
 	}
 	took := time.Since(start)
-	time.Sleep(20 * time.Millisecond)
-	st := cl.Stats()
+	st, late := fresh(t, cl), fresh(t, sv).Lateness
 	up.mu.Lock()
 	sent, dropped := up.sent, up.lost
 	up.mu.Unlock()
-	t.Logf("8 MB over reordering paths in %v (%.1f Mbit/s); %d packets sent, %d dropped by the queue, %d found lost, %d of those arrived after all",
-		took.Round(time.Millisecond), float64(len(data))*8/took.Seconds()/1e6, sent, dropped, st.Lost, st.Spurious)
-	if st.Spurious == 0 {
-		t.Fatal("no packet found lost turned up: the test reordered nothing")
+	t.Logf("8 MB over reordering paths in %v (%.1f Mbit/s); %d packets sent, %d dropped by the queue, %d counted lost; packets out of order came up to %v late",
+		took.Round(time.Millisecond), float64(len(data))*8/took.Seconds()/1e6, sent, dropped, st.Lost, late)
+	if late == 0 {
+		t.Fatal("no packet came late: the test reordered nothing")
 	}
 	if float64(int64(st.Lost)-int64(dropped)) > 0.02*float64(sent) {
 		return fmt.Sprintf("%d of %d packets found lost beyond the %d the queue dropped", st.Lost, sent, dropped)
@@ -1259,21 +1256,14 @@ func rebuiltResponses(t *testing.T) string {
 			t.Fatalf("response %d: %v", i, err)
 		}
 	}
-	st, rebuilt := fresh(t, sv), fresh(t, cl).Rebuilt
-	t.Logf("20 responses of 64 kB at 15%% loss: %d found lost, %d rebuilt by repairs, %d taken for reordering", st.Lost, rebuilt, st.Spurious)
+	st, back := fresh(t, sv), fresh(t, cl)
+	rebuilt, late := back.Rebuilt, back.Lateness
+	t.Logf("20 responses of 64 kB at 15%% loss: %d counted lost, %d rebuilt by repairs; taken for late by %v", st.Lost, rebuilt, late)
 	if rebuilt == 0 {
 		t.Fatal("no packet was rebuilt: the test checks nothing")
 	}
-	// Under the race detector an ACK is read late now and then, after the
-	// timer of a packet it acknowledges has run out: that packet is found
-	// lost and then seen to have arrived, with no repair in it. The fault
-	// this test is for takes every rebuilt packet so.
-	var allowed uint64
-	if underRace {
-		allowed = rebuilt / 10
-	}
-	if st.Spurious > allowed {
-		return fmt.Sprintf("%d packets taken for reordering on a path that keeps order (%d rebuilt)", st.Spurious, rebuilt)
+	if late > 0 {
+		return fmt.Sprintf("rebuilt packets taken for %v late on a path that keeps order (%d rebuilt)", late, rebuilt)
 	}
 	return ""
 }
@@ -1604,12 +1594,12 @@ func isData(p []byte) bool {
 // a numbered packet missing, and is told at once.
 func TestReportsLeaveNoGapInThePacketNumbers(t *testing.T) {
 	report := func(largest uint64) []byte {
-		return reportPart(nil, appendTally(nil, &tally{largest: largest, settled: largest + 1, next: largest + 1, bytes: largest}))
+		return reportPart(nil, appendTally(nil, &tally{largest: largest, settled: largest + 1, next: largest + 1}))
 	}
 	ping := func(pn uint64) []byte { return append(putUv(putUv(nil, pn), 0), fPing) }
 	now := time.Unix(1_700_000_000, 0)
 
-	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+	c := newConn(Config{Client: true, Send: func([]byte, bool) error { return nil }})
 	for i := uint64(1); i <= 5; i++ { // five of the peer's reports arrive, of however many it sent
 		c.onPacket(report(i), now)
 	}
@@ -1621,48 +1611,51 @@ func TestReportsLeaveNoGapInThePacketNumbers(t *testing.T) {
 		t.Fatal("a packet in order was answered at once")
 	}
 	c.onPacket(ping(3), now)
-	if !c.ackNow || c.arr.missing != 1 {
-		t.Fatalf("packet 2 missing: answered at once %v, %d counted missing", c.ackNow, c.arr.missing)
+	if !c.ackNow {
+		t.Fatal("packet 2 missing, and not answered at once")
 	}
 }
 
-// A jump is judged when its unvalidated round trip ends, where everything
-// sent in it is accounted for by then: a short burst is, its reports having
-// come in the turn the round trip ended in, and no later packet would have
-// it judged. Left so, the connection stayed held at the rate it jumped to.
-func TestResumeJudgesABurstAccountedForBeforeItsRoundTripEnds(t *testing.T) {
+// When the pacing holds back what there is to send, and the window would let
+// it go, the path is told how long the sender went without sending: what it
+// is to hold on the way out so as not to wait for the sender.
+func TestThePathIsToldHowLongThePacingHeldTheSenderBack(t *testing.T) {
+	w := newWay()
+	cfg := Config{Client: true, Send: func([]byte, bool) error { return nil }, MaxPacket: func() int { return 1300 }}
+	w.config(&cfg, newWay())
+	c := newConn(cfg)
+	s, _ := c.Open("x:1")
+	s.openSent = true
+	s.sendQ.push(randomBytes(64 << 10))
 	t0 := time.Now()
-	c := &Conn{cc: newBBR(1300)}
-	c.crStart(&Resume{Bandwidth: 10e6, MinRTT: 100 * time.Millisecond})
-	c.minRTT, c.backlog = 100*time.Millisecond, uint64(c.cc.initCwnd)+64<<10
-	c.crCheck(t0)
-	if c.cr.state != crUnvalidated || !c.cc.hold {
-		t.Fatalf("after the jump: state %d, held %v", c.cr.state, c.cc.hold)
+	c.look()
+	c.nextSend = t0.Add(10 * time.Millisecond) // the pacing holds what there is
+	c.sendAll(t0)
+	if c.heldAt.IsZero() {
+		t.Fatal("held back by the pacing, and no note of when")
 	}
-	// One packet sent unvalidated, and reported delivered before the turn's crCheck.
-	p := &sentPacket{pn: 1, at: t0, size: 1200, phase: crPhase}
-	c.pn, c.cr.sent = 1, float64(p.size)
-	c.crFate(p, float64(p.size), 0)
-	if c.cr.state != crUnvalidated {
-		t.Fatalf("judged before the round trip ended: state %d", c.cr.state)
+	c.look()
+	c.sendAll(t0.Add(12 * time.Millisecond))
+	if k := w.est.View().Keep; k < 12*time.Millisecond {
+		t.Fatalf("held back 12 ms with data and room, and the path keeps %v for it", k)
 	}
-	c.crCheck(t0.Add(100 * time.Millisecond))
-	if c.cr.state != crDone || c.cr.outcome != "validated" || c.cc.hold {
-		t.Fatalf("when the round trip ended: state %d, outcome %q, held %v", c.cr.state, c.cr.outcome, c.cc.hold)
+}
+
+// namesWhole says whether a packet's report names a stripe whole.
+func namesWhole(p []byte) bool {
+	_, _, fs, err := parsePacket(p)
+	if err != nil {
+		return false
 	}
-	// With something still out it waits for that, as before.
-	d := &Conn{cc: newBBR(1300)}
-	d.crStart(&Resume{Bandwidth: 10e6, MinRTT: 100 * time.Millisecond})
-	d.minRTT, d.backlog = 100*time.Millisecond, uint64(d.cc.initCwnd)+64<<10
-	d.crCheck(t0)
-	d.pn, d.cr.sent = 2, 2400
-	d.crFate(&sentPacket{pn: 1, at: t0, size: 1200, phase: crPhase}, 1200, 0)
-	d.crCheck(t0.Add(100 * time.Millisecond))
-	if d.cr.state != crValidating {
-		t.Fatalf("judged with a packet unaccounted for: state %d, outcome %q", d.cr.state, d.cr.outcome)
+	for _, f := range fs {
+		if f.typ != fTally {
+			continue
+		}
+		for _, st := range f.tally.stripes {
+			if st.whole {
+				return true
+			}
+		}
 	}
-	d.crFate(&sentPacket{pn: 2, at: t0, size: 1200, phase: crPhase}, 1200, 0)
-	if d.cr.state != crDone || d.cr.outcome != "validated" {
-		t.Fatalf("with the last packet in: state %d, outcome %q", d.cr.state, d.cr.outcome)
-	}
+	return false
 }

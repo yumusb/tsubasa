@@ -38,13 +38,3 @@ func TestProbeRoundTrip(t *testing.T) {
 		t.Fatalf("bad parse: %+v", f)
 	}
 }
-
-func TestShapeCfgRoundTrip(t *testing.T) {
-	f, err := Parse(BuildShapeCfg(312, 532, 1452, 40))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if f.Type != TypeShapeCfg || f.WinLo != 312 || f.WinHi != 532 || f.MaxWire != 1452 {
-		t.Fatalf("bad parse: %+v", f)
-	}
-}

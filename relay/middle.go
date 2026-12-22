@@ -20,15 +20,14 @@ import (
 //
 //	client ──tsubasa──▶ Middle(node1) ──tsubasa──▶ Middle(node2) ──tsubasa──▶ Server(node3) ──udp──▶ upstream
 //
-// Every StatusEvery each Middle tells the session below how its own segment and
+// A Middle tells the session below, when it asks, how its own segment and
 // every one further on are doing; the client at the origin assembles the
-// per-hop picture.
+// per-hop picture, and asks for as long as somebody looks at it.
 type Middle struct {
-	srv         *Server
-	next        []*net.UDPAddr
-	upCfg       Config
-	keepalive   time.Duration
-	statusEvery time.Duration
+	srv       *Server
+	next      []*net.UDPAddr
+	upCfg     Config
+	keepalive time.Duration
 
 	passedBare atomic.Uint64 // payloads passed on bare, either way
 }
@@ -50,21 +49,14 @@ func NewMiddle(conn packetWire, next *net.UDPAddr, downCfg, upCfg Config) *Middl
 // uses one at a time and goes to the next when the one in use falls silent, as
 // a client with several servers does.
 func NewMiddleTo(conn packetWire, next []*net.UDPAddr, downCfg, upCfg Config) *Middle {
-	m := &Middle{next: cloneServers(next), upCfg: upCfg, keepalive: middleKeepalive, statusEvery: 2 * time.Second}
-	m.upCfg.Measure = true                  // measure the upstream segment for STATUS
-	downCfg.Measure = true                  // ACK downstream so the client can measure its hop
+	m := &Middle{next: cloneServers(next), upCfg: upCfg, keepalive: middleKeepalive}
+	m.upCfg.Measure = true                  // the segment onward is measured, for whoever asks how it is doing
+	downCfg.Measure = true                  // and the one below, so that its client can measure its hop
+	downCfg.relays = true                   // the hops beyond are told to a session below that asks
 	m.upCfg.bare, downCfg.bare = true, true // what is sent bare is passed on bare (carry.go)
 	m.srv = NewServer(conn, nil, downCfg)
 	m.srv.newUpstream = func(ctx context.Context, sid uint32) (upConn, error) { return m.newHop(ctx, sid), nil }
 	return m
-}
-
-// SetStatusInterval overrides how often a node tells the session below how the
-// chain beyond it is doing (default 2s). Call before Run.
-func (m *Middle) SetStatusInterval(d time.Duration) {
-	if d > 0 {
-		m.statusEvery = d
-	}
 }
 
 // SetKeepalive overrides how often the node's client of the next hop says it
@@ -101,30 +93,18 @@ func (m *Middle) newHop(ctx context.Context, sid uint32) *hop {
 	return h
 }
 
-// run makes the session with the next hop (in the background: the server's
-// read loop, which made this hop, must not wait for a handshake), then every
-// statusEvery sends the session below the client's hops as they stand: whoever
-// hears them counts each one further away.
+// run makes the session with the next hop, in the background: the server's
+// read loop, which made this hop, must not wait for a handshake.
 func (h *hop) run() {
-	if err := h.cli.Start(h.ctx); err != nil {
-		if h.ctx.Err() == nil { // not closed before the next hop answered: it cannot be reached as it is set
-			h.m.upCfg.logf("next hop: %v: session %d goes no further", err, h.down.Load())
-		}
-		return
-	}
-	t := time.NewTicker(h.m.statusEvery)
-	defer t.Stop()
-	for {
-		select {
-		case <-h.ctx.Done():
-			return
-		case <-t.C:
-			for _, hs := range h.cli.Hops() {
-				h.m.srv.sendControl(h.down.Load(), func(l *link.Link) []byte { return l.EncodeStatus(hs) })
-			}
-		}
+	if err := h.cli.Start(h.ctx); err != nil && h.ctx.Err() == nil {
+		// Not closed before the next hop answered: it cannot be reached as it is set.
+		h.m.upCfg.logf("next hop: %v: session %d goes no further", err, h.down.Load())
 	}
 }
+
+// Hops is how the segment onward and those beyond it are doing, for the
+// session below when it asks: whoever hears them counts each one further away.
+func (h *hop) Hops() []link.HopStatus { return h.cli.Hops() }
 
 // movedTo tells the hop that another downstream session has it now: the one
 // that took the place of the session it was made for (Server.inPlaceOf).

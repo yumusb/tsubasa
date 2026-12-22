@@ -106,11 +106,11 @@ func (c Config) announced(caps crypto.Caps) crypto.Caps {
 	if c.noPQ {
 		caps &^= crypto.CapPQ
 	}
-	if c.oldStreams {
-		caps = caps&^(crypto.CapStream|crypto.CapDatagram) | crypto.CapOldStream
-	}
 	if c.bare && !c.noBare {
 		caps |= crypto.CapCarry
+	}
+	if c.relays {
+		caps |= crypto.CapHops
 	}
 	return caps
 }
@@ -118,7 +118,7 @@ func (c Config) announced(caps crypto.Caps) crypto.Caps {
 // newInitiator is a handshake initiator announcing what this configuration does.
 func (c Config) newInitiator() (*crypto.Initiator, error) {
 	i, err := crypto.NewInitiator(c.PSK)
-	if err == nil && (c.noPQ || c.oldStreams || c.bare) {
+	if err == nil && (c.noPQ || c.bare) {
 		i.Announce(c.announced(crypto.Capabilities))
 	}
 	return i, err

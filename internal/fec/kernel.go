@@ -15,7 +15,8 @@ package fec
 // dst[i] ^= c*src[i]; mul does dst[i] = c*src[i], and dst may be src.
 type kernel struct {
 	name   string
-	block  int // a power of two
+	block  int  // a power of two
+	tail   bool // mulAdd takes any length from block up
 	usable bool
 	why    string // when not usable: what the processor lacks
 	mulAdd func(dst, src []byte, c byte)

@@ -44,13 +44,3 @@ func TestFecRepairRoundTrip(t *testing.T) {
 		t.Fatal("coded payload not preserved")
 	}
 }
-
-func TestFecCfgRoundTrip(t *testing.T) {
-	f, err := Parse(BuildFecCfg(4, 25000, FecCfgHARQ, 40))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if f.Type != TypeFecCfg || f.Redundancy != 4 || f.FecLossQ16 != 25000 || f.FecFlags != FecCfgHARQ {
-		t.Fatalf("bad fseccfg parse: %+v", f)
-	}
-}

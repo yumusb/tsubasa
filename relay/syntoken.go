@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -57,7 +58,7 @@ func (c Config) synISN(now time.Time) uint32 {
 // synGate is a server's judgement of SYNs: which carry a token under one of
 // its passwords.
 type synGate struct {
-	keys [][]byte
+	keys atomic.Pointer[[][]byte] // nil where a password was given up (setKeys)
 
 	mu   sync.Mutex
 	used map[uint32]synUse // tokens taken, until they could no longer be
@@ -70,10 +71,19 @@ type synUse struct {
 
 func newSynGate(psks [][]byte) *synGate {
 	g := &synGate{used: make(map[uint32]synUse)}
-	for _, p := range psks {
-		g.keys = append(g.keys, synKey(p))
-	}
+	g.setKeys(psks)
 	return g
+}
+
+// setKeys replaces the passwords tokens are judged under.
+func (g *synGate) setKeys(psks [][]byte) {
+	var ks [][]byte
+	for _, p := range psks {
+		if p != nil {
+			ks = append(ks, synKey(p))
+		}
+	}
+	g.keys.Store(&ks)
 }
 
 // admit says whether a SYN with initial sequence number isn, from from, is a
@@ -81,7 +91,7 @@ func newSynGate(psks [][]byte) *synGate {
 func (g *synGate) admit(isn uint32, from netip.AddrPort, now time.Time) bool {
 	m, nonce := now.Unix()/synMinute, uint16(isn>>16)
 	ok := false
-	for _, k := range g.keys {
+	for _, k := range *g.keys.Load() {
 		for d := int64(-synSkew); d <= synSkew && !ok; d++ {
 			ok = synToken(k, m+d, nonce) == isn
 		}

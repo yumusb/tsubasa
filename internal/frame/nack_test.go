@@ -3,7 +3,6 @@
 package frame
 
 import (
-	"bytes"
 	"errors"
 	"testing"
 )
@@ -48,27 +47,5 @@ func TestNackBounds(t *testing.T) {
 	empty, _ := BuildNack(nil, 0)
 	if f, err := Parse(empty); err != nil || f.Type != TypeNack || len(f.Nacks) != 0 {
 		t.Fatalf("empty NACK parsed as %+v (%v)", f, err)
-	}
-}
-
-// A peer that predates the capability flags sends a five-byte FECCFG and reads
-// only the first five bytes of ours, so both directions must keep working.
-func TestFecCfgFlagsAreBackwardCompatible(t *testing.T) {
-	pl := BuildFecCfg(3, 0x1234, FecCfgHARQ, 0)
-	legacy := []byte{byte(TypeFecCfg), 0x00, 0x03, 0x12, 0x34}
-	if len(pl) != 6 || !bytes.Equal(pl[:5], legacy) {
-		t.Fatalf("FECCFG = % x, want the legacy five bytes % x followed by the flags", pl, legacy)
-	}
-	f, err := Parse(pl)
-	if err != nil || f.Redundancy != 3 || f.FecLossQ16 != 0x1234 || f.FecFlags != FecCfgHARQ {
-		t.Fatalf("parsed %+v (%v)", f, err)
-	}
-	old, err := Parse(legacy)
-	if err != nil || old.Redundancy != 3 || old.FecLossQ16 != 0x1234 || old.FecFlags != 0 {
-		t.Fatalf("a legacy FECCFG parsed as %+v (%v), want no flags", old, err)
-	}
-	padded, err := Parse(BuildFecCfg(1, 2, FecCfgHARQ, 40))
-	if err != nil || padded.FecFlags != FecCfgHARQ {
-		t.Fatalf("a padded FECCFG lost its flags: %+v (%v)", padded, err)
 	}
 }

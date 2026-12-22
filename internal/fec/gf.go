@@ -71,7 +71,9 @@ func addMul(dst, src []byte, c byte) {
 	src = src[:len(dst)]
 	n := 0
 	if k := best; k != nil && len(dst) >= k.block {
-		n = len(dst) &^ (k.block - 1)
+		if n = len(dst); !k.tail {
+			n &^= k.block - 1
+		}
 		k.mulAdd(dst[:n], src[:n], c)
 	}
 	row := &gfMul[c]

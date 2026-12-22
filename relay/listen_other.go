@@ -6,6 +6,12 @@ package relay
 
 import "net"
 
+// sharedBind: off Linux a server left open to every address has the one
+// socket, and answers from the address its routes choose.
+const sharedBind = false
+
+func letShare(*net.UDPConn) {}
+
 // udpSocketBuffer is the SO_RCVBUF/SO_SNDBUF we request on every wire UDP socket;
 // see the Linux build for why a high-BDP path needs far more than the OS default.
 const udpSocketBuffer = 8 << 20 // 8 MiB
