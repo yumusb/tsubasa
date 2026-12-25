@@ -58,12 +58,9 @@ func TestHybridHandshakeGivesAnUpgradedSession(t *testing.T) {
 		wire := dir.from.Seal([]byte("application data"))
 		// The key phase bit is set from the first packet: nothing is sent under the
 		// first keys.
-		if pk := ParseCounter(binary.BigEndian.Uint64(wire[4:12])); !pk.Upgraded || pk.Number != 0 {
-			t.Fatalf("%s: first packet has phase bit %v and number %d", dir.name, pk.Upgraded, pk.Number)
-		}
 		pt, pk, err := dir.to.OpenPacket(wire)
-		if err != nil || string(pt) != "application data" || !pk.Upgraded {
-			t.Fatalf("%s: opened %q (upgraded %v), %v", dir.name, pt, pk.Upgraded, err)
+		if err != nil || string(pt) != "application data" || !pk.Upgraded || pk.Number != 0 || wire[4]&0x80 == 0 {
+			t.Fatalf("%s: opened %q (upgraded %v, number %d), %v", dir.name, pt, pk.Upgraded, pk.Number, err)
 		}
 	}
 	// Neither end keeps the first keys: nothing is sent under them, and a packet

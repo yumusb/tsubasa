@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// Under a look, which fake-TCP flows are strangers' must be known at the SYN:
+// Where a server stands for a site, which fake-TCP flows are strangers' must be known at the SYN:
 // its answer is the first thing a prober sees. So a client's initial sequence
 // number is a token that looks as random as any stack's: a 16-bit nonce, which
 // keeps two clients of one password apart, over the first 16 bits of
@@ -46,12 +46,10 @@ func synToken(key []byte, m int64, nonce uint16) uint32 {
 	return uint32(nonce)<<16 | uint32(binary.BigEndian.Uint16(h.Sum(nil)))
 }
 
-// synISN is the initial sequence number of a client's fake-TCP flow: a token
-// with a look, which a server tells its clients' flows by; random without.
+// synISN is the initial sequence number of a client's fake-TCP flow: a token,
+// whatever the flow is dressed as, since a server tells its clients' flows by
+// it where strangers' are not its own.
 func (c Config) synISN(now time.Time) uint32 {
-	if !c.lookSegments() {
-		return randU32()
-	}
 	return synToken(synKey(c.PSK), now.Unix()/synMinute, uint16(randU32()))
 }
 

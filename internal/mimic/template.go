@@ -3,8 +3,11 @@
 package mimic
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	mrand "math/rand/v2"
+	"slices"
 )
 
 // A Template is a browser's ClientHello with the fields that carry meaning or
@@ -116,6 +119,11 @@ type Fill struct {
 
 	QUICParams []byte // the body of quic_transport_parameters
 	ECHPayload []byte // bytes for the GREASE encrypted_client_hello slot
+
+	// Ticket, if there is one, is what the site gave the browser the last time: the hello
+	// offers it. With Early it says that data comes behind, as over QUIC.
+	Ticket []byte
+	Early  bool
 }
 
 // NewTemplate reads a captured ClientHello into a template: its fixed parts and
@@ -189,20 +197,10 @@ func NewTemplate(raw []byte) (*Template, error) {
 	return t, nil
 }
 
-// HybridKeyLen is how many bytes Fill.HybridKey must be: the length the hybrid
-// key share had in the capture (an ML-KEM-768 encapsulation key of 1184 bytes
-// and an X25519 public key of 32, for Chrome's X25519MLKEM768).
-func (t *Template) HybridKeyLen() int { return t.hybridLen }
-
-// X25519KeyLen is how many bytes Fill.X25519Key must be, or 0 if the capture
-// carried no standalone X25519 key share beside the hybrid one.
-func (t *Template) X25519KeyLen() int { return t.x25519Len }
-
 // Build fills the template's slots and returns the ClientHello handshake
 // message. The fixed extensions keep their bodies; the slots take f's values;
 // the extensions go in a fresh random order, the way a current browser draws one
-// for each connection, except that a pre_shared_key extension (not present in
-// the captures this is for) would have to stay last.
+// for each connection, but for a pre_shared_key extension, which is last.
 func (t *Template) Build(f Fill) ([]byte, error) {
 	if len(f.HybridKey) != t.hybridLen {
 		return nil, errors.New("mimic: HybridKey is not the template's length")
@@ -256,7 +254,26 @@ func (t *Template) build(f Fill, order []int, rv reservedValues) []byte {
 		}
 		h.Extensions = append(h.Extensions, Extension{Type: typ, Data: body})
 	}
+	if f.Early {
+		h.Extensions = slices.Insert(h.Extensions, mrand.IntN(len(h.Extensions)+1), Extension{Type: ExtEarlyData})
+	}
+	if f.Ticket != nil {
+		h.Extensions = append(h.Extensions, Extension{Type: ExtPreSharedKey, Data: offerTicket(f.Ticket)})
+	}
 	return h.Marshal()
+}
+
+// offerTicket is the body of a pre_shared_key extension that offers one ticket: its age, which
+// is masked, and the binder are bytes that only the site can read anything in.
+func offerTicket(ticket []byte) []byte {
+	age, binder := make([]byte, 4), make([]byte, 32)
+	_, _ = rand.Read(age)
+	_, _ = rand.Read(binder)
+	b := binary.BigEndian.AppendUint16(nil, uint16(2+len(ticket)+len(age)))
+	b = binary.BigEndian.AppendUint16(b, uint16(len(ticket)))
+	b = append(append(b, ticket...), age...)
+	b = binary.BigEndian.AppendUint16(b, uint16(1+len(binder)))
+	return append(append(b, byte(len(binder))), binder...)
 }
 
 // drawOrder is a fresh permutation of the extensions, with any that must keep
@@ -282,7 +299,10 @@ func (t *Template) drawOrder() []int {
 	return append(append(append(first, free...), last...), psk...)
 }
 
-const ExtPreSharedKey = 41
+const (
+	ExtPreSharedKey = 41
+	ExtEarlyData    = 42
+)
 
 func buildSNI(name string) []byte {
 	// server_name: a list of one host_name entry.

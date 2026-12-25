@@ -77,6 +77,14 @@ func NewBlock(src [][]byte) *Block {
 	return b
 }
 
+// Source is source i of the block, as it was given.
+func (b *Block) Source(i int) []byte {
+	if b.syms == nil {
+		return b.src[i]
+	}
+	return b.syms[i][symLenHdr:][:binary.BigEndian.Uint16(b.syms[i])]
+}
+
 // Copied says the block has the sources' bytes in memory of its own: they may
 // change.
 func (b *Block) Copied() bool { return b.syms != nil }
@@ -107,7 +115,7 @@ func (b *Block) Repairs(r0, n int) []Repair {
 	coeffs := scratch(n * b.k)
 	defer coeffs.release()
 	for i := range reps {
-		seed := repairSeed(0, r0+i)
+		seed := RepairSeed(0, r0+i)
 		dsts[i], cs[i] = buf[i*stride:][:b.e:stride], coeffs.b[i*b.k:][:b.k]
 		fillCoeffsMixed(cs[i], seed)
 		reps[i] = Repair{Seed: seed, Coded: dsts[i]}

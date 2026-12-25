@@ -9,6 +9,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/AFK-in-RL/tsubasa/internal/cc"
 )
@@ -34,6 +35,8 @@ type Stream struct {
 	// them. unacked counts the bytes gone and not yet known to be there.
 	sendQ       byteQueue
 	sendNext    uint64
+	lately      uint64 // bytes sent, halved for each round trip since: the sending loop's own (Conn.ready)
+	answer      uint64 // bytes sent since the far end last said something on it, less what a sixteenth of the path takes meanwhile (Conn.waited)
 	unacked     uint64
 	writeClosed bool
 	finSent     bool
@@ -68,6 +71,8 @@ type Stream struct {
 
 	resetSent, resetRecv, resetAcked bool
 	wantReset                        bool
+	cut                              bool // and it goes behind what was written (Cut)
+	stopped                          bool // closed here, and the far end still sends: it is reset, behind what was written and the end of it
 	resetCode                        byte
 	err                              error
 	readDeadline                     time.Time
@@ -79,7 +84,7 @@ type Stream struct {
 // newStream is called with the connection's mu held.
 func newStream(c *Conn, id uint64, addr string, local bool) *Stream {
 	s := &Stream{c: c, id: id, addr: addr, local: local,
-		peerMax: c.peerWindow, recvMax: c.cfg.StreamWindow, step: max(c.cfg.ConnWindow/windowStep, 1)}
+		peerMax: c.peerWindow, recvMax: c.cfg.StreamWindow, step: max(c.cfg.ConnWindow/creditStep, 1)}
 	s.cond = sync.NewCond(&s.mu)
 	return s
 }
@@ -124,6 +129,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 		}
 		had := s.sendQ.len()
 		s.sendQ.push(p[:take])
+		s.c.cfg.Carried.Add(uint64(take))
 		p = p[take:]
 		n += take
 		if had == 0 {
@@ -140,33 +146,45 @@ func (s *Stream) Write(p []byte) (int, error) {
 func (s *Stream) Read(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for {
-		if s.readQ.len() > 0 {
-			n := s.readQ.read(p)
-			if !s.resetRecv && !s.resetSent { // a reset stream's was counted when it was reset
-				s.consumed += uint64(n)
-			}
-			if s.recvLimit() >= s.recvMax+s.window()/windowStep || s.consumed >= s.said+s.step {
-				s.c.signal() // time to let the peer send more
-			}
-			return n, nil
-		}
-		if s.finRecv && s.recvNext >= s.recvFinOff {
-			return 0, io.EOF
-		}
-		if s.err != nil {
-			return 0, s.err
-		}
-		if s.readClosed {
-			return 0, net.ErrClosed
-		}
-		if !s.readDeadline.IsZero() && !time.Now().Before(s.readDeadline) {
-			return 0, os.ErrDeadlineExceeded
+	if err := s.waitRead(); err != nil {
+		return 0, err
+	}
+	n := s.readQ.read(p)
+	if !s.resetRecv && !s.resetSent { // a reset stream's was counted when it was reset
+		s.consumed += uint64(n)
+	}
+	if s.tellDue() {
+		s.c.signal() // time to let the peer send more
+	}
+	return n, nil
+}
+
+// WaitRead returns, true, once a Read would not wait (ferry.Waiter).
+func (s *Stream) WaitRead() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.waitRead()
+	return true
+}
+
+// waitRead waits until there is something to read, or returns why there will be nothing.
+func (s *Stream) waitRead() error {
+	for s.readQ.len() == 0 {
+		switch {
+		case s.finRecv && s.recvNext >= s.recvFinOff:
+			return io.EOF
+		case s.err != nil:
+			return s.err
+		case s.readClosed:
+			return net.ErrClosed
+		case !s.readDeadline.IsZero() && !time.Now().Before(s.readDeadline):
+			return os.ErrDeadlineExceeded
 		}
 		s.waiters++
 		s.cond.Wait()
 		s.waiters--
 	}
+	return nil
 }
 
 // CloseWrite sends FIN after what has been written.
@@ -209,6 +227,21 @@ func (s *Stream) Reset(code byte) {
 	s.c.signal()
 }
 
+// Cut ends the stream as a connection ends that fails (ferry.Cut): the far end has what was
+// written before, and then the reset. Only what it has no room for is not waited for.
+func (s *Stream) Cut() {
+	s.mu.Lock()
+	if !s.resetSent && !s.resetRecv && !s.wantReset {
+		s.cut, s.resetCode = true, resetEnded
+	}
+	if s.err == nil {
+		s.err = ErrReset
+	}
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	s.c.signal()
+}
+
 func (s *Stream) fail(err error) {
 	s.mu.Lock()
 	if s.err == nil {
@@ -228,10 +261,15 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 		s.deadlineTimer = nil
 	}
 	if !t.IsZero() {
+		// Held by it, a stream nobody waits on any more, and all its connection, stayed
+		// until the timer went off, and stopped as well: the runtime keeps those for a while.
+		w := weak.Make(s)
 		s.deadlineTimer = time.AfterFunc(time.Until(t), func() {
-			s.mu.Lock()
-			s.wakeLocked()
-			s.mu.Unlock()
+			if s := w.Value(); s != nil {
+				s.mu.Lock()
+				s.wakeLocked()
+				s.mu.Unlock()
+			}
 		})
 	}
 	return nil
@@ -253,13 +291,13 @@ func (s *Stream) RemoteAddr() net.Addr { return streamAddr(s.Addr()) }
 
 // The helpers below are for the connection's goroutine; the caller holds s.mu.
 
-func (s *Stream) finQueued() bool { return s.writeClosed }
+func (s *Stream) finQueued() bool { return s.writeClosed && !s.cut }
 
 func (s *Stream) finOff() uint64 { return s.sendNext + uint64(s.sendQ.len()) }
 
 // hasSendable: left is what the connection's credit has unspent.
 func (s *Stream) hasSendable(left uint64) bool {
-	if s.resetSent || s.resetRecv {
+	if s.resetSent || s.resetRecv || s.wantReset {
 		return false
 	}
 	if s.local && !s.openSent {
@@ -268,7 +306,7 @@ func (s *Stream) hasSendable(left uint64) bool {
 	if s.sendNext < s.finOff() && s.sendNext < s.sendLimit(left) {
 		return true
 	}
-	return s.writeClosed && !s.finSent && s.sendNext == s.finOff()
+	return s.finQueued() && !s.finSent && s.sendNext == s.finOff()
 }
 
 // sendLimit is how far the stream may be sent, left being what the
@@ -320,37 +358,44 @@ func (s *Stream) writeOffLocked() {
 // and 6 at times, of a window of 8 that is renewed by halves; the sender
 // stood idle a third of the time. They are bounded by the connection's
 // window, which counts everything.
-func (s *Stream) recvLimit() uint64 {
-	return s.consumed + s.window() + (s.recvHigh - s.recvNext)
+func (s *Stream) recvLimit() uint64 { return s.kept() + s.window() }
+
+// kept is how far the reader has kept up: what it has read, and what has
+// arrived ahead of a hole, which it cannot read yet. A reader the path keeps
+// waiting has not stopped, neither for its pace nor for what the peer is
+// told. (By what was read alone, a sender with 14 MB of the connection's
+// credit left stood idle for the round trip in which a hole was filled.) One that has
+// a step unread ahead of the hole is not kept waiting by it. (Streams nobody read were
+// spoken of again with each packet lost, and took all of the connection's window.)
+func (s *Stream) kept() uint64 {
+	if s.recvNext-s.consumed >= max(s.step, 1) {
+		return s.consumed
+	}
+	return s.consumed + (s.recvHigh - s.recvNext)
 }
 
-// window is how far ahead of its reader the stream lets the peer send.
+// tellDue says whether the peer is to be told again how far it may send.
+func (s *Stream) tellDue() bool {
+	return s.recvLimit() >= s.recvMax+s.window()/windowStep || s.kept() >= s.said+s.step
+}
+
+// window is how far ahead of its reader the stream lets the peer send: four times what the reader
+// takes in a round trip, and a step more, for the news goes a step at a time. A sender lets twice
+// the path's worth be on its way and as much again while the news of what was read travels back,
+// and a reader takes what arrives in bursts. So a reader that takes all that arrives has the
+// window grow as fast as a sender can speed up, and one that stops is owed no more than that. (A
+// constant window let four streams that nobody read hold all of the connection's.)
 //
-// It is the reader's pace that sets it, four times what the reader takes
-// in a round trip: a sender's own window lets twice the path's worth be on
-// its way (bbr), it sends as much again while the news of what was read
-// travels back, and a reader takes what arrives in bursts; and a step more,
-// for the news goes a step at a time. (At twice, which is the least that
-// lets a sender speed up, a download over a real path of 95 Mbit/s ran at
-// 87.6 Mbit/s where it had run at 88.4, five runs of each by turns.) A
-// reader that takes all that arrives has the window grow as fast as a
-// sender can speed up; one that stops is owed no more than that. With the
-// window a constant, every stream nobody read came to hold all of it, and
-// four of them the whole of the connection's: nothing more could be sent
-// on any stream, new ones included, until one of the four was read or
-// closed.
-//
-// It is never less than a first flight, so that a reader that begins again
-// is sent to again, and never more than the stream's window as set. What
-// was let through before the pace was known stands: a stream is begun with
-// the whole window, as a sender that knows the path may fill it at once.
+// It is never less than a first flight, so that a reader that begins again is sent to again, and
+// never more than half the connection's (streamTop). A stream is begun with a quarter, and what
+// was let through before the pace was known stands.
 func (s *Stream) window() uint64 {
 	if s.tookAt.IsZero() {
 		return s.c.cfg.StreamWindow // no round trip of reading counted yet
 	}
 	w := 4 * s.pace
 	w += w / (windowStep - 1)
-	return min(max(w, uint64(cc.FirstWindow*s.c.cfg.MaxPacket())), s.c.cfg.StreamWindow)
+	return min(max(w, uint64(cc.FirstWindow*s.c.cfg.MaxPacket())), s.c.cfg.streamTop)
 }
 
 // readerPace counts what the reader took in the round trip just over, if
@@ -360,15 +405,17 @@ func (s *Stream) readerPace(now time.Time, rtt time.Duration) {
 		return // no round trip known: the window stays as it is set
 	}
 	if s.tookAt.IsZero() {
-		s.pace, s.took, s.tookAt = s.c.cfg.StreamWindow, s.consumed, now
+		// The pace that the window it was begun with is right for.
+		s.pace, s.took, s.tookAt = s.c.cfg.StreamWindow*(windowStep-1)/(4*windowStep), s.kept(), now
 		return
 	}
 	trips := uint64(now.Sub(s.tookAt) / rtt)
 	if trips == 0 {
 		return
 	}
-	s.pace = max((s.consumed-s.took)/trips, s.pace>>min(trips, 63))
-	s.took, s.tookAt = s.consumed, now
+	took := max(s.kept(), s.took) // less for a moment, when a hole has been filled and is not read yet
+	s.pace = max((took-s.took)/trips, s.pace>>min(trips, 63))
+	s.took, s.tookAt = took, now
 }
 
 // segment is bytes that arrived ahead of a gap, kept until the gap fills.
@@ -411,6 +458,7 @@ func (s *Stream) deliverLocked(b []byte) {
 		s.readQ.push(b)
 	}
 	s.recvNext += uint64(len(b))
+	s.c.cfg.Carried.Add(uint64(len(b)))
 }
 
 // finished: nothing more will go either way.

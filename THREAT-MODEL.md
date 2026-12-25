@@ -36,11 +36,11 @@ that they matter.
 | Replay (data) | per-session monotonic counter, replay window checked **after** AEAD verifies | ✓ + test |
 | Replay/stale handshake | responder tracks seen ephemeral keys + a ±120 s timestamp window (`ErrReplay`/`ErrStale`) | ✓ + test |
 | Active probing | server returns **zero bytes** to any garbage / bad-auth / replayed / stale packet (`relay_probe_test.go`) | ✓ + test |
-| Passive classification (entropy, fixed bytes) | obfs layer: constant-overhead XOR keystream, so no two datagrams share fixed bytes; `ModePlain` is uniformly random, `ModeTLS` begins each datagram like a TLS application-data record (`\x17\x03\x03` + length) for paths that treat traffic without a recognisable header differently | ✓ implemented |
-| Being recognised as a tunnel by protocol, or by what the server answers a prober | the QUIC look (`-look quic`): a session opens with a captured browser ClientHello in QUIC Initial packets that carries the handshake, data packets have the form of QUIC short-header packets, and a flight that is not a handshake under one of the server's passwords is carried to a real HTTP/3 site, whose certificate the prober is shown. Over fake-TCP the flow opens as a browser's TLS handshake, the server answers only SYNs whose sequence number is a token under one of its passwords, and a stranger's connection is answered by a userspace TCP stack, with a Linux server's marks on its packets, and carried to the site's TCP port | ✓ + tests; fetched through with an HTTP/3 client on a real path; the fake-TCP site between network namespaces |
+| Passive classification (entropy, fixed bytes) | obfs layer: what the encryption leaves in the clear, a packet's header, goes under a keystream, and a handshake's datagrams whole, so no two datagrams share fixed bytes; `ModePlain` is uniformly random, `ModeTLS` begins each datagram like a TLS application-data record (`\x17\x03\x03` + length) for paths that treat traffic without a recognisable header differently | ✓ implemented |
+| Being recognised as a tunnel by protocol, or by what the server answers a prober | the QUIC look (`-look quic`, the client's): a session opens with a captured browser ClientHello in QUIC Initial packets that carries the handshake, data packets have the form of QUIC short-header packets, and a flight that is not a handshake under one of the server's passwords is carried to a real HTTP/3 site, whose certificate the prober is shown. Over fake-TCP the flow opens as a browser's TLS handshake; a server given `-look-site` answers only SYNs whose sequence number is a token under one of its passwords, and a stranger's connection is answered by a userspace TCP stack, with a Linux server's marks on its packets, and carried to the site's TCP port | ✓ + tests; fetched through with an HTTP/3 client on a real path; the fake-TCP site between network namespaces |
 | Length/timing "drop window" | self-calibrated pad-up/split keeps wire datagrams out of a path's known drop range | ✓ implemented |
-| Untrusted-input parsing | the de-obfs, handshake, frame, IP, NAT, stream-framing and subscription parsers are fuzzed (no panic/OOB) | ✓ `*_fuzz_test.go` |
-| UDP blocked/throttled | fake-TCP: the same packets under TCP headers, for UDP-scrubbing paths | implemented + live-tested on a real international path (see below) |
+| Untrusted-input parsing | the parsers of the obfuscation, the handshake, the QUIC and TLS forms, frames, streams, IP, DNS and subscriptions are fuzzed (no panic/OOB) | ✓ `Fuzz*` in the packages' tests |
+| UDP blocked/throttled | fake-TCP: the same packets under TCP headers; with `-transport auto` as one more path of the session, which the traffic goes over to within two seconds when UDP answers nothing | implemented + live-tested on a real international path (see below) |
 
 ## What is NOT defended (gaps)
 
@@ -50,19 +50,14 @@ that they matter.
 - **`ModeTLS` is a record header and no more.** It gives each datagram the
   *header* of a TLS record; there is no TLS handshake behind it.
 - **fake-TCP is a header-rewrite transport, not kernel TCP.** It is meant to get
-  legitimate tsubasa datagrams through passive UDP scrubbing. It does not provide
-  TCP reliability and does not borrow a real website handshake, so a middlebox
-  doing stateful TCP analysis can still tell it apart. The raw wire itself is now
-  live-validated on a real international path (both ends Linux/root, the client
-  behind a cloud NAT): the fake handshake, BPF filter and scoped RST suppression
-  all work, and `transport=auto` detected scrubbed UDP and converged onto
-  fake-TCP in about 12 s with traffic fully restored. Still validate it on *your*
-  path before depending on it — NAT and middlebox behaviour varies per carrier.
-- **`transport=auto` only switches while the application keeps sending.** The
-  scrubbing signature is "actively sending yet hearing nothing" (deliberately, so
-  an idle path is never rotated). An application that stalls when the tunnel dies
-  — TCP backing off, or DNS failing before anything is sent — can therefore keep
-  the signature from ever firing, leaving the client on the dead UDP wire.
+  legitimate tsubasa datagrams through passive UDP scrubbing. It has none of TCP's
+  retransmission and flow control, so a middlebox that follows a connection's
+  state can still tell it apart, also under a look, which gives the flow the
+  opening of a browser's TLS handshake and the form of its records and no more.
+  The raw wire is live-validated on a real international path (both ends
+  Linux/root, the client behind a cloud NAT): the fake handshake, the BPF filter and
+  the keeping of the system's resets all work. Still validate it on *your* path before
+  depending on it — NAT and middlebox behaviour varies per carrier.
 - **Custom handshake.** The X25519+HKDF+AEAD handshake is hand-rolled, not a
   reviewed construction (Noise). It has PFS (ephemeral keys) and the replay/
   timestamp defenses above, but **it has not had a cryptographic review** —
@@ -82,9 +77,9 @@ that they matter.
   application picks itself (a LAN address, or one in the ranges
   `route.domestic` keeps outside the tunnel) is reached directly. `tsubasa-tun` configures no DNS.
   The `smart` app bucket steers its apps' DNS to `apps.smart-dns` through the
-  tunnel. The SOCKS originator resolves domains through the tunnel too, but
-  via Go's resolver with a custom transport — verify it never falls back to
-  the system resolver on your platform.
+  tunnel. The proxy resolves domains through the tunnel too, with Go's own
+  resolver over a connection inside it (`apps.smart-dns`): the system's
+  resolver is not asked, though its hosts file is read.
 - **IPv6 is refused unless it is asked for.** yamabiko routes the host's
   global IPv6 into the TUN and refuses it there (TCP reset, ICMPv6
   unreachable), so it neither leaks nor works while the tunnel is up; where
@@ -94,23 +89,27 @@ that they matter.
   it is given: given IPv4 routes alone, IPv6 bypasses it.
 - **Probe resistance requires obfs ON.** The plaintext handshake init begins
   with four zero bytes and every data packet with its session id and counter —
-  fingerprintable on the wire if obfs is off. **Run a public server with obfs
-  enabled**; an end that runs without it warns at start.
+  fingerprintable on the wire if obfs is off. **Give the clients of a public
+  server obfs or a look**; a client that runs without either warns at start.
+  The server takes each client in what it wears, and a client without either
+  gives the server away to whoever watches that client.
 - **The QUIC look is a look.** It imitates how a browser's connection opens,
-  to the end of the handshake, and the form of its packets. The client ends
-  the handshake with the packets a browser sends. A server that is given a
-  site (`-look-site`) asks it for its first flight, when it starts and every
-  six hours, and answers in as many datagrams, of the same sizes and kinds of
-  packets; without one it answers in two, which is fewer than a site sends,
-  and an observer can count them. What follows has the
-  tunnel's sizes and timing, not a page load's, and one connection that stays
-  up for hours carrying megabytes is not what a browser does either. The
-  ClientHello is a capture of one browser version and must be renewed as
+  to the end of the handshake and the first exchange after it, and the form
+  of its packets; the server's answer is laid out as the site's own is, but
+  for the first in the name of a site it has not asked yet. What follows has
+  the tunnel's sizes and timing, not a page load's. yamabiko lets a connection
+  with nothing open go, as a browser does; other clients, and sessions with an
+  older server, keep theirs up. What goes behind the hello of a flow that comes
+  back is under the session's keys, a day old at the most, and a recorded one is
+  refused as a replay.
+  The ClientHello is a capture of one browser version and must be renewed as
   browsers change. The server name in it is readable on the path, as a
   browser's is: if that name is blocked there, so is the session.
-- **The look's relay is bounded, not harmless.** A server with the look
-  forwards strangers' QUIC flights to the site it was given, from its own
-  address. Until a sender has shown that it receives at its address (by
+- **The look's relay is bounded, not harmless.** A server forwards
+  strangers' QUIC flights to the site it was given, or else to the one a
+  client's look asks for, from its own address: whoever holds a password can
+  choose which site on the internet that is (never an address of the server's
+  own network), as whoever may open connections through the server can already. Until a sender has shown that it receives at its address (by
   sending to a connection ID the site chose) it is sent at most three times
   what it sent, which is the limit a QUIC server keeps and bounds reflection
   to that factor; it does not prevent it. The check rests on the site's
@@ -123,13 +122,13 @@ that they matter.
   someone with the password who watched a handshake learns its session id and
   version. The session's keys need an ephemeral X25519 private key and the
   ML-KEM secret, and are not exposed by this.
-- **A session's start has a shape.** After the two handshake datagrams come
-  the post-quantum exchange's: 28 or a few more from the client and 26 or a few
-  more from the server, the count drawn. Each of these datagrams is of a length
-  drawn from 128 to 280 bytes, so no one length marks them, but obfuscation
-  hides what they are, not that some fifty short datagrams cross within a round
-  trip of the first. A session with several paths adds sockets from one client
-  to one server port, which is also visible.
+- **A session's start has a shape.** Without a look, after the two handshake
+  datagrams come the post-quantum exchange's: 28 or a few more from the client
+  and 26 or a few more from the server, the count drawn. Each of these
+  datagrams is of a length drawn from 128 to 280 bytes, so no one length marks
+  them, but obfuscation hides what they are, not that some fifty short
+  datagrams cross within a round trip of the first. A session with several
+  paths adds sockets from one client to one server port, which is also visible.
 - **The handshake and the exchange after it have not been reviewed outside the
   project.** They are specified in `PROTOCOL.md` so that they can be.
 - **Metadata at the exit.** The exit sees the real destinations (it's the NAT).
@@ -137,17 +136,20 @@ that they matter.
 
 ## Operational guidance
 
-- Public servers: enable obfs (`obfs.enabled = true`); prefer `ModeTLS` on
-  paths that treat high-entropy traffic differently. Or give the server the
-  QUIC look and a real HTTP/3 site (`-look quic -look-site HOST:443`) on UDP
-  port 443, where that is what a path expects to see; choose a site whose
-  name a client could plausibly ask the server's address for.
-- fake-TCP requires Linux raw sockets and a temporary tagged iptables OUTPUT
-  RST-drop rule; run it only where you control the host firewall. A Windows
-  client sends it through WinDivert, a third-party kernel driver loaded as
-  administrator. It is given only the inbound segments of the one flow, but a
-  driver has the kernel's privileges: take it from the official release and
-  check its signature.
+- Clients of public servers: enable obfs (`obfs.enabled = true`); prefer
+  `ModeTLS` on paths that treat high-entropy traffic differently. Or have the
+  server listen on UDP port 443 and give the clients the QUIC look with a real
+  HTTP/3 site's name (`-look quic -look-name NAME`), where that is what a path
+  expects to see; choose a site whose name a client could plausibly ask the
+  server's address for. `-look-site NAME:443` at the server besides makes it
+  that site from its start on, before a client has come.
+- fake-TCP requires Linux raw sockets. It takes its port from the system's TCP
+  with a socket that listens and sees nothing; where another program listens there
+  it puts a rule in the firewall for as long as it runs, that drops RSTs from its
+  port (iptables, or nft where there is none). A Windows client sends it through
+  WinDivert, a third-party kernel driver loaded as administrator. It is given
+  only the inbound segments of the one flow, but a driver has the kernel's
+  privileges: take it from the official release and check its signature.
 - Treat subscription URLs as trusted input (they carry per-node credentials).
 - Keep the PSK out of share-links you post publicly.
 
@@ -158,5 +160,5 @@ that they matter.
 - `internal/mimic` — QUIC Initial protection against the vectors of RFC 9001
   Appendix A; a real browser's flight read back; the relay's limit and when it
   ends; fuzz harnesses over every parser a stranger's datagram reaches.
-- `internal/obfs`, `frame`, `approute`, `nat`, `streamconn`, `subscribe` — fuzz
+- `internal/obfs`, `frame`, `stream`, `approute`, `names`, `subscribe` — fuzz
   harnesses over the untrusted-input parsers.

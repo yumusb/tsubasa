@@ -8,16 +8,21 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"github.com/AFK-in-RL/tsubasa/internal/command"
 )
 
 const rstDropComment = "tsubasa-faketcp-rst-drop"
 
-var iptablesExec = func(args ...string) ([]byte, error) {
-	return exec.Command("iptables", args...).CombinedOutput()
+var iptablesExec = func(six bool, args ...string) ([]byte, error) {
+	if six {
+		return command.Run("ip6tables", args...)
+	}
+	return command.Run("iptables", args...)
 }
 
 var nftExec = func(args ...string) ([]byte, error) {
-	return exec.Command("nft", args...).CombinedOutput()
+	return command.Run("nft", args...)
 }
 
 // portRange is the ports a wire takes: one, or a range of them.
@@ -53,22 +58,22 @@ func iptablesRSTArgs(op string, port portRange) []string {
 // port. Returns true only when this process inserted the tagged rule and should
 // remove it on Close; a pre-existing tagged rule may belong to another live
 // tsubasa process, so we leave it alone.
-func addRSTDrop(port portRange) (bool, error) {
-	err := iptablesRST("-C", port)
+func addRSTDrop(port portRange, six bool) (bool, error) {
+	err := iptablesRST("-C", port, six)
 	if err == nil {
 		return false, nil
 	}
 	if errors.Is(err, exec.ErrNotFound) {
 		return addRSTDropNft(port)
 	}
-	if err := iptablesRST("-I", port); err != nil {
+	if err := iptablesRST("-I", port, six); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func delRSTDrop(port portRange) error {
-	err := iptablesRST("-D", port)
+func delRSTDrop(port portRange, six bool) error {
+	err := iptablesRST("-D", port, six)
 	if errors.Is(err, exec.ErrNotFound) {
 		_, err = nftExec("delete", "table", "inet", nftRSTTable(port))
 	}
@@ -81,8 +86,8 @@ func delRSTDrop(port portRange) error {
 // and its name is what the comment is to the iptables rule.
 func nftRSTTable(port portRange) string { return "tsubasa_faketcp_" + port.spelt("_") }
 
-// addRSTDropNft is addRSTDrop with nft. A table already there is another
-// process's of ours, and is left alone as a tagged iptables rule is.
+// addRSTDropNft is addRSTDrop with nft, for both address families. A table already
+// there is another wire's of ours, and is left alone as a tagged iptables rule is.
 func addRSTDropNft(port portRange) (bool, error) {
 	t := nftRSTTable(port)
 	if _, err := nftExec("list", "table", "inet", t); err == nil {
@@ -103,9 +108,9 @@ func addRSTDropNft(port portRange) (bool, error) {
 	return true, nil
 }
 
-func iptablesRST(op string, port portRange) error {
+func iptablesRST(op string, port portRange, six bool) error {
 	// -w takes the xtables lock so we don't race other iptables users.
-	out, err := iptablesExec(iptablesRSTArgs(op, port)...)
+	out, err := iptablesExec(six, iptablesRSTArgs(op, port)...)
 	if err != nil && op == "-I" {
 		return fmt.Errorf("faketcp: iptables RST-drop (need CAP_NET_ADMIN/root): %v: %s", err, out)
 	}

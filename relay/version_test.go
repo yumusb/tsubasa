@@ -4,7 +4,6 @@ package relay
 
 import (
 	"context"
-	"errors"
 	"log"
 	"net"
 	"strings"
@@ -66,40 +65,6 @@ func TestPeerWithNoCommonVersionIsToldSo(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("stream", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		var srvLog syncBuffer
-		cfg := Config{
-			PSK: crypto.DerivePSK("version test pre-shared key, long enough"),
-			Win: sizing.Window{Lo: 312, Hi: 532}, MaxWire: 1452, Policy: sizing.Auto, Idle: 30 * time.Second,
-		}
-		scfg := cfg
-		scfg.Logger = log.New(&srvLog, "", 0)
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
-		srv := NewStreamServer(ln, startEcho(ctx, t), scfg)
-		srv.keys.resp.Speak(3, 3)
-		go srv.Run(ctx)
-
-		app := &chanApp{in: make(chan []byte, 4), out: make(chan []byte, 4)}
-		err = NewStreamClient(app, StreamDialer(ln.Addr().String(), nil), cfg).Start(ctx)
-		var ve *crypto.VersionError
-		if !errors.As(err, &ve) || ve.PeerMin != 3 || ve.PeerMax != 3 {
-			t.Fatalf("stream client start: %v, want a version error naming 3 to 3", err)
-		}
-		deadline := time.Now().Add(time.Second)
-		for !strings.Contains(srvLog.String(), noVersion) && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		if !strings.Contains(srvLog.String(), noVersion) {
-			t.Errorf("server log does not name the reason:\n%s", srvLog.String())
-		}
-	})
 }
 
 // The answer goes to a peer this server would serve. One under a key it refuses

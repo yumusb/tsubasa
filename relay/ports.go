@@ -4,6 +4,7 @@ package relay
 
 import (
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"slices"
@@ -13,48 +14,36 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/internal/due"
 	"github.com/AFK-in-RL/tsubasa/internal/frame"
 )
 
-// PortSet is a server's sockets when it listens on several ports, or at
-// several addresses, as one.
+// PortSet is a server's sockets when it listens on several ports, or at several addresses, as
+// one: a client's flows can then differ in both ports, and it is the pair that decides which
+// way a flow goes.
 //
-// A flow through the network is the pair of its addresses and the pair of its
-// ports, and routers that spread load choose its way by all four. A client
-// with several sockets to a server's one port has as many flows, differing in
-// one port. With several ports at the server a client's flow can differ in
-// the other too, and (measured on a real path) it is the pair that decides:
-// no local port and no far port was good with every partner.
+// Any port takes handshakes and the packets of any session, which is found by what its packets
+// say. What the set adds is where an answer leaves from: the port the flow came to. So it
+// remembers, for each client address and port, which of its sockets that flow reaches: for good
+// once a datagram of it has authenticated (confirm), and before only for as long as no
+// authenticated one says otherwise, which is all that a forged source address can move.
 //
-// Any port takes handshakes and the packets of any session: a session is
-// found by what its packets say, not by where they arrive. What the set adds
-// is where an answer leaves from, which has to be the port the flow came to.
-// So it remembers, for each client address and port, which of its sockets
-// that flow reaches. A flow is taken at its word once a datagram of it has
-// authenticated (confirm); before that, only for as long as no authenticated
-// one says otherwise, which is what a handshake's answer needs and all that a
-// forged source address can move.
+// The address an answer leaves from is the same matter. A socket open to every address answers
+// from the one the machine's routes choose, and a client hears only the one it sent to; so each
+// address the machine would not choose of itself has a socket of its own (localAddresses).
 //
-// The address an answer leaves from is the same matter. A socket open to
-// every address of a machine answers from the address its routes choose,
-// which on a machine with several need not be the one the client sent to;
-// and a client hears only the address it sent to. So where the address is
-// left open, each address the machine would not choose of itself has a
-// socket of its own beside the open one (localAddresses), and a flow is
-// answered from the socket it came to: from that address.
-//
-// A flow that came to the first socket need not be remembered while none is:
-// one not known is answered from the first. So a server whose clients all
-// come to its first port, at the address it would answer from anyway, looks
-// nothing up.
+// A flow that came to the first socket need not be remembered while none is, so a server whose
+// clients all come there looks nothing up.
 type PortSet struct {
-	socks []*net.UDPConn // one for each port and address: answers leave from these
-	twins []twin         // more at the same places, to read from (widen)
-	own   int            // addresses with a socket of their own on each port
+	socks []*net.UDPConn       // one for each port and address: answers leave from these
+	fakes []*faketcpServerConn // fake-TCP on the same ports, for each address family, counted after socks (JoinFakeTCP)
+	twins []twin               // more at the same places, to read from (widen)
+	own   int                  // addresses with a socket of their own on each port
 
 	mu    sync.RWMutex
 	via   map[netip.AddrPort]portVia
 	known atomic.Int32 // how many flows via holds
+	old   due.Timer
 }
 
 // twin is a further socket where socks[of] is, sharing what arrives there.
@@ -139,6 +128,7 @@ func localAddresses(host string) []netip.Addr {
 	}
 	ifa, err := net.InterfaceAddrs()
 	if err != nil {
+		log.Printf("tsubasa: this host's addresses cannot be read (%v): if it has several, clients of only one of them are answered. A systemd unit has to allow AF_NETLINK", err)
 		return nil
 	}
 	return addressesBut(ifa, ownSource("udp4", "192.0.2.1:9"), ownSource("udp6", "[2001:db8::1]:9"))
@@ -219,7 +209,38 @@ func (p *PortSet) listeners() []packetWire {
 	for _, t := range p.twins {
 		out = append(out, &portSock{set: p, c: t.c, i: t.of})
 	}
+	for i, c := range p.fakes {
+		out = append(out, &portSock{set: p, c: c, i: len(p.socks) + i})
+	}
 	return out
+}
+
+// JoinFakeTCP makes one wire of a server's UDP wire and its fake-TCP one: a
+// session is found by what its packets say, so a flow under TCP headers is a
+// path of it as any other is, and is answered under them.
+func JoinFakeTCP(udp, fake packetWire) packetWire {
+	set, ok := udp.(*PortSet)
+	if !ok {
+		set = &PortSet{socks: []*net.UDPConn{udp.(*net.UDPConn)}, via: make(map[netip.AddrPort]portVia)}
+	}
+	set.fakes = fakesOf(fake)
+	return set
+}
+
+// fakesOf is the wires under TCP headers that conn is, or has among others.
+func fakesOf(conn packetWire) []*faketcpServerConn {
+	switch w := conn.(type) {
+	case *faketcpServerConn:
+		return []*faketcpServerConn{w}
+	case *PortSet:
+		return w.fakes
+	}
+	return nil
+}
+
+// underTCP says whether the flow at addr came under TCP headers.
+func (p *PortSet) underTCP(addr *net.UDPAddr) bool {
+	return p.sockFor(addr) >= len(p.socks)
 }
 
 // ports is the ports the set listens on.
@@ -230,7 +251,18 @@ func (p *PortSet) ports() []uint16 {
 			out = append(out, port)
 		}
 	}
+	if len(p.socks) == 0 {
+		return p.fakes[0].ports()
+	}
 	return out
+}
+
+// sock is the socket counted i-th.
+func (p *PortSet) sock(i int) packetWire {
+	if i < len(p.socks) {
+		return p.socks[i]
+	}
+	return p.fakes[i-len(p.socks)]
 }
 
 func flowKey(addr *net.UDPAddr) netip.AddrPort {
@@ -258,6 +290,7 @@ func (p *PortSet) note(addr *net.UDPAddr, sock int, sure bool) {
 	p.via[flow] = portVia{sock: uint8(sock), sure: sure || (ok && v.sure && int(v.sock) == sock), at: now}
 	p.known.Store(int32(len(p.via)))
 	p.mu.Unlock()
+	p.old.In(viaLife, p.pruneNow)
 }
 
 // sockFor is the socket that reaches a flow: the one it came to, or the first.
@@ -274,27 +307,36 @@ func (p *PortSet) sockFor(addr *net.UDPAddr) int {
 	return int(v.sock)
 }
 
-// prune drops the flows not seen for viaLife.
+// prune drops the flows not seen for viaLife, and is called again when the
+// first of those left will not have been.
 func (p *PortSet) prune(now time.Time) {
-	cut := now.Add(-viaLife).Unix()
+	first := viaLife
 	p.mu.Lock()
 	for k, v := range p.via {
-		if v.at < cut {
+		if left := viaLife - now.Sub(time.Unix(v.at, 0)); left > 0 {
+			first = min(first, left)
+		} else {
 			delete(p.via, k)
 		}
 	}
-	p.known.Store(int32(len(p.via)))
+	n := len(p.via)
+	p.known.Store(int32(n))
 	p.mu.Unlock()
+	if n > 0 {
+		p.old.In(first, p.pruneNow)
+	}
 }
+
+func (p *PortSet) pruneNow() { p.prune(time.Now()) }
 
 // ReadFromUDP reads the first socket: a server reads each through listeners.
 func (p *PortSet) ReadFromUDP(b []byte) (int, *net.UDPAddr, error) {
-	return p.socks[0].ReadFromUDP(b)
+	return p.sock(0).ReadFromUDP(b)
 }
 
 // WriteToUDP sends from the socket the flow at addr came to.
 func (p *PortSet) WriteToUDP(b []byte, addr *net.UDPAddr) (int, error) {
-	return p.socks[p.sockFor(addr)].WriteToUDP(b, addr)
+	return p.sock(p.sockFor(addr)).WriteToUDP(b, addr)
 }
 
 func (p *PortSet) SetReadDeadline(t time.Time) error {
@@ -307,17 +349,24 @@ func (p *PortSet) SetReadDeadline(t time.Time) error {
 	return err
 }
 
-func (p *PortSet) all() []*net.UDPConn {
-	out := slices.Clone(p.socks)
+func (p *PortSet) all() []packetWire {
+	var out []packetWire
+	for _, c := range p.socks {
+		out = append(out, c)
+	}
 	for _, t := range p.twins {
 		out = append(out, t.c)
+	}
+	for _, c := range p.fakes {
+		out = append(out, c)
 	}
 	return out
 }
 
-func (p *PortSet) LocalAddr() net.Addr { return p.socks[0].LocalAddr() }
+func (p *PortSet) LocalAddr() net.Addr { return p.sock(0).LocalAddr() }
 
 func (p *PortSet) Close() error {
+	p.old.Stop()
 	var err error
 	for _, c := range p.all() {
 		if e := c.Close(); e != nil && err == nil {
@@ -331,7 +380,7 @@ func (p *PortSet) Close() error {
 // what comes to it is answered from the set's socket i.
 type portSock struct {
 	set *PortSet
-	c   *net.UDPConn
+	c   packetWire
 	i   int
 }
 

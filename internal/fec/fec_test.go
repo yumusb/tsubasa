@@ -388,3 +388,17 @@ func TestRepairsAreTheFieldsSums(t *testing.T) {
 		}
 	})
 }
+
+// coeffsFor returns the coefficient row of a repair under either scheme.
+func coeffsFor(seed uint32, n int, mixed bool) []byte {
+	out := make([]byte, n)
+	fillCoeffs(out, seed, mixed)
+	return out
+}
+
+// genCoeffsMixed derives n non-zero coefficients through splitmix64.
+func genCoeffsMixed(seed uint32, n int) []byte {
+	out := make([]byte, (n+7)&^7)
+	fillCoeffsMixed(out, seed)
+	return out[:n]
+}

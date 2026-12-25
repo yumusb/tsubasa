@@ -55,7 +55,10 @@ func (s *Server) streamReserve(st *serverStreams) func(int) time.Time {
 		return nil
 	}
 	s.rateOnce.Do(func() { s.rateLine = &rateLine{rate: float64(s.cfg.MaxRate) / 8} })
-	return func(n int) time.Time { return s.rateLine.take(n + st.cur.Load().link.StreamOverhead()) }
+	return func(n int) time.Time {
+		_, over := st.cur.Load().link.StreamOverhead()
+		return s.rateLine.take(n + over)
+	}
 }
 
 // streamReserve holds a client's stream connection to its MaxRate.
@@ -69,7 +72,8 @@ func (c *Client) streamReserve() func(int) time.Time {
 		l := c.link
 		c.mu.Unlock()
 		if l != nil {
-			n += l.StreamOverhead()
+			_, over := l.StreamOverhead()
+			n += over
 		}
 		return line.take(n)
 	}

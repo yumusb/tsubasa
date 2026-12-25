@@ -46,11 +46,11 @@ func (q *byteQueue) push(p []byte) {
 // appendAt appends n bytes starting off bytes from the front to dst.
 func (q *byteQueue) appendAt(dst []byte, off, n int) []byte {
 	off += q.head
-	for _, cp := range q.chunks {
+	for _, p := range q.chunks {
 		if n == 0 {
 			break
 		}
-		c := *cp
+		c := *p
 		if off >= len(c) {
 			off -= len(c)
 			continue
@@ -79,16 +79,16 @@ func (q *byteQueue) discard(n int) {
 	}
 	q.n -= n
 	for n > 0 {
-		cp := q.chunks[0]
-		left := len(*cp) - q.head
+		c := q.chunks[0]
+		left := len(*c) - q.head
 		if n < left {
 			q.head += n
 			return
 		}
 		n -= left
 		q.head = 0
-		*cp = (*cp)[:0]
-		chunkPool.Put(cp)
+		*c = (*c)[:0]
+		chunkPool.Put(c)
 		q.chunks[0] = nil
 		q.chunks = q.chunks[1:]
 	}
@@ -107,9 +107,9 @@ func (q *byteQueue) read(p []byte) int {
 
 // reset empties the queue, its chunks going back to the pool.
 func (q *byteQueue) reset() {
-	for _, cp := range q.chunks {
-		*cp = (*cp)[:0]
-		chunkPool.Put(cp)
+	for _, c := range q.chunks {
+		*c = (*c)[:0]
+		chunkPool.Put(c)
 	}
 	q.chunks, q.head, q.n = nil, 0, 0
 }

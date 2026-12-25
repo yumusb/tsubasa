@@ -65,6 +65,7 @@ type ServerHelloFill struct {
 	Suite       uint16
 	Group       uint16 // the group the server chose from the client's shares
 	KeyExchange []byte // the server's share for that group
+	Ticket      bool   // the client's ticket is taken
 }
 
 // BuildServerHello writes the ServerHello that answers a client's first flight.
@@ -88,6 +89,9 @@ func BuildServerHello(f ServerHelloFill) ([]byte, error) {
 			{Type: ExtSupportedVersions, Data: binary.BigEndian.AppendUint16(nil, versionTLS13)},
 			{Type: ExtKeyShare, Data: keyShareEntry(f.Group, f.KeyExchange)},
 		},
+	}
+	if f.Ticket {
+		sh.Extensions = append(sh.Extensions, Extension{Type: ExtPreSharedKey, Data: []byte{0, 0}}) // the first there was
 	}
 	return sh.Marshal(), nil
 }

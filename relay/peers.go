@@ -4,6 +4,7 @@ package relay
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -58,7 +59,11 @@ type serverKey struct {
 	allowed []netip.Prefix // inner addresses the key is bound to; nil: any not held by a peer
 	refuse  string         // non-empty: handshakes under this key are refused, with this reason
 	streams bool           // streams only: no inner address, and no inner packet taken
-	obf     wireShaper     // what wraps packets under this key: the obfuscation, or the QUIC look's shaper (nil: nothing)
+	at      int            // its place in the ring
+
+	// What wraps a client's packets under this key, as the client has it
+	// (worn.shaper), and those of a session with short headers.
+	long, short shapers
 
 	// Since when the key is taken, whether it no longer is (a reload took
 	// its client away: users.go), and the bytes its sessions that have
@@ -76,7 +81,7 @@ type keyring struct {
 	// those added come after (update).
 	keys     atomic.Pointer[[]*serverKey]
 	resp     *crypto.Responder
-	look     *mimic.Server                  // the QUIC look's handshake, under the same keys (nil without the look)
+	look     *mimic.Server                  // the looks' handshakes, under the same keys
 	syn      *synGate                       // which fake-TCP SYNs are clients' (syntoken.go)
 	reserved atomic.Pointer[[]netip.Prefix] // every address some peer holds
 	mu       sync.Mutex                     // serializes updates
@@ -142,31 +147,89 @@ func (g *trialGate) refill(now time.Time) {
 // errBusy is a handshake dropped untried: see trialGate.
 var errBusy = errors.New("relay: over the time allowed for unauthenticated handshakes; not tried")
 
-// newServerKey is the key of a client, or the shared one (name "").
-func newServerKey(cfg Config, p Peer) *serverKey {
-	sk := &serverKey{name: p.Name, psk: p.PSK, refuse: p.Refuse, streams: p.StreamsOnly, since: time.Now()}
+// A dress is what a client's datagrams go under. It is the client's to choose:
+// the server knows it by the first four bytes inside (unwrap), and answers in
+// the same.
+type dress uint8
+
+const (
+	bare    dress = iota // nothing
+	veiled               // the obfuscation
+	looking              // a look: QUIC packets, or TLS records under TCP headers
+)
+
+// worn is what one client's datagrams are under: a key, and a dress; short, in the form
+// it has for the packets of a session with short headers (crypto.Cap312).
+type worn struct {
+	key   *serverKey
+	as    dress
+	short bool
+}
+
+// shapers is what wraps a client's datagrams under one key: the obfuscation; a look, and
+// a look under TCP headers.
+type shapers struct{ veil, quic, recs wireShaper }
+
+// newServerKey is the key of a client, or the shared one (name ""), at its
+// place in the ring.
+func newServerKey(cfg Config, p Peer, at int) *serverKey {
+	sk := &serverKey{name: p.Name, psk: p.PSK, refuse: p.Refuse, streams: p.StreamsOnly, since: time.Now(), at: at,
+		long: shapers{obfs.New(p.PSK, cfg.obfsMode()), mimic.NewDataShaper(p.PSK, false), mimic.NewRecordShaper(p.PSK)}}
+	sk.short = shapers{shorter(sk.long.veil), shorter(sk.long.quic), shorter(sk.long.recs)}
 	if len(p.AllowedIPs) > 0 {
 		sk.allowed = append([]netip.Prefix(nil), p.AllowedIPs...)
 	}
-	switch {
-	case cfg.lookSegments():
-		sk.obf = mimic.NewRecordShaper(p.PSK)
-	case cfg.lookQUIC():
-		sk.obf = mimic.NewDataShaper(p.PSK, false)
-	case cfg.Obfs:
-		sk.obf = obfs.New(p.PSK, cfg.obfsMode())
-	}
 	return sk
+}
+
+// shaper is what wraps the datagrams w is said of, under TCP headers or not.
+func (w worn) shaper(underTCP bool) wireShaper {
+	if w.as == bare {
+		return unwrapped{}
+	}
+	of := &w.key.long
+	if w.short {
+		of = &w.key.short
+	}
+	switch {
+	case w.as == veiled:
+		return of.veil
+	case underTCP:
+		return of.recs
+	}
+	return of.quic
+}
+
+// unwrapped is the shaper of a client that wraps nothing.
+type unwrapped struct{}
+
+func (unwrapped) Overhead() int                       { return 0 }
+func (unwrapped) Wrap(pkt []byte) []byte              { return pkt }
+func (unwrapped) WrapIn(b []byte, at int) []byte      { return b[at:] }
+func (unwrapped) UnwrapIn(pkt []byte) ([]byte, error) { return pkt, nil }
+func (unwrapped) PeekSID(pkt []byte) (sid uint32, ok bool) {
+	if len(pkt) < 4 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(pkt), true
+}
+
+// wearing is a server's c for a client in d.
+func (c Config) wearing(d dress) Config {
+	if c.Obfs, c.Look = d == veiled, ""; d == looking {
+		c.Look = "quic"
+	}
+	return c
 }
 
 func newKeyring(cfg Config) *keyring {
 	k := &keyring{}
 	var keys []*serverKey
 	if len(cfg.PSK) > 0 || len(cfg.Peers) == 0 {
-		keys = append(keys, newServerKey(cfg, Peer{PSK: cfg.PSK}))
+		keys = append(keys, newServerKey(cfg, Peer{PSK: cfg.PSK}, 0))
 	}
 	for _, p := range cfg.Peers {
-		keys = append(keys, newServerKey(cfg, p))
+		keys = append(keys, newServerKey(cfg, p, len(keys)))
 	}
 	k.keys.Store(&keys)
 	k.reserve(keys)
@@ -175,13 +238,14 @@ func newKeyring(cfg Config) *keyring {
 	k.syn = newSynGate(psks)
 	caps := cfg.announced(crypto.Capabilities)
 	if !cfg.Streams {
-		caps &^= crypto.CapStream | crypto.CapDatagram // a server takes streams only when told to
+		caps &^= crypto.CapStream | crypto.CapDatagram | crypto.Cap310 // a server takes streams only when told to
+	}
+	if cfg.ClientToClient {
+		caps &^= crypto.CapBack // others may have something for a client that is at rest
 	}
 	k.resp.Announce(caps)
-	if cfg.Look != "" {
-		k.look = mimic.NewServer(psks, mimic.DefaultShape)
-		k.look.Responder().Announce(caps)
-	}
+	k.look = mimic.NewServer(psks, mimic.DefaultShape)
+	k.look.Responder().Announce(caps)
 	return k
 }
 

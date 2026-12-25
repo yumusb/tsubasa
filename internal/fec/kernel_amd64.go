@@ -133,6 +133,10 @@ type sumRoom struct {
 	coef []byte
 }
 
+// sumAhead is how many sources on the 256-bit kernels fetch: so many more addresses follow
+// the last one's.
+const sumAhead = 8
+
 var sumPool = sync.Pool{New: func() any { return new(sumRoom) }}
 
 // sumRuns256 is sumRuns in 256-bit registers, without masks: where l is not 0
@@ -181,6 +185,9 @@ func sumRuns256(dsts, srcs, coeffs [][]byte, l int) {
 		for j, d := range dsts {
 			length(d, all[j])
 			to[j] = unsafe.SliceData(d[at:])
+		}
+		for range sumAhead {
+			src = append(src, src[0])
 		}
 		s, c := unsafe.SliceData(src), unsafe.SliceData(coef)
 		switch gfni, four := best.name == "gfni", len(dsts) == 4; {

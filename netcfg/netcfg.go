@@ -18,11 +18,13 @@ import (
 	"os/exec"
 	"strings"
 	"unicode"
+
+	"github.com/AFK-in-RL/tsubasa/internal/command"
 )
 
 // IPRun runs `ip <args>`, returning a descriptive error on failure.
 func IPRun(args ...string) error {
-	if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+	if out, err := command.Run("ip", args...); err != nil {
 		return fmt.Errorf("ip %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -31,7 +33,7 @@ func IPRun(args ...string) error {
 // IptRun runs `iptables <args>`.
 func IptRun(args ...string) error {
 	args = append([]string{"-w"}, args...)
-	if out, err := exec.Command("iptables", args...).CombinedOutput(); err != nil {
+	if out, err := command.Run("iptables", args...); err != nil {
 		return fmt.Errorf("iptables %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -46,13 +48,13 @@ func restoreForwarding(prev string) {
 	if prev == "1" {
 		return
 	}
-	ipt, _ := exec.Command("iptables", "-w", "-t", "nat", "-S").Output()
-	nft, _ := exec.Command("nft", "list", "tables").Output()
+	ipt, _ := command.Run("iptables", "-w", "-t", "nat", "-S")
+	nft, _ := command.Run("nft", "list", "tables")
 	if otherGateways(string(ipt), string(nft)) {
 		log.Printf("netcfg: IP forwarding is left on: another gateway is still running on this host")
 		return
 	}
-	_ = exec.Command("sysctl", "-w", "net.ipv4.ip_forward="+prev).Run()
+	_, _ = command.Run("sysctl", "-w", "net.ipv4.ip_forward="+prev)
 }
 
 // DefaultRoute returns the current default gateway IP and WAN interface.
@@ -127,9 +129,9 @@ func SetupDNS(tunName string, servers []netip.Addr) (func(), error) {
 	if _, err := exec.LookPath("resolvectl"); err != nil {
 		return nil, fmt.Errorf("netcfg: no resolvectl here (DNS is not managed by systemd-resolved)")
 	}
-	revert := func() { _ = exec.Command("resolvectl", "revert", tunName).Run() }
+	revert := func() { _, _ = command.Run("resolvectl", "revert", tunName) }
 	for _, args := range linuxDNSCommands(tunName, servers) {
-		if out, err := exec.Command("resolvectl", args...).CombinedOutput(); err != nil {
+		if out, err := command.Run("resolvectl", args...); err != nil {
 			revert()
 			return nil, fmt.Errorf("resolvectl %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 		}
@@ -179,7 +181,7 @@ func setupGateway4(tunSubnet string) (func(), error) {
 	if b, e := os.ReadFile("/proc/sys/net/ipv4/ip_forward"); e == nil {
 		prevFwd = strings.TrimSpace(string(b))
 	}
-	if e := exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1").Run(); e != nil {
+	if _, e := command.Run("sysctl", "-w", "net.ipv4.ip_forward=1"); e != nil {
 		return nil, fmt.Errorf("enable ip_forward: %w", e)
 	}
 	if _, e := exec.LookPath("iptables"); e != nil {
@@ -190,12 +192,12 @@ func setupGateway4(tunSubnet string) (func(), error) {
 		}
 		add, del := gatewayNftCommands(tunSubnet, wan)
 		revert := func() {
-			_ = exec.Command("nft", del...).Run()
+			_, _ = command.Run("nft", del...)
 			restoreForwarding(prevFwd)
 		}
-		_ = exec.Command("nft", del...).Run() // a table left by a run that was killed
+		_, _ = command.Run("nft", del...) // a table left by a run that was killed
 		for _, a := range add {
-			if out, e := exec.Command("nft", a...).CombinedOutput(); e != nil {
+			if out, e := command.Run("nft", a...); e != nil {
 				revert()
 				return nil, fmt.Errorf("nft %s: %v (%s)", strings.Join(a, " "), e, strings.TrimSpace(string(out)))
 			}
@@ -259,8 +261,8 @@ func setupGateway6(subnet string) (func(), error) {
 		}
 	}
 	restore := func() {
-		ipt, _ := exec.Command("ip6tables", "-w", "-t", "nat", "-S").Output()
-		nft, _ := exec.Command("nft", "list", "tables").Output()
+		ipt, _ := command.Run("ip6tables", "-w", "-t", "nat", "-S")
+		nft, _ := command.Run("nft", "list", "tables")
 		if otherGateways6(string(ipt), string(nft)) {
 			return // another gateway still needs both
 		}
@@ -282,12 +284,12 @@ func setupGateway6(subnet string) (func(), error) {
 		}
 		add, del := gateway6NftCommands(subnet, wan)
 		revert := func() {
-			_ = exec.Command("nft", del...).Run()
+			_, _ = command.Run("nft", del...)
 			restore()
 		}
-		_ = exec.Command("nft", del...).Run() // a table left by a run that was killed
+		_, _ = command.Run("nft", del...) // a table left by a run that was killed
 		for _, a := range add {
-			if out, e := exec.Command("nft", a...).CombinedOutput(); e != nil {
+			if out, e := command.Run("nft", a...); e != nil {
 				revert()
 				return nil, fmt.Errorf("nft %s: %v (%s)", strings.Join(a, " "), e, strings.TrimSpace(string(out)))
 			}
@@ -296,7 +298,7 @@ func setupGateway6(subnet string) (func(), error) {
 		return revert, nil
 	}
 	run := func(args ...string) error {
-		if out, err := exec.Command("ip6tables", append([]string{"-w"}, args...)...).CombinedOutput(); err != nil {
+		if out, err := command.Run("ip6tables", append([]string{"-w"}, args...)...); err != nil {
 			return fmt.Errorf("ip6tables %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 		}
 		return nil
@@ -352,9 +354,11 @@ func ipBatch(force bool, lines []string) error {
 		args = append(args, "-force")
 	}
 	args = append(args, "-batch", "/dev/stdin")
-	cmd := exec.Command("ip", args...)
-	cmd.Stdin = strings.NewReader(strings.Join(lines, "\n") + "\n")
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := command.Do(func() *exec.Cmd {
+		cmd := exec.Command("ip", args...)
+		cmd.Stdin = strings.NewReader(strings.Join(lines, "\n") + "\n")
+		return cmd
+	}); err != nil {
 		return fmt.Errorf("ip -batch: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -464,7 +468,7 @@ func SetupLANGateway(lans []string, tunName string, dns netip.Addr) (func(), err
 	if b, e := os.ReadFile("/proc/sys/net/ipv4/ip_forward"); e == nil {
 		prevFwd = strings.TrimSpace(string(b))
 	}
-	if e := exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1").Run(); e != nil {
+	if _, e := command.Run("sysctl", "-w", "net.ipv4.ip_forward=1"); e != nil {
 		return nil, fmt.Errorf("enable ip_forward: %w", e)
 	}
 	rules := lanGatewayRules(lans, tunName, wan, dns)

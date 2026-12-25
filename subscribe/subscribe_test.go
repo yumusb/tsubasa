@@ -12,18 +12,30 @@ import (
 )
 
 func TestParseURI(t *testing.T) {
-	n, err := ParseURI("tsubasa://p%40ss@1.2.3.4:443?obfs=tls&transport=tcp&sni=www.bing.com#Tokyo")
+	n, err := ParseURI("tsubasa://p%40ss@1.2.3.4:443?obfs=tls&transport=faketcp-auto#Tokyo")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n.Password != "p@ss" {
 		t.Errorf("password = %q, want p@ss", n.Password)
 	}
-	if n.Server != "1.2.3.4:443" || n.Transport != "tcp" || n.SNI != "www.bing.com" {
+	if n.Server != "1.2.3.4:443" || n.Transport != "faketcp-auto" {
 		t.Errorf("node = %+v", n)
 	}
 	if !n.Obfs || n.ObfsPrefix != "tls" || n.Name != "Tokyo" {
 		t.Errorf("node = %+v", n)
+	}
+}
+
+// A link of the TCP channel that releases before 312 had is of the same server over UDP.
+func TestParseURITakesTheTCPChannelForUDP(t *testing.T) {
+	for uri, want := range map[string]Node{
+		"tsubasa://pw@192.0.2.1:443?transport=tcp&obfs=tls&sni=a.b.com#A":            {Name: "A", Server: "192.0.2.1:443", Password: "pw", Transport: "udp", Obfs: true, ObfsPrefix: "tls"},
+		"tsubasa://pw@192.0.2.1:443?transport=tcp&look=tls&sni=www.example.org#Look": {Name: "Look", Server: "192.0.2.1:443", Password: "pw", Transport: "udp", Look: "quic", SNI: "www.example.org"},
+	} {
+		if got, err := ParseURI(uri); err != nil || got != want {
+			t.Errorf("%s: %+v, %v; want %+v", uri, got, err, want)
+		}
 	}
 }
 
@@ -43,11 +55,11 @@ func TestParseURIPreservesColonPasswordAndUniqueFallbackName(t *testing.T) {
 func TestURIRoundTrip(t *testing.T) {
 	for _, want := range []Node{
 		{Name: "Osaka", Server: "ex.example:15300", Password: "s3cr3t", Transport: "udp"},
-		{Name: "TLS-443", Server: "1.1.1.1:443", Password: "p@ss w/sym", Transport: "tcp", Obfs: true, ObfsPrefix: "tls", SNI: "a.b.com"},
+		{Name: "TLS-443", Server: "1.1.1.1:443", Password: "p@ss w/sym", Transport: "udp", Obfs: true, ObfsPrefix: "tls"},
 		{Name: "FakeTCP", Server: "2.2.2.2:15300", Password: "pw", Transport: "faketcp"},
 		{Name: "FakeTCPAuto", Server: "3.3.3.3:15300", Password: "pw", Transport: "faketcp-auto"},
+		{Name: "Two ways", Server: "192.0.2.7:15300", Password: "pw", Transport: "udp", Also: "2001:db8::7,198.51.100.4:15320,[2001:db8::9]:443"},
 		{Name: "Look", Server: "198.51.100.4:443", Password: "pw", Transport: "udp", Look: "quic", SNI: "www.example.org"},
-		{Name: "Look-TCP", Server: "198.51.100.4:443", Password: "pw", Transport: "tcp", Look: "tls", SNI: "www.example.org"},
 		{Name: "Look-FakeTCP", Server: "198.51.100.4:443", Password: "pw", Transport: "faketcp", Look: "tls", SNI: "www.example.org"},
 		{Name: "Look-FakeTCPAuto", Server: "198.51.100.4:443", Password: "pw", Transport: "faketcp-auto", Look: "quic", SNI: "www.example.org"},
 	} {
@@ -69,12 +81,15 @@ func TestParseURIRejects(t *testing.T) {
 		"tsubasa://p@example.com:70000",                             // bad port
 		"tsubasa://p@h:1?transport=quic",                            // bad transport
 		"tsubasa://p@h:1?obfs=bogus",                                // bad obfs mode
+		"tsubasa://p@h:1?also=other.example",                        // a name, not an address
+		"tsubasa://p@h:1?also=192.0.2.1,",                           // an empty one
+		"tsubasa://p@h:1?also=192.0.2.1&transport=faketcp",          // ways for UDP
+		"tsubasa://p@h:1?also=192.0.2.1&via=q",                      // a chain has its own
 		"tsubasa://p@h:1?look=http&sni=a.example",                   // a look that is not one
 		"tsubasa://p@h:1?look=quic",                                 // the look without the name to ask for
-		"tsubasa://p@h:1?look=quic&sni=a.example&transport=tcp",     // the look is for UDP
 		"tsubasa://p@h:1?look=quic&sni=a.example&obfs=tls",          // the look and the obfuscation both
-		"tsubasa://p@h:1?look=tls&sni=a.example",                    // the TLS look is for TCP
-		"tsubasa://p@h:1?look=tls&transport=tcp",                    // and needs its name too
+		"tsubasa://p@h:1?look=tls&sni=a.example",                    // the TLS look is for fake-TCP
+		"tsubasa://p@h:1?look=tls&transport=faketcp",                // and needs its name too
 		"tsubasa://p@h:1?look=quic&sni=a.example&transport=faketcp", // under TCP headers the look is tls
 		"://////", // garbage
 	} {
@@ -191,8 +206,5 @@ func TestParseURIWithAChain(t *testing.T) {
 	back, err := ParseURI(n.URI())
 	if err != nil || back != n {
 		t.Fatalf("the link of %+v came back as %+v (%v)", n, back, err)
-	}
-	if _, err := ParseURI("tsubasa://own@relay.example:443?transport=tcp&via=x#home"); err == nil {
-		t.Fatal("a chain over the TCP transport was taken")
 	}
 }

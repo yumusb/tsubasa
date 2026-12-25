@@ -19,6 +19,7 @@
 //	Handshake-Init  (C->S):  0x00000000 | ephC[32] | nonce[12] | GCM_kinit(ts | fields | pad)        128..HSMax
 //	Handshake-Resp  (S->C):               ephS[32] | nonce[12] | GCM_kinit(ts | sid | fields | pad)  128..HSMax
 //	Data            (both):  sid[4] | counter[8] | GCM_session(frame)                                (overhead 28)
+//	Data, Cap312    (both):  sid[4] | counter's first byte and last three | GCM_session(frame)       (overhead 24)
 //
 // The counter is a key phase, a path and a packet number: see Session.
 //
@@ -56,10 +57,15 @@ import (
 
 const (
 	// Overhead is the wire bytes a data packet adds on top of the inner frame:
-	// sid(4) + counter(8) + GCM tag(16). Mirror this as sizing.Params.Overhead.
+	// sid(4) + counter(8) + GCM tag(16). Of a session with short headers it is less
+	// (Session.Overhead).
 	Overhead = HeaderSize + tagSize
 	// HeaderSize of them come before it.
 	HeaderSize = 4 + 8
+	// ShortHeader is what goes of the header where both ends announced Cap312: of the
+	// packet's number the last three bytes, the rest of which the receiver has from
+	// those before it.
+	ShortHeader = 4 + 4
 	// HSPadTo is the smallest a handshake datagram is sent, and HSMax the largest:
 	// each is sent at a length drawn between them. HSMax plus the outer
 	// obfuscation's 17 bytes is 297, below the canonical drop window (wire >=
@@ -127,23 +133,52 @@ const CapCarry Caps = 1 << 5
 // initiator asks only one that has.
 const CapHops Caps = 1 << 6
 
+// Cap310 is two bits of 310.34's, which says with one that it reads a report on more than 32
+// stripes, and with the other the frames by which datagrams have stripes of their own. Cap312
+// has both. An end that has that announces these for the sake of 310.34, which knows no other
+// and would do without either, and reports to one that has them on every stripe. Only with
+// CapStream.
+const Cap310 Caps = 1<<7 | 1<<8
+
+// CapBack is about the QUIC look, where a flow on which nothing has crossed for half a
+// minute is over and another opens as a browser's does that has been to the site before
+// (PathJoin.Back). A server that announces it answers such a flow, reads what comes behind
+// its hello, and keeps a session at rest for hours. A client that announces it lets its flows
+// rest when nothing is open in the session, and comes back.
+const CapBack Caps = 1 << 12
+
+// Cap312: the end is of 312 or later, and reads what that began. Of a packet it is not told
+// what it knows: the packet has a ShortHeader, which is all of it that the obfuscation then
+// hides (obfs.Short), and frames have short forms (frame.TypeStreamShort and those behind
+// it). It reads all of the stream layer's (stream.Config.Reads312). It watches the lengths of
+// what it sends, by the reports it asks for, and sends a PROBE of run 0 when nothing of some
+// length arrives any more: a peer that shapes what this end sends (SHAPECFG) need not look for
+// such lengths unasked. And under TCP headers it takes apart what a stack or a card on the way
+// up to it has joined of several segments (faketcp): a run of them goes to it as a stack sends
+// one.
+const Cap312 Caps = 1 << 15
+
 // CapAES128: the data plane uses AES-128-GCM (16-byte keys, 10 rounds) instead
 // of AES-256-GCM when both ends announce it, cutting AEAD CPU cost by ~30% on
 // AES-NI / ARMv8 hardware while staying 100% compatible with older peers.
-const CapAES128 Caps = 1 << 7
+// Placed at bit 24 to stay clear of upstream Cap310 (bits 7-8), CapBack (12),
+// and Cap312 (15) as well as reserved pre-release bits 9-11 and 13-14.
+const CapAES128 Caps = 1 << 24
 
-// Bits 1 and 2 are not used: releases that spoke version 1 announced an
-// earlier form of streams with them.
+// Bits 1 and 2 are not used: releases that spoke version 1 announced an earlier form of
+// streams with them. Nor are 9 to 11, 13 and 14: builds before 312 was released had its parts
+// with those, one by one.
 
 // Capabilities is what this build announces.
-const Capabilities Caps = CapPQ | CapStream | CapDatagram | CapAES128
+const Capabilities Caps = CapPQ | CapStream | CapDatagram | Cap310 | CapBack | Cap312 | CapAES128
 
 // Optional handshake fields.
 const (
 	fieldEnd      = 0
 	fieldVersions = 1 // Init: lowest, highest. Resp: the one chosen -- or, beside session id 0, lowest and highest: a refusal
 	fieldCaps     = 2 // capability bits, byte k holding bits 8k to 8k+7; bytes past the eighth are for later
-	fieldPath     = 3 // Init of a hybrid handshake only: session id (4), path (1). The handshake is for that path of that session, and makes no session
+	fieldPath     = 3 // Init of a hybrid handshake only: session id (4), path (1). The handshake is for that path of that session, and makes no session. With one byte more, 1, the flow is one come back (PathJoin.Back)
+	fieldHere     = 4 // the answer to one come back: 1, the session is there; 0, it is not
 )
 
 // VersionError is a handshake that authenticated and found no protocol version
@@ -281,8 +316,6 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-var noncePool = sync.Pool{New: func() any { return new([nonceSize]byte) }}
-
 func nonceFor(ctr uint64) []byte {
 	var n [nonceSize]byte
 	binary.BigEndian.PutUint64(n[4:], ctr)
@@ -316,12 +349,33 @@ type Packet struct {
 	Path     uint8  // the path it was sent on
 	Upgraded bool   // sealed under the keys of Upgrade
 	Number   uint64 // its number on that path, under that phase
+	Counter  uint64 // the three together
 }
 
 // ParseCounter splits the 8-byte counter of a data packet into its fields.
 func ParseCounter(ctr uint64) Packet {
-	return Packet{Path: uint8(ctr >> pathShift & 0x7f), Upgraded: ctr&phaseBit != 0, Number: ctr & numberMask}
+	return Packet{Path: uint8(ctr >> pathShift & 0x7f), Upgraded: ctr&phaseBit != 0, Number: ctr & numberMask, Counter: ctr}
 }
+
+// shortNumbers is how many numbers a ShortHeader tells apart.
+const shortNumbers = 1 << 24
+
+// nearest is the packet number that ends in the three bytes of low and is nearest to next,
+// the one after the highest that has come: millions would have to be lost in a row for it to
+// be another, and that one would not open.
+func nearest(next, low uint64) uint64 {
+	n := next&^(shortNumbers-1) | low
+	switch {
+	case n+shortNumbers/2 <= next:
+		n += shortNumbers
+	case n > next+shortNumbers/2 && n >= shortNumbers:
+		n -= shortNumbers
+	}
+	return n & numberMask
+}
+
+// Path is the path that a sealed packet is for, whichever header it has.
+func Path(wire []byte) uint8 { return wire[4] & 0x7f }
 
 // keys is one phase's pair of AEADs.
 type keys struct {
@@ -356,6 +410,17 @@ func (s *Session) ID() uint32 { return s.id }
 // Version is the protocol version the two ends settled on.
 func (s *Session) Version() uint8 { return s.version }
 
+// HeaderSize is how long the header of the session's packets is, and Overhead what a
+// packet adds to the frame in it.
+func (s *Session) HeaderSize() int {
+	if s.Has(Cap312) {
+		return ShortHeader
+	}
+	return HeaderSize
+}
+
+func (s *Session) Overhead() int { return s.HeaderSize() + tagSize }
+
 // Has reports whether both ends announced every capability in c.
 func (s *Session) Has(c Caps) bool { return s.caps&c == c }
 
@@ -387,23 +452,29 @@ func (s *Session) Upgraded() bool {
 
 // Seal wraps an inner frame into a wire data packet on path 0, under the
 // session's current keys.
-func (s *Session) Seal(frame []byte) []byte { return s.seal(nil, 0, false, frame) }
+func (s *Session) Seal(frame []byte) []byte { return s.SealPath(0, frame) }
 
 // SealPath is Seal on a path of the caller's choosing, below MaxPaths.
-func (s *Session) SealPath(path uint8, frame []byte) []byte { return s.seal(nil, path, false, frame) }
+func (s *Session) SealPath(path uint8, frame []byte) []byte {
+	wire, _ := s.seal(nil, path, false, frame)
+	return wire
+}
 
-// AppendSealed is SealPath onto dst. A frame that lies in dst's spare room,
-// HeaderSize bytes on from its end, is sealed where it lies.
-func (s *Session) AppendSealed(dst []byte, path uint8, frame []byte) []byte {
+// AppendSealed is SealPath onto dst, and gives the packet's counter as well. A frame that
+// lies in dst's spare room, HeaderSize bytes on from its end, is sealed where it lies.
+func (s *Session) AppendSealed(dst []byte, path uint8, frame []byte) (wire []byte, ctr uint64) {
 	return s.seal(dst, path, false, frame)
 }
 
 // SealInitial is Seal under the keys the handshake made, whether or not the
 // session has been upgraded since: for the frames of the exchange that leads to
 // Upgrade, which a peer that has not finished it must still be able to read.
-func (s *Session) SealInitial(frame []byte) []byte { return s.seal(nil, 0, true, frame) }
+func (s *Session) SealInitial(frame []byte) []byte {
+	wire, _ := s.seal(nil, 0, true, frame)
+	return wire
+}
 
-func (s *Session) seal(dst []byte, path uint8, initial bool, frame []byte) []byte {
+func (s *Session) seal(dst []byte, path uint8, initial bool, frame []byte) (wire []byte, ctr uint64) {
 	if path >= MaxPaths {
 		panic("crypto: path out of range")
 	}
@@ -419,19 +490,21 @@ func (s *Session) seal(dst []byte, path uint8, initial bool, frame []byte) []byt
 	if num > numberMask {
 		panic("crypto: packet numbers exhausted") // 2^56 packets on one path
 	}
-	ctr := uint64(ph)<<63 | uint64(path)<<pathShift | num
+	ctr = uint64(ph)<<63 | uint64(path)<<pathShift | num
 
 	if dst == nil {
 		dst = make([]byte, 0, len(frame)+Overhead)
 	}
 	n := len(dst)
-	out := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint32(dst, s.id), ctr)
-	// AAD = the cleartext header, so id+counter are authenticated.
-	np := noncePool.Get().(*[nonceSize]byte)
-	binary.BigEndian.PutUint64(np[4:], ctr)
-	out = k.send.Seal(out, np[:], frame, out[n:])
-	noncePool.Put(np)
-	return out
+	out := binary.BigEndian.AppendUint32(dst, s.id)
+	if s.Has(Cap312) {
+		out = append(out, byte(ctr>>pathShift), byte(ctr>>16), byte(ctr>>8), byte(ctr))
+	} else {
+		out = binary.BigEndian.AppendUint64(out, ctr)
+	}
+	// AAD = the cleartext header, so id+counter are authenticated: what a short one
+	// leaves out, by the nonce.
+	return k.send.Seal(out, nonceFor(ctr), frame, out[n:]), ctr
 }
 
 // Open authenticates and decrypts a wire data packet into its inner frame.
@@ -452,38 +525,46 @@ func (s *Session) OpenPacket(wire []byte) ([]byte, Packet, error) { return s.ope
 func (s *Session) OpenPacketIn(wire []byte) ([]byte, Packet, error) { return s.open(wire, true) }
 
 func (s *Session) open(wire []byte, in bool) ([]byte, Packet, error) {
-	if len(wire) < 12+tagSize {
+	head := s.HeaderSize()
+	if len(wire) < head+tagSize {
 		return nil, Packet{}, ErrShort
 	}
 	if id := binary.BigEndian.Uint32(wire[0:4]); id != s.id {
 		return nil, Packet{}, ErrWrongSession
 	}
-	ctr := binary.BigEndian.Uint64(wire[4:12])
-	pk := ParseCounter(ctr)
-	ph := 0
-	if pk.Upgraded {
-		ph = 1
-	}
-	k := s.phase[ph].Load()
-	if k == nil || pk.Path >= MaxPaths {
+	path, ph := Path(wire), wire[4]>>7
+	if path >= MaxPaths {
 		return nil, Packet{}, ErrAuth
 	}
+	s.mu.Lock()
+	k, w := s.phase[ph].Load(), s.windows[ph][path]
+	var next uint64
+	if w != nil && w.init {
+		next = w.last + 1
+	}
+	s.mu.Unlock()
+	if k == nil {
+		return nil, Packet{}, ErrAuth
+	}
+	var ctr uint64
+	if head == ShortHeader {
+		ctr = uint64(wire[4])<<pathShift | nearest(next, uint64(wire[5])<<16|uint64(wire[6])<<8|uint64(wire[7]))
+	} else {
+		ctr = binary.BigEndian.Uint64(wire[4:12])
+	}
+	pk := ParseCounter(ctr)
 	var to []byte
 	if in {
-		to = wire[12:12]
+		to = wire[head:head]
 	}
-	np := noncePool.Get().(*[nonceSize]byte)
-	binary.BigEndian.PutUint64(np[4:], ctr)
-	pt, err := k.recv.Open(to, np[:], wire[12:], wire[0:12])
-	noncePool.Put(np)
+	pt, err := k.recv.Open(to, nonceFor(ctr), wire[head:], wire[:head])
 	if err != nil {
 		return nil, Packet{}, ErrAuth
 	}
 	s.mu.Lock()
-	w := s.windows[ph][pk.Path]
-	if w == nil {
+	if w = s.windows[ph][path]; w == nil {
 		w = new(replayWindow)
-		s.windows[ph][pk.Path] = w
+		s.windows[ph][path] = w
 	}
 	v := w.admit(pk.Number)
 	s.mu.Unlock()
@@ -713,6 +794,10 @@ type Responder struct {
 
 	min, max uint8 // the versions spoken
 	caps     Caps
+
+	// Here, set before use, says whether a session made under the key at a place is there: for
+	// flows that come back (PathJoin.Back). nil: it is.
+	Here func(key int, sid uint32) bool
 
 	mu   sync.Mutex
 	seen map[[pubSize]byte]int64 // ephC -> unix ts, for handshake replay rejection
@@ -973,8 +1058,6 @@ const (
 	replayDuplicate
 	replayTooOld
 )
-
-func (w *replayWindow) check(ctr uint64) bool { return w.admit(ctr) == replayAccepted }
 
 func (w *replayWindow) admit(ctr uint64) replayVerdict {
 	v := w.verdict(ctr)

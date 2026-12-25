@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/deadline"
 )
 
 // multiWire is several wires to one server used as one: each is a path of the
@@ -26,6 +27,7 @@ import (
 // queue, when a second is set.
 type multiWire struct {
 	paths [crypto.MaxPaths]atomic.Pointer[pathWire] // by path; [0] is the wire the handshake was made on
+	looks atomic.Pointer[[]*lookFlow]               // the same, if all of them are flows that end and come back
 
 	fanned atomic.Bool // more than one wire: reads come from in
 	direct sync.Mutex  // held across a read of the one wire, while there is one
@@ -35,9 +37,10 @@ type multiWire struct {
 	closed chan struct{} // closed by Close
 	once   sync.Once
 
-	mu       sync.Mutex
-	deadline time.Time
-	all      []*pathWire // every wire not yet closed, those exchanged away and still read among them
+	deadline deadline.Deadline // of a read of in
+
+	mu  sync.Mutex
+	all []*pathWire // every wire not yet closed, those exchanged away and still read among them
 }
 
 // pathWire is one wire of a multiWire.
@@ -63,6 +66,7 @@ func newMultiWire(first wireConn, more []wireConn) *multiWire {
 	pw := &pathWire{w: first}
 	m.paths[0].Store(pw)
 	m.all = append(m.all, pw)
+	m.noteLooks()
 	for i, w := range more {
 		m.set(uint8(i+1), w)
 	}
@@ -85,12 +89,38 @@ func (m *multiWire) set(path uint8, w wireConn) bool {
 	m.all = append(m.all, pw)
 	m.mu.Unlock()
 	old := m.paths[path].Swap(pw)
+	m.noteLooks()
 	m.fan()
 	go m.read(path, pw)
 	if old != nil {
 		time.AfterFunc(retiredFor, func() { m.drop(old) })
 	}
 	return true
+}
+
+func (m *multiWire) noteLooks() {
+	var all []*lookFlow
+	for i := range m.paths {
+		if pw := m.paths[i].Load(); pw != nil {
+			f, ok := pw.w.(*lookFlow)
+			if !ok {
+				all = nil
+				break
+			}
+			all = append(all, f)
+		}
+	}
+	m.looks.Store(&all)
+}
+
+// over reports whether the flow of a path has ended (lookFlow).
+func (m *multiWire) over(path uint8) bool {
+	pw := m.paths[path].Load()
+	if pw == nil {
+		return false
+	}
+	f, ok := pw.w.(*lookFlow)
+	return ok && f.over()
 }
 
 // drop closes one wire and forgets it.
@@ -178,31 +208,17 @@ func (m *multiWire) Read(p []byte) (int, error) {
 		}
 		m.direct.Unlock()
 	}
-	m.mu.Lock()
-	deadline := m.deadline
-	m.mu.Unlock()
-	var timeout <-chan time.Time
-	if !deadline.IsZero() {
-		d := time.Until(deadline)
-		if d <= 0 {
-			// Still take a datagram that is already waiting, as a socket would.
-			select {
-			case b := <-m.in:
-				return m.take(p, b), nil
-			default:
-				return 0, os.ErrDeadlineExceeded
-			}
-		}
-		t := time.NewTimer(d)
-		defer t.Stop()
-		timeout = t.C
+	select {
+	case b := <-m.in: // one that is waiting is taken though the deadline has passed
+		return m.take(p, b), nil
+	default:
 	}
 	select {
 	case b := <-m.in:
 		return m.take(p, b), nil
 	case err := <-m.failed:
 		return 0, err
-	case <-timeout:
+	case <-m.deadline.Passed():
 		return 0, os.ErrDeadlineExceeded
 	case <-m.closed:
 		return 0, net.ErrClosed
@@ -235,35 +251,8 @@ func (m *multiWire) Write(p []byte) (int, error) {
 	return m.pathWireFor(p).w.Write(p)
 }
 
-// WriteBatch groups consecutive packets for the same path wire and hands each
-// run to batchWire.WriteBatch (sendmmsg on Linux).
-func (m *multiWire) WriteBatch(pkts [][]byte) error {
-	for i := 0; i < len(pkts); {
-		pw := m.pathWireFor(pkts[i])
-		j := i + 1
-		for j < len(pkts) && m.pathWireFor(pkts[j]) == pw {
-			j++
-		}
-		if bw, ok := pw.w.(batchWire); ok && j-i > 1 {
-			if err := bw.WriteBatch(pkts[i:j]); err != nil {
-				return err
-			}
-		} else {
-			for k := i; k < j; k++ {
-				if _, err := pw.w.Write(pkts[k]); err != nil {
-					return err
-				}
-			}
-		}
-		i = j
-	}
-	return nil
-}
-
 func (m *multiWire) SetReadDeadline(t time.Time) error {
-	m.mu.Lock()
-	m.deadline = t
-	m.mu.Unlock()
+	m.deadline.Set(t)
 	if !m.fanned.Load() {
 		// One wire, read as itself: the deadline is its own. (If it has just
 		// fanned out, fan clears what this sets a moment later or has done.)

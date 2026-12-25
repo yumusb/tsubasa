@@ -8,7 +8,7 @@
 #
 # tsubasa_tun_enable (bool):	Set to "YES" to run it.		Default: "NO"
 # tsubasa_tun_flags (str):	Its flags.
-#				Default: "-mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs"
+#				Default: "-mode server -tun-addr 10.9.0.1/24 -gateway -fec -streams -multi"
 # tsubasa_tun_env_file (str):	A file setting TSUBASA_PASSWORD=..., readable
 #				by root alone.	Default: "%%PREFIX%%/etc/tsubasa/tun.env"
 #
@@ -23,7 +23,7 @@ rcvar=tsubasa_tun_enable
 load_rc_config $name
 
 : ${tsubasa_tun_enable:="NO"}
-: ${tsubasa_tun_flags:="-mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs"}
+: ${tsubasa_tun_flags:="-mode server -tun-addr 10.9.0.1/24 -gateway -fec -streams -multi"}
 : ${tsubasa_tun_env_file:="%%PREFIX%%/etc/tsubasa/tun.env"}
 
 pidfile="/var/run/${name}.pid"

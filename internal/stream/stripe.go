@@ -5,6 +5,8 @@ package stream
 import (
 	"math"
 	"math/bits"
+	mrand "math/rand/v2"
+	"slices"
 	"sort"
 	"time"
 
@@ -14,64 +16,33 @@ import (
 
 // Stripes: how what is lost gets to the far end.
 //
-// Nothing is sent a second time. The packets that carry something are
-// gathered, as they go out, into stripes of 64 to 256 packets,
-// and a stripe is whole at the far end once it holds any of its symbols to
-// the count of its packets: the packets themselves, or repair symbols, random
-// linear combinations of them (internal/fec), each as good as any other. A
-// lost packet is not asked for by name; the stripe is short of symbols, and
-// the sender makes more.
+// Nothing is sent a second time. The packets that carry something are gathered, as they go
+// out, into stripes of 64 to 256, and a stripe is whole at the far end once it holds as many
+// symbols of it as it has packets: the packets themselves, or repairs, random linear
+// combinations of them (internal/fec), each as good as any other. A packet sent again is lost
+// as often as it was the first time, and the stream, read in order, waits for the unluckiest:
+// 43 Mbit/s of a path of 100 that lost three in ten. A repair is lost as often, but is not one
+// packet's: a stripe short of twenty symbols is sent thirty.
 //
-// Sending a lost packet again fails as often as sending it did. On a path
-// losing three packets in ten, of the thousands a round trip holds some are
-// lost five and six times over, each time a round trip and more; the stream
-// is read in order, so the far end waits behind the unluckiest of them with
-// megabytes it cannot hand up, its window fills, and the sender stops: 43
-// Mbit/s read of a path of 100, and 23 at four in ten. A repair is lost as
-// often, but it is not one packet's: a stripe short of twenty symbols is sent
-// thirty, and is whole unless more than ten of those are lost -- three times
-// in a hundred -- where twenty packets sent again leave six still missing.
+// One rule supplies a stripe: it is sent repairs, as many as the loss measured then takes,
+// whenever those on their way no longer make it likely to be whole.
 //
-// One rule supplies a stripe: it is sent repairs whenever those on their way
-// no longer make it likely to be whole.
+//   - When it closes, ahead of any loss (Config.TailRepair). With the sender falling silent, or
+//     sending less than the path carries, to the chance sure: they cost it nothing it had to
+//     send, and a loss would cost a round trip. With more to send than that, to the chance bulk:
+//     each goes in place of data, and the stripes that fall short are found out soon.
+//   - When packets of it are found lost and the repairs on their way have become unlikely
+//     (doubt) to cover them: to the chance sure.
+//   - When a probe timeout finds nothing coming back: a few, to the oldest.
 //
-//   - When it closes, ahead of any loss (Config.TailRepair): as many as the
-//     path's loss will take of its packets, by the measured share. With the
-//     sender falling silent, or sending less than the path carries, to the
-//     chance sure that they suffice: the repairs cost it nothing it had to
-//     send, and what a loss would cost is a round trip of waiting at the far
-//     end. With more to send than the path carries, to the chance bulk: each
-//     repair goes in place of data, and the stripes that fall short are found
-//     out within the round trip.
-//   - When packets of it are found lost and the repairs on their way have
-//     become unlikely (doubt) to cover what is known missing: to the chance
-//     sure, for what is known missing.
-//   - When a probe timeout finds nothing coming back: the few that make
-//     sure of one packet, to the oldest.
+// A stripe closes when the next packet number falls outside its span, when the sender has
+// stopped for stripeQuiet, and when it needs repairs. Its packets are coded as two halves
+// each, so that a repair and its header fit a packet however full those were, or whole.
 //
-// How many repairs that is, is decided as each goes, by the loss measured
-// then. A stripe closes when the next packet number falls outside its span,
-// when the sender has stopped for stripeQuiet -- with nothing to send, or
-// held by its window -- and when it needs repairs.
-//
-// Each packet is coded as two halves, so that a repair symbol and its header
-// fit in a packet however full the packets it covers were: a lost packet
-// takes two repairs, which together are its size.
-//
-// The receiver counts the packets that arrived and no others, repairs
-// included: what it counts was delivered by the path, which is what the rate
-// control and the loss estimate go by. Its reports say that count, and what
-// it holds of each stripe (tally.go). That a stripe is whole -- every packet
-// of it arrived or rebuilt -- every report says until the sender's watermark
-// has passed the stripe: what is whole, not what has become so. With
-// nothing else to send they may still all be lost: a stripe the sender has
-// not heard to be whole, with nothing on its way, is sent one more repair,
-// and a repair for a stripe that is whole is answered with a report.
-//
-// The sender keeps a stripe's packets until it is whole, and the receiver
-// the packets that arrived until their stripe is: every packet carries the
-// number of the first packet of the oldest stripe not yet whole (the
-// watermark), below which the receiver need keep nothing.
+// The receiver counts what arrived, repairs included, and reports that and what it holds of
+// each stripe (tally.go), until the sender's watermark, the first packet of the oldest stripe
+// not yet whole, has passed it. Below that neither end keeps anything. A stripe not heard to
+// be whole, with nothing on its way, is sent one more repair, which draws a report.
 
 const (
 	// A stripe is as many packets as go in a round trip, stripeMin at least
@@ -100,20 +71,27 @@ const (
 	// before its response begins. (Made sure only, on a path losing a
 	// fifth, one request in fifty was lost with its repairs, and waited
 	// 350 ms and more for a probe timeout: half of the responses that took
-	// a second trip.)
+	// a second trip.) So is a message of a few packets beside a download, and what
+	// there is at the end of all there is to send, once the rest has gone (certainty).
 	small   = 512
 	certain = 0.999
-	maxLoss = 0.8 // the share of packets lost that repairs are sized for, at most
+	// wholeFrom is the loss above which stripes are coded whole. The room their packets leave
+	// for that is a sixtieth of them.
+	wholeFrom = 0.005
+	maxLoss   = 0.8 // the share of packets lost that repairs are sized for, at most
 	// repairHeader is the most a repair takes besides its symbol: frame
 	// type, first packet, span, count, seed, length.
 	repairHeader = 1 + 10 + 2 + 2 + 4 + 3
 	reportRepeat = 3  // reports that go, by themselves if need be, when a stripe becomes whole
 	reportMost   = 16 // and the most that go for anything a report says
-	// markDelay: a sender with every stripe whole and nothing sent since to
-	// say so sends a ping after this long, for the watermark in it: the far
-	// end keeps the last packets of a burst until it hears they are done
-	// with, which on a connection that then falls idle would be never.
+	// A client with every stripe whole and nothing sent since to say so sends a
+	// ping after markDelay or twice that, for the watermark in it: a server keeps
+	// the last packets of an upload until it hears they are done with, which on a
+	// connection that then falls idle would be never. Not for fewer than
+	// markLeast. And what a client keeps of a server's is one stripe at the most,
+	// of one connection: that waits for what comes next.
 	markDelay   = time.Second
+	markLeast   = 32
 	maxRecvSpan = 1 << 18 // packet numbers above the watermark a receiver keeps track of
 	maxRecvSets = 1 << 12 // stripes it holds repairs of at once
 )
@@ -128,41 +106,60 @@ const (
 // half as much again and reads 5 Mbit/s less.
 var bulk = 0.5
 
-// lossShare is the share of packets lost lately, whatever lost them: over all
-// of them until there have been lossSpan, then over about the last lossSpan.
+// lossShare is the share of packets lost lately, whatever lost them, by which repairs are
+// sized: over all of them until there have been lossSpan, then over about the last lossSpan.
+// The mean of what has been seen is the estimate while that is little, for a first response of
+// fifty packets says what a path loses, and one that moved a 512th of the way with each did not.
 //
-// Repairs are sized by it. It began at nothing and moved a 512th of the way
-// with each packet, so a connection on a path losing a tenth believed in 1 %
-// after a first response of fifty packets and in 4 % after five: those
-// responses went with too few repairs and waited a round trip for more --
-// 570 to 620 ms for 64 kB on a 220 ms path where a protected response takes
-// 275. The mean of what has been seen is the estimate while that is little:
-// after the first response it is the path's loss as fifty packets show it.
-//
-// And it follows a path that changes. A share over 512 packets takes 512
-// packets to forget: after a start that ran over a limiter, three packets in
-// four lost for a second, the repairs of the next half second were still
-// sized for that, on a path that by then lost one in ten -- at 9 Mbit/s,
-// half a megabyte sent in place of data. So the last 64 packets are counted
-// by themselves, and when the long share makes as many lost as theirs, or a
-// count further from it, less likely than cc.LossAlarm, the path has changed:
-// the long share starts again from theirs, and once more 64 packets on, when
-// all 64 are of the path as it has become.
-//
-// The question is asked after every packet. Asked whether the last 64 were
-// three standard errors from the long share -- of a count that is far from
-// normal at a few per cent: on a path losing 2 % that is five lost, which
-// chance gives one window in a hundred -- it was answered yes several times
-// a second at 100 Mbit/s, and the share sized repairs at under 0.4 % a tenth
-// of the time and over 6 % another tenth. At one window in two thousand it
-// takes seven lost there; a path that begins to lose a fifth after losing
-// nothing is seen at its third loss, and one that stops, after 64 packets.
+// And it follows a path that changes, which such a share by itself takes 512 packets to do: the
+// last 64 are counted by themselves, and when the long share makes as many lost as theirs, or
+// a count further from it, less likely than cc.LossAlarm, it starts again from theirs, and once
+// more 64 packets on, when all 64 are of the path as it has become. The question is asked after
+// every packet, so the chance has to be small: at three standard errors it was answered yes
+// several times a second on a path losing 2 %. At one window in two thousand a path that begins
+// to lose a fifth after losing nothing is seen at its third loss.
 type lossShare struct {
 	share  float64
 	seen   int    // packets it rests on, up to lossSpan
 	recent uint64 // the last 64 packets, a bit set for each lost
 	filled int    // how many of those bits are of packets, up to 64
 	settle int    // packets until the share starts again from the last 64, after a change was seen
+	uneven uneven
+}
+
+// uneven is how much the share lost of one run of 64 packets differs from that of the
+// next, beyond what chance makes of it. Paths lose in spells: of one losing a sixth a page
+// may meet with twice that, or nothing, and repairs for a sixth left every second page a
+// round trip short. It is taken of what the path itself loses (cc.View.OwnLost).
+type uneven struct {
+	n, lost float64 // of the run under way
+	runs    float64
+	mean, v float64
+}
+
+const unevenRuns = 64 // that it is taken over
+
+func (u *uneven) fates(n, lost float64) {
+	for n > 0 {
+		part := min((lossRecent-u.n)/n, 1)
+		u.n, u.lost, n, lost = u.n+n*part, u.lost+lost*part, n*(1-part), lost*(1-part)
+		if part == 1 && u.n < lossRecent {
+			return
+		}
+		u.runs = min(u.runs+1, unevenRuns)
+		x, a := u.lost/lossRecent-u.mean, 1/u.runs
+		u.mean += a * x
+		u.v = (1 - a) * (u.v + a*x*x)
+		u.n, u.lost = 0, 0
+	}
+}
+
+// by is one standard deviation of it.
+func (u *uneven) by() float64 {
+	if u.runs < 4 {
+		return 0
+	}
+	return math.Sqrt(max(u.v-u.mean*(1-u.mean)/lossRecent, 0))
 }
 
 const (
@@ -240,10 +237,17 @@ func (l *lossShare) remember(loss float64) {
 // ones. Behind more data a stripe that falls short is supplied again within
 // the round trip, and the margin on every one of them is bytes that go in
 // place of data.
-func (l *lossShare) sized(margin bool) float64 {
+//
+// What is made certain (surely) has more: twice what the loss of one run of packets
+// differs by from the next's (uneven). A round trip more is what somebody would wait, and
+// these are bytes.
+func (l *lossShare) sized(margin, surely bool) float64 {
 	p := l.share
 	if margin && l.seen > 0 && p > 0 && p < 1 {
 		p += math.Sqrt(p * (1 - p) / float64(l.seen))
+	}
+	if surely {
+		p += 2 * l.uneven.by()
 	}
 	return min(p, maxLoss)
 }
@@ -258,12 +262,12 @@ func (l *lossShare) sized(margin bool) float64 {
 // sized those for a path that loses nothing: on one losing 60 % each went
 // alone, the first five were all lost one time in thirteen, and the peer
 // stood at the end of its first window until a probe timeout said so.
-func (c *Conn) sizing() *lossShare {
-	if a := &c.arr; c.loss.seen == 0 && a.passed > 0 {
+func (c *Conn) sizing(l *lane) *lossShare {
+	if a := &c.arr; l.loss.seen == 0 && a.passed > 0 {
 		c.back = lossShare{share: float64(a.gone) / float64(a.passed), seen: int(min(a.passed, lossSpan))}
 		return &c.back
 	}
-	return &c.loss
+	return &l.loss
 }
 
 // ---- the sender ----
@@ -271,6 +275,7 @@ func (c *Conn) sizing() *lossShare {
 // stripe is the sender's record of one. The connection's goroutine owns it.
 type stripe struct {
 	first   uint64        // its first packet's number
+	on      *lane         // the path its packets go on, one behind another
 	span    uint64        // its last packet's number, less that
 	k       int           // how many packets it has
 	members []*sentPacket // its packets, in order: a packet's place here is its index
@@ -308,7 +313,16 @@ type stripe struct {
 	queued bool // in the connection's queue of stripes to supply
 	tail   bool // supplied when the sender stopped: its repairs are not held to the window
 
-	burstRate float64 // the rate of the short burst it went in, if it did: its repairs go as fast
+	brief   bool      // holds datagrams (brief.go), and the rest is for those
+	began   time.Time // when its first packet, its sop, went
+	longest int       // its longest packet
+	uncut   bool      // its packets are coded whole, not in halves: a repair has room for the longest
+	rideBy  time.Time // until then its repairs go in a download's packets, if there is one
+	crowded bool      // the path has no room to make certain of it
+	sooner  bool      // holds data of a stream let go before one that had sent more lately (Conn.fill)
+	beside  bool      // and nothing of the download's (Conn.waited). It is of one kind with those of datagrams, and may hold some: the far end takes two open stripes on a path, one of each kind
+
+	burst bool // of what follows a rest: its repairs go as fast as that does
 }
 
 // settled says nothing more is to be done for a stripe: all that has to
@@ -331,7 +345,16 @@ func (s *stripe) missing() int { return max(s.k-s.fly-s.got, 0) }
 // need is how many symbols a stripe is short of, if what is on its way of
 // its packets arrives: two for each packet missing, less the repairs there.
 func (s *stripe) need() int {
-	return 2*s.missing() - s.repGot
+	return s.cut()*s.missing() - s.repGot
+}
+
+// cut is how many symbols each of its packets is coded as, and so how many a
+// lost one takes to rebuild.
+func (s *stripe) cut() int {
+	if s.uncut {
+		return 1
+	}
+	return 2
 }
 
 // watermark is the number of the first packet of the oldest stripe still to
@@ -364,17 +387,24 @@ func (c *Conn) markTimer(now time.Time) {
 		return
 	}
 	c.markDue = time.Time{}
-	if c.live == 0 && c.peerMark <= c.lastMember {
-		c.pingDue = true
-	}
+	c.pingDue = c.pingDue || c.unmarked()
+}
+
+// unmarked says that the far end keeps packets that nothing more is to be done for, and
+// enough of them to be told.
+func (c *Conn) unmarked() bool {
+	return c.cfg.Client && c.live == 0 && c.lastMember >= c.peerMark+markLeast
 }
 
 // stripeFor is the stripe the packet about to be built, if it carries
 // anything, will be of, and its index there: the open stripe, or a new one.
-func (c *Conn) stripeFor(pn uint64, now time.Time) (*stripe, int) {
+func (c *Conn) stripeFor(pn uint64, brief bool, now time.Time) (*stripe, int) {
 	s := c.open
-	if s != nil && (pn-s.first >= maxStripeSpan || len(s.members) >= stripeMax) {
-		c.stripeClose(s, now, c.aheadConf())
+	if brief || c.beside {
+		s = c.openBrief
+	}
+	if s != nil && (pn-s.first >= maxStripeSpan || len(s.members) >= stripeMax || s.on != c.lane) {
+		c.openClose(s, now)
 		s = nil
 	}
 	if s == nil {
@@ -388,7 +418,7 @@ func (c *Conn) stripeFor(pn uint64, now time.Time) (*stripe, int) {
 // none, and datagrams need not arrive.
 func member(frames []sentFrame) (is, must bool) {
 	for _, f := range frames {
-		if f.typ != fPing {
+		if f.typ != fPing && f.typ != fRepair {
 			is = true
 			must = must || f.typ != fDatagram
 		}
@@ -398,14 +428,23 @@ func member(frames []sentFrame) (is, must bool) {
 
 // stripeAdd puts a packet just built, b from own on, in the stripe stripeFor
 // gave for it, opening one if there was none.
-func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, own int, must bool) {
+func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, own int, must, brief bool) {
 	if s == nil {
-		s = &stripe{first: p.pn}
+		s = &stripe{first: p.pn, on: c.lane, brief: brief, began: p.at}
 		c.stripes = append(c.stripes, s)
-		c.open = s
+		if brief {
+			c.briefs = append(c.briefs, s)
+		}
+		if brief || c.beside {
+			c.openBrief = s
+		} else {
+			c.open = s
+		}
 		c.live++
 	}
 	c.lastMember = p.pn
+	s.sooner = s.sooner || c.sooner
+	s.brief, s.beside = s.brief || brief, s.beside || c.beside
 	p.st, p.b, p.own, p.must = s, b, own, must
 	s.members = append(s.members, p)
 	s.k = len(s.members)
@@ -415,8 +454,22 @@ func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, own int, must bool)
 	if must {
 		s.must++
 	}
-	if c.burstLeft > 0 {
-		s.burstRate = c.burstRate
+	s.burst = s.burst || c.haste.on && !c.haste.over
+	if brief {
+		c.briefDue = c.briefEnd(s, p.at)
+		c.briefOut += p.size + c.cfg.Overhead
+		return
+	}
+	if s.beside {
+		// It closes when the sender has no more of it, and is open for an eighth of a
+		// round trip at most: with more to go, what is lost does not wait for the last.
+		due := s.began.Add(c.pv.SRTT / 8)
+		if quiet := p.at.Add(stripeQuiet); quiet.Before(due) {
+			due = quiet
+		}
+		if !s.brief || due.Before(c.briefDue) {
+			c.briefDue = due
+		}
 	}
 	c.quietDue, c.quietDone = time.Time{}, false // the sender is not silent
 }
@@ -431,18 +484,90 @@ func (c *Conn) stripeSize() int {
 // the next packet's number falls outside its span, so that its repairs
 // follow its last packet.
 func (c *Conn) stripeFull(now time.Time) {
-	if s := c.open; s != nil && (len(s.members) >= c.stripeSize() || c.pn+1-s.first >= maxStripeSpan) {
-		c.stripeClose(s, now, c.aheadConf())
+	for _, s := range [...]*stripe{c.open, c.openBrief} {
+		if s == nil {
+			continue
+		}
+		most := c.stripeSize()
+		if s.brief {
+			most = stripeMax
+		}
+		if len(s.members) >= most || c.pn+1-s.first >= maxStripeSpan {
+			c.openClose(s, now)
+		}
+	}
+}
+
+// openClose closes an open stripe, and has it supplied as one of its kind is.
+func (c *Conn) openClose(s *stripe, now time.Time) {
+	switch {
+	case s.brief:
+		c.briefClose(now)
+	case s.beside:
+		if s.size <= len(s.members)*c.cfg.MaxPacket()/4 {
+			s.rideBy = now.Add(briefSpan)
+		}
+		s.tail = true
+		c.stripeClose(s, now, s.sure())
+	default:
+		c.stripeClose(s, now, c.aheadConf(s))
 	}
 }
 
 // aheadConf is the chance to which a stripe closing now is supplied ahead of
-// loss: sure when the sender has less to send than the path carries.
-func (c *Conn) aheadConf() float64 {
-	if c.limited {
+// loss: sure when the sender has less to send than the path carries, and when
+// it holds what somebody waits for by itself (sooner): a download has the next
+// stripe to go on with while what is lost of this one is asked for, and a page
+// has not.
+func (c *Conn) aheadConf(s *stripe) float64 {
+	if c.limited || s.sooner {
 		return sure
 	}
 	return bulk
+}
+
+// whole says whether packets are to leave room for the header of a repair that is as long as
+// they are, so that their stripes can be coded whole. Coded in halves a repair is half a
+// packet: twice as many packets and equations for the same bytes. On one processor a
+// download went a fifth faster whole at 5 % lost, and two fifths at 20 %. But where a path
+// lets nothing so long through, halves of what it lost still get there: whole is for a path
+// that is known to pass it; and the room is not given away where next to nothing is lost.
+func (c *Conn) whole(l *lane) bool {
+	return l.loss.share > wholeFrom && l.pv.Drops == 0 && l.pv.Passes >= c.cfg.MaxPacket()*15/16 && c.reads312()
+}
+
+// longest notes how long a packet may be now: less while the tunnel has something to say
+// behind it, and the most of the last second or two is what a repair may be.
+func (c *Conn) longest(mp int, now time.Time) {
+	if now.Sub(c.mostAt) > time.Second {
+		c.most1, c.most2, c.mostAt = 0, c.most1, now
+	}
+	c.most1 = max(c.most1, mp)
+}
+
+// fits says whether a repair of a stripe coded whole can go, and may get there, by any
+// path: with two probe timeouts in a row, for all that is known nothing so long does.
+func (c *Conn) fits(s *stripe) bool {
+	n := c.headLen + repairHead(s.first, c.shorts) + s.longest
+	for _, l := range c.lanes {
+		if l.here && l.pv.Drops != 0 && n+c.cfg.Overhead >= l.pv.Drops {
+			return false
+		}
+	}
+	return n <= max(c.most1, c.most2) && c.ptoCount < 2
+}
+
+// halve has a stripe that was coded whole coded in halves from here on: the path takes
+// packets as long as its repairs no longer. Those the far end has it lets go of when the
+// first of the others comes.
+func (c *Conn) halve(s *stripe) {
+	if s.block != nil && s.block.Copied() {
+		for i, p := range s.members {
+			p.b, p.own = s.block.Source(i), 0
+		}
+	}
+	s.uncut, s.block, s.ready, s.repGot = false, nil, nil, 0
+	s.reps, s.repFly = nil, 0
 }
 
 // stripeClose closes a stripe and, with conf above zero, supplies it ahead
@@ -452,10 +577,22 @@ func (c *Conn) stripeClose(s *stripe, now time.Time, conf float64) {
 		return
 	}
 	s.closed = true
+	if !s.brief {
+		for _, p := range s.members {
+			s.longest = max(s.longest, len(p.b)-p.own)
+		}
+		if !s.beside { // else in halves: the far end takes no change of that for them (halve)
+			s.uncut = s.longest > c.cfg.MaxPacket()/2 && c.whole(s.on) && c.fits(s)
+			c.lastWhole = s.uncut
+		}
+	}
 	c.stripesClosed++
 	c.stripePackets += uint64(len(s.members))
-	if c.open == s {
-		c.open = nil
+	if s.on.open == s {
+		s.on.open = nil
+	}
+	if c.openBrief == s {
+		c.openBrief, c.briefDue = nil, time.Time{}
 	}
 	if conf > 0 {
 		c.stripeAhead(s, conf)
@@ -487,18 +624,31 @@ func (c *Conn) stripeAim(s *stripe, conf float64, ahead bool) {
 	c.stripeQueue(s)
 }
 
-// stripeQueue puts a stripe among those to supply, which are kept oldest
-// first: the far end waits behind the oldest.
+// stripeQueue puts a stripe among those to supply. Those of datagrams come first,
+// then those that hold what somebody waits for, and in each kind the oldest: the far
+// end waits behind that.
 func (c *Conn) stripeQueue(s *stripe) {
 	if s.queued || s.done {
 		return
 	}
 	s.queued = true
-	i := sort.Search(len(c.supply), func(i int) bool { return c.supply[i].first > s.first })
+	i := sort.Search(len(c.supply), func(i int) bool {
+		o := c.supply[i]
+		if o.brief != s.brief {
+			return s.brief
+		}
+		if o.waited() != s.waited() {
+			return s.waited()
+		}
+		return o.first > s.first
+	})
 	c.supply = append(c.supply, nil)
 	copy(c.supply[i+1:], c.supply[i:])
 	c.supply[i] = s
 }
+
+// waited says that somebody waits for what a stripe holds, by itself.
+func (s *stripe) waited() bool { return s.brief || s.sooner || s.size <= small }
 
 // stripeWants says whether a stripe is to be sent a repair now: by the loss
 // as it is measured now, never more on their way than four to each of its
@@ -506,6 +656,13 @@ func (c *Conn) stripeQueue(s *stripe) {
 func (c *Conn) stripeWants(s *stripe) bool {
 	if s.done {
 		return false
+	}
+	if s.brief && s.uncut && s.longest+2*repairHeader > c.cfg.MaxPacket() {
+		c.giveUp(s) // packets have become smaller since: no repair of it fits one
+		return false
+	}
+	if !s.brief && s.uncut && !c.fits(s) {
+		c.halve(s)
 	}
 	if c.stripeGrants(s, s.poke, s.repFly) {
 		return true
@@ -520,22 +677,31 @@ func (c *Conn) stripeGrants(s *stripe, poke, fly int) bool {
 	if poke > 0 {
 		return true
 	}
-	if s.aim > 0 && fly < 4*len(s.members)+8 {
+	if s.aim > 0 && fly < 2*s.cut()*len(s.members)+8 {
 		srcs := 0
 		if s.ahead {
 			srcs = s.fly
 		}
-		p := c.sizing().sized(s.tail || s.size <= small)
-		if s.aim < sure && c.pv.LossKnown {
+		p := c.sizing(s.on).sized(s.tail || s.size <= small, s.aim >= certain)
+		if s.burst && s.aim >= certain {
+			// All of a burst may meet with one spell: it is made certain for the worst
+			// that any lately did.
+			p = min(max(p, s.on.haste.worst()), maxLoss)
+		}
+		if s.aim < sure && s.on.pv.LossKnown {
 			// As likely as not, the repairs the path's loss will make
 			// necessary: the loss the path has whatever is sent, as the rate
 			// control tells it from what its own probing overflows. Sized by
 			// all that is lost, a path that loses nothing of itself got a
 			// repair or two behind every stripe for the packets its queue
 			// drops once in each cycle of probing, 1.3 % of the rate.
-			p = min(p, c.pv.LossBelow)
+			p = min(p, s.on.pv.LossBelow)
 		}
-		if c.odds.covered(p, s.need(), srcs, fly) < s.aim {
+		if s.brief {
+			p = max(p, s.on.spells.share())
+			return c.odds.coveredSpells(p, max(p, min(c.lostAgain, maxLoss)), s.cut(), s.need(), srcs, fly) < s.aim
+		}
+		if c.odds.coveredCut(p, s.cut(), s.need(), srcs, fly) < s.aim {
 			return true
 		}
 	}
@@ -577,8 +743,8 @@ func (c *Conn) stripeReview(s *stripe, now time.Time) {
 	}
 	if s.settled() {
 		c.stripeDone(s)
-		if c.live == 0 && c.peerMark <= c.lastMember {
-			c.markDue = now.Add(markDelay)
+		if c.unmarked() {
+			c.markDue = now.Add(markDelay + mrand.N(markDelay))
 		}
 		return
 	}
@@ -600,14 +766,14 @@ func (c *Conn) stripeReview(s *stripe, now time.Time) {
 		}
 		return
 	}
-	if conf := s.sure(); s.aim < conf && c.odds.covered(c.sizing().sized(false), need, 0, s.repFly) < 1-conf {
+	if conf := s.sure(); s.aim < conf && c.odds.covered(c.sizing(s.on).sized(false, false), need, 0, s.repFly) < 1-conf {
 		c.stripeAim(s, conf, false)
 	}
 }
 
 // sure is the chance to which a stripe is supplied when it is made sure of.
 func (s *stripe) sure() float64 {
-	if s.size <= small {
+	if (s.brief || s.beside || s.size <= small || s.sooner && len(s.members) <= atOnce) && !s.crowded {
 		return certain
 	}
 	return sure
@@ -633,22 +799,27 @@ func (c *Conn) stripeDone(s *stripe) {
 func (c *Conn) stripeFree(s *stripe) {
 	for _, p := range s.members {
 		if p.b != nil {
-			c.freed = append(c.freed, p.b)
+			c.out.freed = append(c.out.freed, p.b)
 			p.b = nil
 		}
 	}
 }
 
-// stripeOwing is the oldest stripe to be sent a repair now, if any.
-func (c *Conn) stripeOwing() *stripe {
-	for len(c.supply) > 0 {
-		s := c.supply[0]
+// stripeOwing is the first stripe in line to be sent a repair now, if any: with a path,
+// of those whose packets went by it, or by one that is gone.
+func (c *Conn) stripeOwing(l *lane) *stripe {
+	for i := 0; i < len(c.supply); {
+		s := c.supply[i]
+		if l != nil && s.on != l && s.on.here {
+			i++
+			continue
+		}
 		if c.stripeWants(s) {
 			return s
 		}
 		s.queued = false
-		c.supply[0] = nil
-		c.supply = c.supply[1:]
+		c.behindTail = c.behindTail || s.tail
+		c.supply = slices.Delete(c.supply, i, i+1)
 		c.touch(s) // supplied: it may have nothing more to wait for
 	}
 	return nil
@@ -674,9 +845,12 @@ func (c *Conn) stripeProbe(now time.Time) *stripe {
 		if !s.closed {
 			c.stripeClose(s, now, 0)
 		}
+		if s.uncut && !s.brief && !c.fits(s) {
+			c.halve(s)
+		}
 		if s.poke == 0 {
-			s.poke = 4
-			for p := c.sizing().sized(true); s.poke < 16 && c.odds.covered(p, 2, 0, s.poke) < s.sure(); {
+			s.poke = 2 * s.cut()
+			for p := c.sizing(s.on).sized(true, s.sure() >= certain); s.poke < 16 && c.odds.covered(p, s.cut(), 0, s.poke) < s.sure(); {
 				s.poke++
 			}
 		}
@@ -686,12 +860,16 @@ func (c *Conn) stripeProbe(now time.Time) *stripe {
 	return nil
 }
 
-// stripeRepair makes the next repair of a stripe.
-func (c *Conn) stripeRepair(s *stripe) (seed uint32, sym []byte) {
+// stripeRepair makes the next repair of a stripe, the nth.
+func (c *Conn) stripeRepair(s *stripe) (nth int, sym []byte) {
 	if s.block == nil {
 		src := make([][]byte, 0, 2*len(s.members))
 		for _, p := range s.members {
 			b := p.b[p.own:]
+			if s.uncut {
+				src = append(src, b)
+				continue
+			}
 			h := (len(b) + 1) / 2
 			src = append(src, b[:h], b[h:])
 		}
@@ -704,10 +882,10 @@ func (c *Conn) stripeRepair(s *stripe) (seed uint32, sym []byte) {
 	if len(s.ready) == 0 {
 		s.ready = s.block.Repairs(s.nextR, c.stripeDue(s))
 	}
-	seed, sym = s.ready[0].Seed, s.ready[0].Coded
+	nth, sym = s.nextR, s.ready[0].Coded
 	s.ready = s.ready[1:]
 	s.nextR++
-	return seed, sym
+	return nth, sym
 }
 
 // quiet notes that the sender has stopped: it has nothing more to send for
@@ -738,6 +916,10 @@ func (c *Conn) quiet(now time.Time, held bool) {
 // losing a tenth, the last one or two lost cost a response its third round
 // trip, one time in five.
 func (c *Conn) quietTimer(now time.Time) {
+	c.each(func() { c.quietLane(now) })
+}
+
+func (c *Conn) quietLane(now time.Time) {
 	if c.quietDue.IsZero() || now.Before(c.quietDue) {
 		return
 	}
@@ -746,20 +928,43 @@ func (c *Conn) quietTimer(now time.Time) {
 	if open != nil {
 		c.stripeClose(open, now, 0)
 	}
+	if !c.quietHeld {
+		c.haste.end(&c.pv)
+	}
 	if c.quietHeld {
 		if open != nil {
-			c.stripeAhead(open, c.aheadConf())
+			c.stripeAhead(open, c.aheadConf(open))
 			open.tail = true
 		}
 		return
 	}
+	c.certify = true
 	for _, s := range c.stripes {
-		if !s.done && s.closed {
+		if !s.done && s.closed && s.on == c.lane {
 			c.stripeAhead(s, s.sure())
 			s.tail = true
 			c.touch(s)
 		}
 	}
+}
+
+// certainty has the stripes that were made sure of at the end of what there was to send
+// made certain, once all of that has gone and still nothing follows: the repairs go in
+// place of nothing, and for want of one a response in fifty came a round trip late. (Made
+// certain one by one, the oldest's last repairs, needed one time in thirty, went before
+// those that the latest was not whole without.)
+func (c *Conn) certainty() (any bool) {
+	if !c.certify {
+		return false
+	}
+	c.certify = false
+	for _, s := range c.stripes {
+		if s.tail && !s.done && !s.crowded {
+			c.stripeAhead(s, certain)
+			any = true
+		}
+	}
+	return any
 }
 
 // ---- how many repairs ----
@@ -773,6 +978,11 @@ type odds struct{ reps, srcs []float64 }
 // packets, each of which leaves it two symbols shorter if it is lost. Each is
 // lost with chance p.
 func (o *odds) covered(p float64, need, srcs, reps int) float64 {
+	return o.coveredCut(p, 2, need, srcs, reps)
+}
+
+// coveredCut is covered where each packet is cut symbols.
+func (o *odds) coveredCut(p float64, cut, need, srcs, reps int) float64 {
 	if need <= 0 && srcs == 0 {
 		return 1
 	}
@@ -808,10 +1018,10 @@ func (o *odds) covered(p float64, need, srcs, reps int) float64 {
 	chance := 0.0
 	o.srcs = cc.BinomRow(o.srcs, srcs, p)
 	for y, py := range o.srcs { // y of the packets on their way lost
-		if need+2*y > reps {
+		if need+cut*y > reps {
 			break // more than the repairs can make up
 		}
-		chance += py * at(need+2*y)
+		chance += py * at(need+cut*y)
 	}
 	return chance
 }
@@ -900,10 +1110,14 @@ func (r *recvStore) slot(pn uint64) *recvSlot {
 // all, and how far it spans, the repairs say: until one has come they are
 // not known (k is 0).
 type recvSet struct {
+	brief       bool
+	uncut       bool // its packets are coded whole
 	first, span uint64
 	k, e        int
-	got         int  // packets of it that arrived
-	whole       bool // every packet of it is here: arrived or rebuilt
+	got         int   // packets of it that arrived
+	next        int   // the index after the highest of them
+	path        uint8 // which they came by
+	whole       bool  // every packet of it is here: arrived or rebuilt
 	repairs     []recvRepair
 }
 
@@ -928,32 +1142,53 @@ func (c *Conn) recvAdvance(w uint64) {
 
 // setsBelow forgets the stripes that are whole for having no packet
 // missing: a stripe's packets are all numbered below the first of the
-// stripe after it, so once every number below that is here, it is whole,
-// and the report says so by its next alone.
+// stripe after it on the same path, so once every number below that is here,
+// it is whole, and the report says so by its next alone.
 func (c *Conn) setsBelow(next uint64) {
-	for len(c.sets) > 1 && c.sets[1].first <= next {
-		c.sets[0] = nil
-		c.sets = c.sets[1:]
+	var after [2]uint32 // the paths by which a later stripe of the kind has begun by next, a bit each
+	n := sort.Search(len(c.sets), func(i int) bool { return c.sets[i].first > next })
+	w := n
+	for i := n - 1; i >= 0; i-- {
+		s := c.sets[i]
+		k := 0
+		if s.brief {
+			k = 1
+		}
+		if s.next == 0 || after[k]&(1<<s.path) == 0 {
+			w--
+			c.sets[w] = s
+		} else {
+			c.setFree(s, next-1)
+		}
+		if s.next > 0 {
+			after[k] |= 1 << s.path
+		}
 	}
+	clear(c.sets[:w])
+	c.sets = c.sets[w:]
 }
 
-// setFits says whether a packet or repair of the stripe beginning at first
-// can be taken: one that cannot is dropped, unacknowledged, so that the
+// setFits says whether a packet of the stripe beginning at first, or a
+// repair of it, can be taken, last being the packet's number or the
+// stripe's last: one that cannot is dropped, unacknowledged, so that the
 // sender does not count on it.
-func (c *Conn) setFits(first uint64) bool {
+func (c *Conn) setFits(first, last uint64) bool {
+	if last >= c.store.base+maxRecvSpan {
+		return false
+	}
 	if _, ok := c.findSet(first); ok {
 		return true
 	}
-	return len(c.sets) < maxRecvSets
+	return len(c.sets) < maxRecvSets || first < c.sets[0].first
 }
 
 // setOf is the set of the stripe beginning at first, begun if need be.
-func (c *Conn) setOf(first uint64) *recvSet {
+func (c *Conn) setOf(first uint64, brief bool) *recvSet {
 	i, ok := c.findSet(first)
 	if !ok {
 		c.sets = append(c.sets, nil)
 		copy(c.sets[i+1:], c.sets[i:])
-		c.sets[i] = &recvSet{first: first}
+		c.sets[i] = &recvSet{first: first, brief: brief}
 	}
 	return c.sets[i]
 }
@@ -978,21 +1213,28 @@ func (c *Conn) onRepair(f *frame, now time.Time) {
 	if first != 0 && first < c.store.base {
 		c.repairsLate++ // below the watermark: its stripe was whole long since
 	}
-	if k < 1 || k > stripeMax || span >= maxStripeSpan || uint64(k) > span+1 || len(f.data) == 0 || first < c.store.base || first == 0 {
+	if k < 1 || k > stripeMax || span >= maxStripeSpan || uint64(k) > span+1 || len(f.data) == 0 || first < c.store.base || first == 0 || !c.setFits(first, first+span) {
 		return
 	}
 	// A stripe begun below next was heard of when its first packet came: if
 	// nothing is known of it now, it was whole and forgotten (setsBelow).
-	if _, ok := c.findSet(first); (!ok && first < c.recvNext()) || (ok && c.setOf(first).whole) {
+	if _, ok := c.findSet(first); (!ok && first < c.recvNext()) || (ok && c.setOf(first, f.brief).whole) {
 		c.repairsLate++
-		c.reportWhole(first) // the sender does not know: tell it again
+		if f.brief {
+			c.news = true // more of them come: it is told in its own time
+		} else {
+			c.reportWhole(first) // the sender does not know: tell it again
+		}
 		return
 	}
-	set := c.setOf(first)
-	if set.k == 0 {
-		set.span, set.k, set.e = span, k, len(f.data)
+	set := c.setOf(first, f.brief)
+	if set.uncut && !f.uncut && !f.brief {
+		set.k, set.repairs = 0, nil // the sender codes it in halves from here on (halve)
 	}
-	if set.span != span || set.k != k || len(f.data) != set.e || len(set.repairs) >= 2*k+8 {
+	if set.k == 0 {
+		set.span, set.k, set.e, set.uncut = span, k, len(f.data), f.uncut
+	}
+	if set.span != span || set.k != k || len(f.data) != set.e || set.uncut != f.uncut || len(set.repairs) >= 2*k+8 {
 		return
 	}
 	set.repairs = append(set.repairs, recvRepair{f.seed, append([]byte(nil), f.data...)})
@@ -1034,7 +1276,11 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 	if set.k == 0 || set.whole {
 		return // no repair of it has come, or none is needed
 	}
-	if missing := set.k - set.got; missing > 0 && len(set.repairs) < 2*missing {
+	cut := 2
+	if set.uncut {
+		cut = 1
+	}
+	if missing := set.k - set.got; missing > 0 && len(set.repairs) < cut*missing {
 		return // wait for more
 	}
 	have, missing := c.gather(set)
@@ -1046,12 +1292,14 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 		c.setWhole(set)
 		return
 	}
-	if len(set.repairs) < 2*missing {
+	if len(set.repairs) < cut*missing {
 		return // wait for more
 	}
-	halves := make([][]byte, 2*set.k)
+	halves := make([][]byte, cut*set.k)
 	for i, b := range have {
-		if b != nil {
+		if b != nil && set.uncut {
+			halves[i] = b
+		} else if b != nil {
 			h := (len(b) + 1) / 2
 			halves[2*i], halves[2*i+1] = b[:h], b[h:]
 		}
@@ -1066,26 +1314,39 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 	}
 	var rebuilt [][]byte
 	for i, b := range have {
-		if b == nil {
+		if b == nil && set.uncut {
+			rebuilt = append(rebuilt, append([]byte(nil), got[i]...))
+		} else if b == nil {
 			rebuilt = append(rebuilt, append(append([]byte(nil), got[2*i]...), got[2*i+1]...))
 		}
 	}
-	c.repairsOver += uint64(len(set.repairs) - 2*missing)
+	c.repairsOver += uint64(len(set.repairs) - cut*missing)
 	c.setWhole(set)
 	for _, b := range rebuilt {
 		c.onRebuilt(b, now)
 	}
 }
 
-// setWhole lets go of a set that is whole and reports it.
-func (c *Conn) setWhole(set *recvSet) {
-	for pn := set.first; pn <= set.first+set.span; pn++ {
+// setFree lets go of the packets that are kept of a stripe, none of which is numbered above
+// last: nothing is to be rebuilt with them.
+func (c *Conn) setFree(set *recvSet, last uint64) {
+	for pn := set.first; pn <= min(last, set.first+maxStripeSpan); pn++ {
 		if sl := c.store.slot(pn); sl != nil && sl.first == set.first {
 			c.store.free(sl, &c.spare)
 		}
 	}
+}
+
+// setWhole lets go of a set that is whole and reports it.
+func (c *Conn) setWhole(set *recvSet) {
+	c.setFree(set, set.first+set.span)
+	rebuilt := set.got < set.k
 	set.whole, set.repairs = true, nil
-	c.reportWhole(set.first)
+	if !set.brief {
+		c.reportWhole(set.first)
+	} else if rebuilt {
+		c.ackNow, c.news = true, true // once: others follow, and each says it again
+	}
 }
 
 // reportWhole has the next report go at once: a stripe is whole, or the
@@ -1112,6 +1373,9 @@ func (c *Conn) reportWhole(uint64) {
 // stood for the half second of a probe timeout, then for one, two and four:
 // of 200 such streams eight had not been opened after six seconds.
 func (c *Conn) reportsSent(now time.Time) {
+	if c.tellAll {
+		c.tellAll, c.toldAll = false, now
+	}
 	if c.news {
 		c.news = false
 		c.retell = max(c.retell, c.reportTimes())
@@ -1127,7 +1391,7 @@ func (c *Conn) reportsSent(now time.Time) {
 // surely as a stripe is supplied to: once on a path that loses nothing.
 // Said again is all the repair a report has.
 func (c *Conn) reportTimes() int {
-	p := c.sizing().sized(true)
+	p := c.sizing(c.lane).sized(true, false)
 	n := 1
 	for miss := p; miss > 1-sure && n < reportMost; n++ {
 		miss *= p

@@ -46,7 +46,7 @@ func TestPlainSessionCountsFromZero(t *testing.T) {
 			t.Fatalf("packet %d carries counter %#x", want, got)
 		}
 		_, pk, err := s.OpenPacket(wire)
-		if err != nil || pk != (Packet{Number: want}) {
+		if err != nil || pk != (Packet{Number: want, Counter: want}) {
 			t.Fatalf("packet %d opened as %+v, %v", want, pk, err)
 		}
 	}
@@ -69,7 +69,7 @@ func TestPathsNumberAndReplayCheckSeparately(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the first packet of path 2, arriving after %d on path 1: %v", replayWindowSize+500, err)
 	}
-	if pk != (Packet{Path: 2, Number: 0}) || string(pt) != "slow path" {
+	if pk != ParseCounter(2<<pathShift) || string(pt) != "slow path" {
 		t.Fatalf("opened as %+v %q", pk, pt)
 	}
 	if _, _, err := s.OpenPacket(late); !errors.Is(err, ErrReplay) {
@@ -77,16 +77,75 @@ func TestPathsNumberAndReplayCheckSeparately(t *testing.T) {
 	}
 }
 
+// Between two ends that both announce it a packet's header has the last three bytes of its
+// number, and the receiver finds the rest from what came before: after a run of millions
+// lost, for what comes late, past every size the number grows to, and on each path and
+// under either keys by itself.
+func TestShortHeadersLeaveOutWhatTheReceiverKnows(t *testing.T) {
+	const half = shortNumbers / 2
+	c, s := sessionPair(t, CapPQ|Cap312)
+	for _, end := range []*Session{c, s} {
+		if err := end.Upgrade(bytes.Repeat([]byte{1}, 32), []byte("the exchange")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	try := func(path uint8, initial bool, num uint64) error {
+		t.Helper()
+		ph, seal := 1, func(frame []byte) []byte { return c.SealPath(path, frame) }
+		if initial {
+			ph, seal = 0, c.SealInitial
+		}
+		c.sendNum[ph][path].Store(num)
+		wire := seal([]byte("x"))
+		if len(wire) != 1+ShortHeader+tagSize || Path(wire) != path {
+			t.Fatalf("a packet of one byte is %d on the wire, and says path %d for %d", len(wire), Path(wire), path)
+		}
+		pt, pk, err := s.OpenPacket(wire)
+		if err == nil && (string(pt) != "x" || pk != ParseCounter(uint64(ph)<<63|uint64(path)<<pathShift|num)) {
+			t.Fatalf("number %d opened as %+v", num, pk)
+		}
+		return err
+	}
+	for _, num := range []uint64{0, 1, 2, half + 2, half + 1, half + 500, 2*half + 502, 3 * half, 1<<32 - 1, 1 << 32, numberMask - 3, numberMask - 1, numberMask - 2} {
+		for _, path := range []uint8{0, 3} {
+			// Where the numbers go further than the header can say, the packets between
+			// have been, and one of each run arrived.
+			w := s.windows[1][path]
+			if w != nil && num > w.last+half+1 {
+				w.last = num - half - 1
+			}
+			if err := try(path, false, num); err != nil {
+				t.Fatalf("path %d, number %d: %v", path, num, err)
+			}
+			if err := try(path, false, num); !errors.Is(err, ErrReplay) {
+				t.Fatalf("path %d, number %d again: %v, want a replay", path, num, err)
+			}
+		}
+	}
+	if err := try(0, true, 7); err != nil {
+		t.Fatalf("under the first keys, whose numbers are their own: %v", err)
+	}
+	if err := try(5, false, half); err != nil {
+		t.Fatalf("a path's first packet to arrive, after %d were lost: %v", half, err)
+	}
+	if err := try(5, false, 2*half+half+2); !errors.Is(err, ErrAuth) {
+		t.Fatalf("a packet further on than the header can say: %v, want an authentication failure", err)
+	}
+}
+
 // The path is under the authentication: a packet moved to another path's
 // number space by rewriting the header does not open.
 func TestPathInTheHeaderIsAuthenticated(t *testing.T) {
+	for _, caps := range []Caps{0, Cap312} {
+		c, s := sessionPair(t, caps)
+		forged := c.SealPath(1, []byte("x"))
+		forged[4] = 3 // path 3
+		if _, _, err := s.OpenPacket(forged); !errors.Is(err, ErrAuth) {
+			t.Fatalf("a packet with its path rewritten: %v, want an authentication failure", err)
+		}
+	}
 	c, s := sessionPair(t, 0)
 	wire := c.SealPath(1, []byte("x"))
-	forged := append([]byte(nil), wire...)
-	forged[4] = 3 // path 3
-	if _, _, err := s.OpenPacket(forged); !errors.Is(err, ErrAuth) {
-		t.Fatalf("a packet with its path rewritten: %v, want an authentication failure", err)
-	}
 	// A path past the last, from a peer that holds the keys (a build that numbers
 	// more paths than this one): refused, not indexed.
 	ctr := uint64(MaxPaths) << pathShift

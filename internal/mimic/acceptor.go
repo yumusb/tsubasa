@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/due"
 )
 
 // An Acceptor is a Server's front, for datagrams as they arrive one at a time
@@ -57,6 +58,7 @@ type Offered struct {
 	Key     int
 	Held    [][]byte
 	Path    *crypto.PathJoin // an answered flight that opens a further path of a session: there is no session to adopt
+	Name    string           // the site the flight asks for: of one that is answered, or that is whole and not ours
 	Err     error            // why a flight is not ours, or the refusal an answer carries; for a log
 }
 
@@ -103,6 +105,7 @@ type Acceptor struct {
 	// client's handshake (its acknowledgements, its Finished), which a QUIC
 	// client sends and nothing here needs.
 	issued map[[connIDLen]byte]time.Time
+	old    due.Timer
 }
 
 // NewAcceptor makes the front of srv. now is the clock; nil is time.Now.
@@ -124,12 +127,20 @@ func (a *Acceptor) Offer(from netip.AddrPort, d []byte) Offered {
 			return Offered{Verdict: FlightRepeat} // a client of ours finishing its handshake: nothing to send
 		}
 	}
+	key := flightKey{from: from}
 	h, err := ParseInitialHeader(d)
 	if err != nil {
+		if IsEarly(d) { // behind a hello of ours: of a session that is not here, or nothing
+			key.n = uint8(copy(key.dcid[:], d[6:6+connIDLen]))
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if f := a.flights[key]; f != nil && f.answer != nil {
+				return Offered{Verdict: FlightRepeat}
+			}
+		}
 		return Offered{Verdict: FlightNotInitial}
 	}
-	key := flightKey{from: from, n: uint8(len(h.DCID))}
-	copy(key.dcid[:], h.DCID)
+	key.n = uint8(copy(key.dcid[:], h.DCID))
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -144,6 +155,7 @@ func (a *Acceptor) Offer(from netip.AddrPort, d []byte) Offered {
 		}
 		f = &flightState{born: now}
 		a.flights[key] = f
+		a.old.In(acceptorRemember, a.Sweep)
 	}
 	f.amp.receive(len(d))
 	switch {
@@ -178,11 +190,16 @@ func (a *Acceptor) Offer(from netip.AddrPort, d []byte) Offered {
 	switch {
 	case errors.Is(err, ErrIncomplete):
 		return Offered{Verdict: FlightWait}
-	case flight == nil:
+	}
+	name := ""
+	if hello, _, err := ReadClientInitial(f.datagrams); err == nil {
+		name = askedName(hello)
+	}
+	if flight == nil {
 		f.notOurs = true
 		held := f.datagrams
 		f.datagrams = nil
-		return Offered{Verdict: FlightNotOurs, Held: held, Err: err}
+		return Offered{Verdict: FlightNotOurs, Held: held, Name: name, Err: err}
 	}
 	f.datagrams = nil
 	if a.Refuse != nil && a.Refuse(k) {
@@ -190,15 +207,28 @@ func (a *Acceptor) Offer(from netip.AddrPort, d []byte) Offered {
 		return Offered{Verdict: FlightRefused, Key: k}
 	}
 	f.answer = flight
-	switch {
-	case path != nil:
-		a.issued[ConnID(a.srv.key(k), path.SID, path.Path)] = now
-	case sess != nil:
-		a.issued[ConnID(a.srv.key(k), sess.ID(), 0)] = now
+	if _, id, ok := longHeaderCIDs(flight[0]); ok && len(id) == connIDLen {
+		a.issued[[connIDLen]byte(id)] = now
 	}
 	out := f.within(flight)
 	f.sentAt = now
-	return Offered{Verdict: FlightAnswered, Out: out, Session: sess, Key: k, Path: path, Err: err}
+	return Offered{Verdict: FlightAnswered, Out: out, Session: sess, Key: k, Path: path, Name: name, Err: err}
+}
+
+// IsQUIC reports whether a datagram that begins with a long header's first bit
+// goes on as one: random bytes seldom do.
+func IsQUIC(d []byte) bool {
+	dcid, scid, ok := longHeaderCIDs(d)
+	return ok && len(dcid) <= 20 && len(scid) <= 20
+}
+
+// askedName is the site a ClientHello asks for.
+func askedName(hello []byte) string {
+	ch, _, err := ParseClientHello(hello)
+	if err != nil {
+		return ""
+	}
+	return ch.ServerName()
 }
 
 // within is as much of an answer, from its first datagram on, as the limit has
@@ -252,19 +282,28 @@ func (a *Acceptor) Flights() int {
 	return len(a.flights)
 }
 
-// Sweep forgets the flights past their time.
+// Sweep forgets the flights past their time. The Acceptor does it by itself,
+// when the first of them is.
 func (a *Acceptor) Sweep() {
 	now := a.now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	first := acceptorRemember // until the first of those left is
 	for k, f := range a.flights {
-		if now.Sub(f.born) > acceptorRemember {
+		if left := acceptorRemember - now.Sub(f.born); left > 0 {
+			first = min(first, left)
+		} else {
 			delete(a.flights, k)
 		}
 	}
 	for id, at := range a.issued {
-		if now.Sub(at) > acceptorRemember {
+		if left := acceptorRemember - now.Sub(at); left > 0 {
+			first = min(first, left)
+		} else {
 			delete(a.issued, id)
 		}
+	}
+	if len(a.flights)+len(a.issued) > 0 {
+		a.old.In(first, a.Sweep)
 	}
 }

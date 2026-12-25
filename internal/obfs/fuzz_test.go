@@ -21,5 +21,9 @@ func FuzzUnwrap(f *testing.F) {
 		if out, err := o.Unwrap(data); err == nil && out == nil {
 			t.Fatal("Unwrap returned nil,nil")
 		}
+		o.Short().PeekSID(data)
+		if out, err := o.Short().UnwrapIn(data); err == nil && len(out) < leastShort {
+			t.Fatalf("unwrapped to %d bytes, less than a header and a tag", len(out))
+		}
 	})
 }

@@ -4,37 +4,26 @@ package mimic
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"net"
 	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/internal/due"
 )
 
-// A flight this server does not answer is carried to the real site instead, by
-// a ProbeRelay: whoever sent it talks to the site, and the server does not say
-// what it is. The relay keeps to the limit RFC 9000 section 8.1 sets a server for
-// an address it has not validated: it sends a prober no more than three times
-// what the prober has sent. A QUIC server keeps to the same limit until it has
-// validated an address, so a relayed flow reads as a real server's would.
+// A flight this server does not answer is carried to the real site instead, by a ProbeRelay:
+// whoever sent it talks to the site. The relay keeps to the limit RFC 9000 section 8.1 sets a
+// server for an address it has not validated, three times what the prober has sent, as the
+// site's own server would. That bounds reflection and does not prevent it.
 //
-// The limit bounds reflection; it does not prevent it. A spoofed source still
-// receives three times what the spoofer sent, as it does from a QUIC server.
-//
-// The limit ends as a QUIC server's does, when the address is validated. The
-// relay has no keys of the site's and cannot tell that a Handshake packet was
-// processed; it uses the section's other ground: the prober sends a packet to a
-// connection ID that the site chose, of at least 64 bits. The site sent that ID
-// to the prober's address and nowhere else, so whoever uses it receives what is
-// sent there. Without this a relayed download never finishes (the prober sends
-// acknowledgements, a few dozen bytes for every two full datagrams), and a
-// prober that fetches a page learns that this is no ordinary server.
-//
-// The ground is as good as the site's connection IDs are unpredictable. An ID
-// the prober had itself used before the site sent it is not the site's choice
-// and validates nothing; a Version Negotiation packet, whose source ID is the
-// one the prober sent, is the common case of it.
+// The limit ends as a QUIC server's does, when the address is validated. The relay has no keys of
+// the site's, and uses the section's other ground: the prober sends a packet to a connection ID
+// that the site chose, of at least 64 bits, which the site sent to the prober's address and
+// nowhere else. Without this a relayed download never finishes, and a prober that fetches a page
+// learns that this is no ordinary server. An ID that the prober had itself used before the site
+// sent it validates nothing: a Version Negotiation packet's is the common case.
 
 // amplificationFactor is RFC 9000's three.
 const amplificationFactor = 3
@@ -131,6 +120,7 @@ type ProbeRelay struct {
 	flows  map[netip.AddrPort]*probeFlow
 	closed bool
 	stats  ProbeRelayStats
+	idle   due.Timer
 }
 
 // probeFlow is one prober's flow. Its fields other than client and conn are
@@ -387,6 +377,7 @@ func (r *ProbeRelay) flowLocked(from netip.AddrPort) (*probeFlow, error) {
 	}
 	f := &probeFlow{client: from, conn: conn, last: r.cfg.Now()}
 	r.flows[from] = f
+	r.idle.In(r.cfg.Idle, r.Sweep)
 	r.stats.Flows++
 	go r.read(f)
 	return f, nil
@@ -394,11 +385,16 @@ func (r *ProbeRelay) flowLocked(from netip.AddrPort) (*probeFlow, error) {
 
 // sweepLocked ends the flows that have been idle for too long.
 func (r *ProbeRelay) sweepLocked() {
-	now := r.cfg.Now()
+	now, first := r.cfg.Now(), r.cfg.Idle // until the first of those left has been
 	for addr, f := range r.flows {
-		if now.Sub(f.last) > r.cfg.Idle {
+		if left := r.cfg.Idle - now.Sub(f.last); left > 0 {
+			first = min(first, left)
+		} else {
 			r.endLocked(addr, f)
 		}
+	}
+	if len(r.flows) > 0 {
+		r.idle.In(first, r.Sweep)
 	}
 }
 
@@ -407,25 +403,12 @@ func (r *ProbeRelay) endLocked(addr netip.AddrPort, f *probeFlow) {
 	delete(r.flows, addr)
 }
 
-// Sweep ends the idle flows now.
+// Sweep ends the idle flows. The relay does it by itself, when the first has
+// been idle for long enough.
 func (r *ProbeRelay) Sweep() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.sweepLocked()
-}
-
-// Run sweeps the idle flows, every half of their idle time, until ctx is done.
-func (r *ProbeRelay) Run(ctx context.Context) {
-	t := time.NewTicker(r.cfg.Idle / 2)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			r.Sweep()
-		}
-	}
 }
 
 // Close ends every flow, and refuses what comes after.
@@ -433,6 +416,7 @@ func (r *ProbeRelay) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
+	r.idle.Stop()
 	for addr, f := range r.flows {
 		r.endLocked(addr, f)
 	}

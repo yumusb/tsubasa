@@ -36,6 +36,7 @@ type RepairMeta struct {
 	K    uint16 // number of source symbols in the generation
 	E    uint16 // coded symbol size (bytes)
 	Seed uint32 // coefficient seed
+	R    int    // which repair of the generation it is, that the seed is made from (RepairSeed); the encoder's to say
 	// Mixed says the coefficients come from genCoeffsMixed, not genCoeffs:
 	// not carried on the wire, so both ends must have agreed on it.
 	Mixed bool
@@ -97,8 +98,15 @@ func (e *Encoder) SetRetention(gens, maxBytes int, maxAge time.Duration) {
 }
 
 // Expire lets go of the kept generations past the age limit, even while nothing is
-// sealed to prompt it.
-func (e *Encoder) Expire() { e.trimKept() }
+// sealed to prompt it, and says when all of those left will be past it: zero when
+// none is left, or there is no limit.
+func (e *Encoder) Expire() time.Time {
+	e.trimKept()
+	if e.keepAge <= 0 || len(e.kept) == e.keptHead {
+		return time.Time{}
+	}
+	return e.kept[len(e.kept)-1].at.Add(e.keepAge + time.Millisecond)
+}
 
 // KeptBytes reports the source payload bytes held for kept generations.
 func (e *Encoder) KeptBytes() int { return e.keptBytes }
@@ -156,21 +164,14 @@ func (e *Encoder) Seal(n int) (metas []RepairMeta, coded [][]byte) {
 	return metas, coded
 }
 
-// MoreRepairs returns up to n fresh repair symbols for a sealed generation that is
-// still kept, continuing the repair index after those already produced so that no
-// seed repeats one the receiver may hold. It produces at most k+8 repairs in all
-// for a generation -- the most a decoder will take -- and nothing for a generation
-// no longer kept.
+// MoreRepairs returns n fresh repair symbols for a sealed generation that is still
+// kept, and nothing for one that is not. The repair index goes on from those already
+// produced, so that no seed repeats one the receiver may hold; how many there have been
+// says nothing of how many came.
 func (e *Encoder) MoreRepairs(gen uint32, n int) (metas []RepairMeta, coded [][]byte) {
 	e.trimKept()
 	sg := e.keptGen(gen)
 	if sg == nil {
-		return nil, nil
-	}
-	if room := len(sg.src) + 8 - sg.nextR; n > room {
-		n = room
-	}
-	if n <= 0 {
 		return nil, nil
 	}
 	metas, coded = encodeRepairs(sg.gen, sg.nextR, n, sg.src, sg.e, e.Mixed)
@@ -236,12 +237,12 @@ func symbolSize(src [][]byte) int {
 	return E
 }
 
-// repairSeed is the coefficient seed of repair r of a generation: a hash of
+// RepairSeed is the coefficient seed of repair r of a generation (a Block's is 0): a hash of
 // the two, distinct for distinct r within a generation but in no arithmetic
 // progression, whose members are far from independent over GF(2) -- what
-// genCoeffs needs of its seeds (see there). Seeds travel with the repairs, so
-// a decoder takes whatever seeds an encoder chose.
-func repairSeed(gen uint32, r int) uint32 {
+// genCoeffs needs of its seeds (see there). The seed travels with the repair, or r does: a
+// decoder is given the seed, and takes whatever an encoder chose.
+func RepairSeed(gen uint32, r int) uint32 {
 	z := uint64(gen)<<32 | uint64(uint32(r))
 	z = (z ^ z>>33) * 0xff51afd7ed558ccd
 	z = (z ^ z>>33) * 0xc4ceb9fe1a85ec53
@@ -276,7 +277,7 @@ func encodeRepairs(gen uint32, startR, n int, src [][]byte, E int, mixed bool) (
 		coeffs = make([]byte, k)
 	}
 	for i := 0; i < n; i++ {
-		seed := repairSeed(gen, startR+i)
+		seed := RepairSeed(gen, startR+i)
 		fillCoeffs(coeffs, seed, mixed)
 		c := buf[i*E : (i+1)*E : (i+1)*E]
 		for j, s := range src {
@@ -286,7 +287,7 @@ func encodeRepairs(gen uint32, startR, n int, src [][]byte, E int, mixed bool) (
 			c[1] ^= row[byte(len(s))]
 			addMul(c[symLenHdr:symLenHdr+len(s)], s, f)
 		}
-		metas[i] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}
+		metas[i] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, R: startR + i, Mixed: mixed}
 		coded[i] = c
 	}
 	return metas, coded
@@ -303,10 +304,10 @@ func encodeTogether(gen uint32, startR, n int, src [][]byte, E int, mixed bool) 
 	coded, coeffs := rows[:n:n], rows[n:]
 	buf := wideBuf(n * (stride + k)) // the symbols, then their coefficients
 	for i := range metas {
-		seed := repairSeed(gen, startR+i)
+		seed := RepairSeed(gen, startR+i)
 		coded[i], coeffs[i] = buf[i*stride:i*stride+E:(i+1)*stride], buf[n*stride+i*k:][:k]
 		fillCoeffs(coeffs[i], seed, mixed)
-		metas[i] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}
+		metas[i] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, R: startR + i, Mixed: mixed}
 	}
 	sumBy(coded, src, coeffs, stride, E-symLenHdr)
 	for j, s := range src {
@@ -625,11 +626,41 @@ func (d *Decoder) SetRetention(maxGens int, maxAge time.Duration) {
 }
 
 // Expire retires the generations past the age limit even while no new symbol
-// arrives to prompt it.
-func (d *Decoder) Expire() {
+// arrives to prompt it, and says when all of those left will be: zero when
+// none is left, or there is no limit.
+func (d *Decoder) Expire() time.Time {
 	now := d.now()
 	d.sweep(now)
 	d.retireOld(now)
+	if d.maxAge <= 0 || len(d.order) == 0 {
+		return time.Time{}
+	}
+	at := now
+	if gs := d.gens[d.order[len(d.order)-1]]; gs != nil {
+		at = gs.opened
+	}
+	return at.Add(d.maxAge + time.Millisecond)
+}
+
+// Begun is when the first symbol came of generation g, or, of g none having come,
+// of the next that has one.
+func (d *Decoder) Begun(g uint32) (time.Time, bool) {
+	for n := 0; d.seen && g <= d.newest && n < 4*d.maxGens; g, n = g+1, n+1 {
+		if gs := d.gens[g]; gs != nil {
+			return gs.opened, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// Short reports whether generation g cannot be decoded yet, no symbol of it
+// having come included.
+func (d *Decoder) Short(g uint32) bool {
+	if gs := d.gens[g]; gs != nil {
+		return !gs.solved
+	}
+	_, gone := d.retired[g]
+	return !gone
 }
 
 // Newest reports the highest generation id seen, and whether any has been.

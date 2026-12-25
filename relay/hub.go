@@ -38,6 +38,7 @@ type tunHub struct {
 type hubRoute struct {
 	owner   any
 	deliver func([]byte)
+	since   time.Time // when owner came by it
 }
 
 func newTunHub(dev tunDevice) *tunHub {
@@ -46,7 +47,11 @@ func newTunHub(dev tunDevice) *tunHub {
 
 func (h *tunHub) register(ip netip.Addr, owner any, deliver func([]byte)) {
 	h.mu.Lock()
-	h.byIP[ip] = hubRoute{owner: owner, deliver: deliver}
+	r := hubRoute{owner: owner, deliver: deliver, since: time.Now()}
+	if had := h.byIP[ip]; had.owner == owner {
+		r.since = had.since
+	}
+	h.byIP[ip] = r
 	h.mu.Unlock()
 }
 
@@ -75,19 +80,22 @@ type holder interface {
 // reclaim gives ip to owner, which sends from it, where the session that has
 // it -- one that sent from it later -- was asked whether it is there and did
 // not answer; one not yet asked is asked. One that answers keeps the
-// address: silence says nothing of a session that owed no answer.
-func (h *tunHub) reclaim(ip netip.Addr, owner any, deliver func([]byte)) {
+// address: silence says nothing of a session that owed no answer. It says
+// whether that one has had it for so long that owner's client did not leave
+// the address to it: there are two.
+func (h *tunHub) reclaim(ip netip.Addr, owner any, deliver func([]byte)) (two bool) {
 	h.mu.RLock()
-	has := h.byIP[ip].owner
+	has := h.byIP[ip]
 	h.mu.RUnlock()
-	if has == owner {
-		return
+	if has.owner == owner {
+		return false
 	}
-	if o, ok := has.(holder); ok && !o.gone() {
+	if o, ok := has.owner.(holder); ok && !o.gone() {
 		o.doubt()
-		return
+		return time.Since(has.since) > crowdAfter
 	}
 	h.register(ip, owner, deliver)
+	return false
 }
 
 // fromClient takes a packet a client sent. One for an inner address another
@@ -125,15 +133,12 @@ func (h *tunHub) writeToDevice(pkt []byte) error {
 // run reads reply packets from the device and routes each to the session that
 // owns its inner destination IP, until ctx is cancelled.
 func (h *tunHub) run(ctx context.Context) error {
+	defer untilDone(ctx, h.dev)()
 	buf := make([]byte, maxDatagram)
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-		_ = h.dev.SetReadDeadline(time.Now().Add(time.Second))
+	for ctx.Err() == nil {
 		n, err := h.dev.Read(buf)
 		if err != nil {
-			if isTimeout(err) {
+			if woken(h.dev, err) == errUpTimeout {
 				continue
 			}
 			if ctx.Err() != nil {
@@ -153,6 +158,7 @@ func (h *tunHub) run(ctx context.Context) error {
 		}
 		r.deliver(append([]byte(nil), buf[:n]...))
 	}
+	return nil
 }
 
 // hasAddr reports whether list already holds ip.

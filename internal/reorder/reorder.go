@@ -1,36 +1,20 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-// Package reorder is a receive-side resequencing buffer for the tunnel's inner
-// datagram stream.
+// Package reorder puts the tunnel's inner datagrams back in the order they were sent in. A path
+// that spreads packets over several links hands them over out of order, and a TCP inside the
+// tunnel takes that for loss and slows down.
 //
-// tsubasa carries the application's own transport (often TCP) end-to-end over an
-// unreliable UDP wire. When the path reorders wire datagrams — common on long
-// international routes that spread packets across several links — the inner
-// TCP sees out-of-order segments, emits duplicate ACKs, and the sender triggers
-// spurious fast-retransmits that collapse its congestion window. (QUIC-based
-// transports tolerate reordering natively; an IP/TCP-carrying tunnel must
-// resequence.)
+// Buffer does as a processor's reorder buffer does with instructions: every sequence number from
+// the head on has a slot in a ring, a packet takes the slot of its number whenever it arrives,
+// and packets leave from the head alone, in order, the moment the head's slot is filled. Only
+// the head is ever waited for: a hold after the first packet behind it arrived it is given up
+// (Deadline), and the head moves on to the next packet that is there. For a packet too far ahead
+// for the ring the head gives way until it fits.
 //
-// Buffer restores send order using a per-link sequence number stamped on each
-// inner DATA/FRAG frame, as a processor's reorder buffer restores program
-// order: every sequence number from the head on has a slot in a ring, a packet
-// takes the slot of its number whenever it arrives, and packets leave from the
-// head alone, in order, the moment the head's slot is filled. An arrival in
-// order passes straight through. Only the head is ever waited for, so there is
-// one time to keep: when the packet at the head, missing, is given up
-// (Deadline) -- a hold after the first packet behind it arrived -- and the
-// head then moves on to the next packet that is there. A packet too far ahead
-// for the ring has the head give way until it fits.
-//
-// Sequence numbers are 32-bit and compared modulo 2^32, so a long-lived session
-// that wraps is handled. Buffer is not goroutine-safe.
+// Sequence numbers are 32-bit and compared modulo 2^32. Buffer is not goroutine-safe.
 package reorder
 
 import "time"
-
-// seqLess reports whether a is strictly before b in modulo-2^32 order (the half
-// of the space "behind" b). Mirrors TCP/QUIC sequence comparison.
-func seqLess(a, b uint32) bool { return int32(a-b) < 0 }
 
 type slot struct {
 	payload []byte

@@ -12,6 +12,8 @@ Wants=network-online.target
 Type=exec
 EnvironmentFile=/etc/tsubasa/tun.env
 ExecStart=/usr/local/bin/tsubasa-tun $TSUBASA_FLAGS
+# reload: a server reads its -peers file again, and the clients still in it go on.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 # Graceful: on SIGTERM tsubasa removes the TUN device and (in -gateway mode)
@@ -21,7 +23,7 @@ TimeoutStopSec=20s
 LimitNOFILE=1048576
 
 # --- capabilities: TUN ioctls + ip/iptables/route management, and a port below
-# 1024 to listen on (443, for the QUIC look) ---
+# 1024 to listen on (443, for a client with the QUIC look) ---
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 DeviceAllow=/dev/net/tun rw

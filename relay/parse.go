@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/AFK-in-RL/tsubasa/sizing"
 )
@@ -35,6 +36,22 @@ func ParseConnWindow(s string) (uint64, error) {
 		return 0, fmt.Errorf("%q: 256K at the least", s)
 	}
 	return v << shift, nil
+}
+
+// ParseHop parses how long a session is kept (Config.Hop): "" is as the look has
+// it, 0 for good.
+func ParseHop(s string) (time.Duration, error) {
+	if s = strings.TrimSpace(s); s == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("%q: want a duration, as 15m, or 0 for never", s)
+	}
+	if d == 0 {
+		return -1, nil
+	}
+	return d, nil
 }
 
 // ParseWindowIPTotal parses "lo-hi" expressed as IPv4 total length (the unit

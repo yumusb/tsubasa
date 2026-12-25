@@ -6,8 +6,8 @@ an `/etc/tsubasa/*.env` file (so the PSK never sits in the unit or in `ps`).
 ## Install
 
 ```sh
-# 1. binaries
-sudo install -m755 dist/linux-amd64/tsubasa-server /usr/local/bin/   # or -middle / -tun
+# 1. binaries, from a release's archive (deploy/build-linux.sh leaves its own in dist/amd64/)
+sudo install -m755 tsubasa-server /usr/local/bin/   # or -middle / -tun
 # 2. config dir + env file (chmod 600 — it holds the PSK)
 sudo install -d -m755 /etc/tsubasa
 sudo install -m600 deploy/systemd/server.env.example /etc/tsubasa/server.env
@@ -22,15 +22,17 @@ journalctl -u tsubasa-server -f
 ```
 
 Same pattern for `tsubasa-middle` (uses `middle.env`) and `tsubasa-tun` (`tun.env`).
+A unit is not replaced with the program: when upgrading, install both.
 
 ### Config file instead of a flag string
 
 `tsubasa-server`/`middle`/`tun` also accept `-config <file>` (TOML/INI; keys are
 the flag names — see `deploy/server.toml.example`, and `deploy/exit.toml.example`
 for a `tsubasa-tun` that serves yamabiko clients). CLI flags override the file.
-To use it, set `TSUBASA_FLAGS=-config /etc/tsubasa/server.toml` in the env file
-(keep `TSUBASA_PASSWORD` in the env file, or put `password =` in the TOML).
-`yamabiko` is config-first (`-config`, default `/etc/tsubasa/yamabiko.toml`).
+To use it, set `TSUBASA_FLAGS=-config /etc/tsubasa/server.toml` in the env file.
+Keep `TSUBASA_PASSWORD` in the env file: `server` and `middle` run here as a user
+of their own, who cannot read a TOML that is root's alone. (yamabiko's unit is in
+its own repository.)
 
 ## The "ops triad"
 
@@ -44,10 +46,9 @@ To use it, set `TSUBASA_FLAGS=-config /etc/tsubasa/server.toml` in the env file
    sessions drain, the TUN device is removed, and `-gateway` reverts
    `ip_forward`/NAT/routes. `TimeoutStopSec` gives the revert room to finish.
    `Restart=on-failure` brings it back if it ever crashes.
-   - **Config hot-reload (`SIGHUP`)** is *not* wired yet — it depends on the
-     config-file decision (env-file flags vs a `-config` file). Until then,
-     `systemctl restart` is the reload path (a sub-second blip; sessions
-     re-handshake automatically).
+   - `systemctl reload tsubasa-tun` has it read its `-peers` file again: clients
+     are added and removed, and the others' sessions go on. For any other setting
+     restart it (a sub-second blip; sessions re-handshake automatically).
 
 3. **Logs / metrics.** tsubasa logs to stderr, which systemd routes to the
    journal — so **log rotation is journald's job** (cap it in
@@ -56,8 +57,8 @@ To use it, set `TSUBASA_FLAGS=-config /etc/tsubasa/server.toml` in the env file
    `-metrics 127.0.0.1:9300`, and `yamabiko` reads `metrics = "..."` from its
    TOML. It serves a human JSON snapshot at `/`, Prometheus text at `/metrics`,
    and `/healthz` for liveness. (Metrics are client-side — RTT, bottleneck bw,
-   loss/residual, window, per-hop chain; the relays don't terminate flows so
-   they have nothing to report.)
+   loss/residual, window, per-hop chain. What a `tsubasa-tun` server carries for
+   each client it says on `-control`: `GET /v1/users`, `GET /v1/flows`.)
 
 ## Notes
 

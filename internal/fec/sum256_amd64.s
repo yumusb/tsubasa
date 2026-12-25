@@ -12,7 +12,9 @@
 // with the others masked out.
 //
 // AX is the table: of matrices, or of the products of nibbles. The sources'
-// addresses are at SI, their coefficients, four bytes to each, at R9.
+// addresses are at SI, their coefficients, four bytes to each, at R9. The
+// packets of a stripe lie anywhere, and another core had many of them last:
+// each source is fetched while the one eight before it is added.
 
 DATA last<>+0(SB)/8, $0
 DATA last<>+8(SB)/8, $0
@@ -50,6 +52,9 @@ sum2GFNI_4:
 	MOVQ R9, R15
 	MOVQ R10, BX
 sum2GFNI_4s:
+	MOVQ 64(R14), CX
+	PREFETCHT0 63(CX)(R8*1)
+	PREFETCHT0 127(CX)(R8*1)
 	MOVQ (R14), CX
 	ADDQ R8, CX
 	ADDQ $8, R14
@@ -109,6 +114,8 @@ sum2GFNI_1:
 	MOVQ R9, R15
 	MOVQ R10, BX
 sum2GFNI_1s:
+	MOVQ 64(R14), CX
+	PREFETCHT0 31(CX)(R8*1)
 	MOVQ (R14), CX
 	ADDQ R8, CX
 	ADDQ $8, R14
@@ -141,6 +148,8 @@ sum2GFNI_1end:
 	MOVQ R9, R15
 	MOVQ R10, BX
 sum2GFNI_t:
+	MOVQ 64(R14), CX
+	PREFETCHT0 31(CX)(R8*1)
 	MOVQ (R14), CX
 	ADDQ R8, CX
 	ADDQ $8, R14
@@ -196,6 +205,8 @@ sum4GFNI_2:
 	MOVQ R9, R15
 	MOVQ R10, BX
 sum4GFNI_2s:
+	MOVQ 64(R14), CX
+	PREFETCHT0 63(CX)(R8*1)
 	MOVQ (R14), CX
 	ADDQ R8, CX
 	ADDQ $8, R14
@@ -259,6 +270,8 @@ sum4GFNI_1:
 	MOVQ R9, R15
 	MOVQ R10, BX
 sum4GFNI_1s:
+	MOVQ 64(R14), CX
+	PREFETCHT0 31(CX)(R8*1)
 	MOVQ (R14), CX
 	ADDQ R8, CX
 	ADDQ $8, R14
@@ -305,6 +318,8 @@ sum4GFNI_1end:
 	MOVQ R9, R15
 	MOVQ R10, BX
 sum4GFNI_t:
+	MOVQ 64(R14), CX
+	PREFETCHT0 31(CX)(R8*1)
 	MOVQ (R14), CX
 	ADDQ R8, CX
 	ADDQ $8, R14
@@ -371,6 +386,8 @@ sum2AVX2_2:
 	MOVQ R9, R15
 	MOVQ R10, BX
 sum2AVX2_2s:
+	MOVQ 64(R14), CX
+	PREFETCHT0 63(CX)(R8*1)
 	MOVQ (R14), CX
 	ADDQ R8, CX
 	ADDQ $8, R14
@@ -430,6 +447,8 @@ sum2AVX2_1:
 	MOVQ R9, R15
 	MOVQ R10, BX
 sum2AVX2_1s:
+	MOVQ 64(R14), CX
+	PREFETCHT0 31(CX)(R8*1)
 	MOVQ (R14), CX
 	ADDQ R8, CX
 	ADDQ $8, R14
@@ -473,6 +492,8 @@ sum2AVX2_1end:
 	MOVQ R9, R15
 	MOVQ R10, BX
 sum2AVX2_t:
+	MOVQ 64(R14), CX
+	PREFETCHT0 31(CX)(R8*1)
 	MOVQ (R14), CX
 	ADDQ R8, CX
 	ADDQ $8, R14
@@ -542,6 +563,8 @@ sum4AVX2_2:
 	MOVQ R9, R15
 	MOVQ R10, BX
 sum4AVX2_2s:
+	MOVQ 64(R14), CX
+	PREFETCHT0 63(CX)(R8*1)
 	MOVQ (R14), CX
 	ADDQ R8, CX
 	ADDQ $8, R14
@@ -635,6 +658,8 @@ sum4AVX2_1:
 	MOVQ R9, R15
 	MOVQ R10, BX
 sum4AVX2_1s:
+	MOVQ 64(R14), CX
+	PREFETCHT0 31(CX)(R8*1)
 	MOVQ (R14), CX
 	ADDQ R8, CX
 	ADDQ $8, R14
@@ -700,6 +725,8 @@ sum4AVX2_1end:
 	MOVQ R9, R15
 	MOVQ R10, BX
 sum4AVX2_t:
+	MOVQ 64(R14), CX
+	PREFETCHT0 31(CX)(R8*1)
 	MOVQ (R14), CX
 	ADDQ R8, CX
 	ADDQ $8, R14

@@ -5,12 +5,13 @@ package relay
 import (
 	"bytes"
 	"errors"
-	"net"
 	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
 )
 
 // Users is what a server program's local control acts on: every server of
@@ -19,22 +20,13 @@ import (
 // the shared key, when there is one, is the client "".
 type Users struct {
 	mu      sync.Mutex
-	servers []peerServer
-}
-
-// peerServer is a server that tells its clients by their keys.
-type peerServer interface {
-	ring() *keyring
-	config() Config
-	closeRemoved() int                                      // closes what the keys removed had open; the sessions closed
-	liveBytes(sk *serverKey) (in, out uint64, sessions int) // of its open sessions under sk
-	flowsOf(add func(FlowStat))
+	servers []*Server
 }
 
 // NewUsers is a control for the servers made with it in Config.Users.
 func NewUsers() *Users { return &Users{} }
 
-func (u *Users) add(s peerServer) {
+func (u *Users) add(s *Server) {
 	u.mu.Lock()
 	u.servers = append(u.servers, s)
 	u.mu.Unlock()
@@ -80,17 +72,17 @@ func (u *Users) Reload(peers []Peer) (Reloaded, error) {
 	if len(u.servers) == 0 {
 		return res, errors.New("relay: no server to reload")
 	}
-	cfg := u.servers[0].config()
+	cfg := u.servers[0].cfg
 	cfg.Peers = peers
-	if err := cfg.validatePeers(); err != nil {
-		return res, err
-	}
 	if len(cfg.PSK) == 0 && len(peers) == 0 {
 		return res, errors.New("relay: no shared password and no clients: nobody would be served")
 	}
+	if err := cfg.validatePeers(); err != nil {
+		return res, err
+	}
 	added, removed := map[string][]*serverKey{}, map[string][]*serverKey{}
 	for _, s := range u.servers {
-		a, r := s.ring().update(s.config(), peers)
+		a, r := s.keys.update(s.cfg, peers)
 		res.SessionsClosed += s.closeRemoved()
 		for _, sk := range a {
 			added[sk.name] = append(added[sk.name], sk)
@@ -134,7 +126,7 @@ func (u *Users) Users() []UserStat {
 	defer u.mu.Unlock()
 	by := map[string]*UserStat{}
 	for _, s := range u.servers {
-		for _, sk := range s.ring().list() {
+		for _, sk := range s.keys.list() {
 			if sk.removed.Load() {
 				continue
 			}
@@ -212,7 +204,7 @@ func (k *keyring) update(cfg Config, peers []Peer) (added, removed []*serverKey)
 		if kept[i] {
 			continue
 		}
-		sk := newServerKey(cfg, p)
+		sk := newServerKey(cfg, p, len(keys))
 		if t, ok := since[p.Name]; ok {
 			sk.since = t
 		}
@@ -224,16 +216,11 @@ func (k *keyring) update(cfg Config, peers []Peer) (added, removed []*serverKey)
 	psks := keyPSKs(keys)
 	k.resp.SetKeys(psks)
 	k.syn.setKeys(psks)
-	if k.look != nil {
-		k.look.SetKeys(psks)
-	}
+	k.look.SetKeys(psks)
 	return added, removed
 }
 
 // ---- Server ----
-
-func (s *Server) ring() *keyring { return s.keys }
-func (s *Server) config() Config { return s.cfg }
 
 // closeRemoved closes the sessions of keys removed, and their streams.
 func (s *Server) closeRemoved() int {
@@ -310,91 +297,20 @@ func (s *Server) flowsOf(add func(FlowStat)) {
 	}
 }
 
-// counted is a writer that adds what it writes to n.
+// counted is a client's stream with what crosses it counted.
 type counted struct {
-	w interface{ Write([]byte) (int, error) }
-	n *atomic.Uint64
+	*rstream.Stream
+	f *flow
+}
+
+func (c counted) Read(b []byte) (int, error) {
+	n, err := c.Stream.Read(b)
+	c.f.up.Add(uint64(n))
+	return n, err
 }
 
 func (c counted) Write(b []byte) (int, error) {
-	n, err := c.w.Write(b)
-	c.n.Add(uint64(n))
+	n, err := c.Stream.Write(b)
+	c.f.down.Add(uint64(n))
 	return n, err
 }
-
-// ---- StreamServer ----
-
-func (s *StreamServer) ring() *keyring { return s.keys }
-func (s *StreamServer) config() Config { return s.cfg }
-
-// countConn is a connection whose bytes each way are counted.
-type countConn struct {
-	net.Conn
-	in, out atomic.Uint64
-}
-
-func (c *countConn) Read(b []byte) (int, error) {
-	n, err := c.Conn.Read(b)
-	c.in.Add(uint64(n))
-	return n, err
-}
-
-func (c *countConn) Write(b []byte) (int, error) {
-	n, err := c.Conn.Write(b)
-	c.out.Add(uint64(n))
-	return n, err
-}
-
-// heldBy notes that conn is a session under key, until it ends; then its
-// bytes are the key's.
-func (s *StreamServer) heldBy(conn *countConn, key *serverKey) (done func()) {
-	s.connMu.Lock()
-	if s.conns == nil {
-		s.conns = make(map[*countConn]*serverKey)
-	}
-	s.conns[conn] = key
-	s.connMu.Unlock()
-	return func() { s.ended(conn) }
-}
-
-// ended adds conn's bytes to its key, once: when it ends, or when its key is
-// removed -- before the reload that removed it reads the key.
-func (s *StreamServer) ended(conn *countConn) {
-	s.connMu.Lock()
-	key, ok := s.conns[conn]
-	delete(s.conns, conn)
-	s.connMu.Unlock()
-	if ok {
-		key.in.Add(conn.in.Load())
-		key.out.Add(conn.out.Load())
-	}
-}
-
-func (s *StreamServer) closeRemoved() int {
-	s.connMu.Lock()
-	var gone []*countConn
-	for c, key := range s.conns {
-		if key.removed.Load() {
-			gone = append(gone, c)
-		}
-	}
-	s.connMu.Unlock()
-	for _, c := range gone {
-		_ = c.Close()
-		s.ended(c)
-	}
-	return len(gone)
-}
-
-func (s *StreamServer) liveBytes(sk *serverKey) (in, out uint64, sessions int) {
-	s.connMu.Lock()
-	defer s.connMu.Unlock()
-	for c, key := range s.conns {
-		if key == sk {
-			in, out, sessions = in+c.in.Load(), out+c.out.Load(), sessions+1
-		}
-	}
-	return in, out, sessions
-}
-
-func (s *StreamServer) flowsOf(func(FlowStat)) {} // it opens no connections for its clients

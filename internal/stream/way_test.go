@@ -21,6 +21,7 @@ type way struct {
 	high, pkts, bytes, told uint64 // the receiving end's count
 	highAt                  time.Time
 	owed, last              bool // a report is owed; the last time one was asked for, there was something to say
+	mute                    bool // each report that goes back is lost, and by itself
 }
 
 var wayEpoch = time.Now()
@@ -50,7 +51,7 @@ func (w *way) arrived(ctr uint64, n int, now time.Time) {
 // owe has a report go back with the next packet the other way, if anything
 // has arrived since the last; or, when the connection's report repeats its
 // last, if that one took a report with it (link.ReportNow).
-func (w *way) owe(again bool) {
+func (w *way) owe(_ uint8, again bool) {
 	w.mu.Lock()
 	news := w.pkts != w.told
 	if !again {
@@ -69,12 +70,15 @@ func (w *way) report(now time.Time) *cc.Ack {
 		return nil
 	}
 	w.owed, w.told = false, w.pkts
+	if w.mute {
+		return nil
+	}
 	return &cc.Ack{Ctr: w.high, Number: w.high, Packets: w.pkts, Bytes: w.bytes,
 		RecvAt: w.highAt.Sub(wayEpoch) + 7*time.Hour, Hold: now.Sub(w.highAt)}
 }
 
 // config has a connection that sends on w and receives on back go by them.
 func (w *way) config(c *Config, back *way) {
-	c.Path = func() *cc.Estimator { return w.est }
+	c.Paths = OnePath(w.est)
 	c.Reporting = back.owe
 }

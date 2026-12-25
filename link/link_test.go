@@ -4,6 +4,7 @@ package link
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"math/rand"
 	"sync"
@@ -21,7 +22,9 @@ func TestNewRejectsNilSession(t *testing.T) {
 	}
 }
 
-func pair(t *testing.T) (cli, srv *Link) {
+func pair(t *testing.T) (cli, srv *Link) { return pairOf(t, crypto.Cap312) }
+
+func pairOf(t *testing.T, caps crypto.Caps) (cli, srv *Link) {
 	t.Helper()
 	psk := crypto.DerivePSK("a sufficiently long link-test pre-shared key")
 	i, err := crypto.NewInitiator(psk)
@@ -31,8 +34,8 @@ func pair(t *testing.T) (cli, srv *Link) {
 	r := crypto.NewResponder(psk)
 	// These tests are about the link once it carries data; the exchange that
 	// comes before that on a session announcing it has tests of its own (pq_test).
-	i.Announce(0)
-	r.Announce(0)
+	i.Announce(caps)
+	r.Announce(caps)
 	hello, _ := i.Hello()
 	resp, ssrv, err := r.Accept(hello)
 	if err != nil {
@@ -84,9 +87,18 @@ func deliver(t *testing.T, dst *Link, wires [][]byte) []byte {
 }
 
 func TestLinkRoundTrip(t *testing.T) {
-	cli, srv := pair(t)
+	for _, caps := range []crypto.Caps{crypto.Cap312, 0} {
+		linkRoundTrip(t, caps)
+	}
+}
+
+func linkRoundTrip(t *testing.T, caps crypto.Caps) {
+	cli, srv := pairOf(t, caps)
 	rng := rand.New(rand.NewSource(7))
 	sizes := []int{0, 1, 300, 500, 531, 532, 533, 1000, 1424, 1425, 5000, 60000}
+	for n := 270; n < 510; n++ { // on both sides of the window's edges, which each header moves
+		sizes = append(sizes, n)
+	}
 	for _, n := range sizes {
 		app := make([]byte, n)
 		rng.Read(app)
@@ -111,6 +123,62 @@ func TestLinkRoundTrip(t *testing.T) {
 	assertLegal(t, wires)
 	if got := deliver(t, cli, wires); !bytes.Equal(got, app) {
 		t.Fatal("s2c mismatch")
+	}
+}
+
+// Between ends that read the short forms a small datagram and its repair are but a few bytes
+// longer than what is in them; and of the numbers in those, of which the last bytes alone
+// are sent, the far end finds the rest: past every number of generations that two bytes
+// tell apart and of datagrams that three do, for what is lost and rebuilt, and what is
+// late.
+func TestTheNumbersOfShortFramesAreFoundAgain(t *testing.T) {
+	cli, srv := pair(t)
+	cli.EnableFEC(1, 1)
+	srv.EnableFEC(1, 1)
+	cli.SetRedundancy(1)
+	const from = 1<<24 - 30000
+	cli.sendSeq.Store(from)
+	srv.nSent.Store(from)
+	var late []byte
+	lateOf := uint32(0)
+	take := func(w []byte, i uint32) {
+		t.Helper()
+		evs, err := srv.Decode(w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, ev := range evs {
+			if ev.Type == EventData {
+				if n++; ev.Seq != from+i || len(ev.Data) != 100 || binary.BigEndian.Uint32(ev.Data) != i {
+					t.Fatalf("datagram %d came as %d, holding %x", from+i, ev.Seq, ev.Data[:4])
+				}
+			}
+		}
+		if n != 1 {
+			t.Fatalf("datagram %d came %d times", from+i, n)
+		}
+	}
+	for i := range uint32(1<<16 + 5000) {
+		app := binary.BigEndian.AppendUint32(make([]byte, 0, 100), i)[:100]
+		wires, err := cli.Encode(app)
+		if err != nil || len(wires) != 2 {
+			t.Fatal(len(wires), err)
+		}
+		if i == 0 && (len(wires[0]) != 100+4+4+24 || len(wires[1]) != 100+4+2+5+24) {
+			t.Fatalf("a datagram of 100 bytes goes as %d, and its repair as %d", len(wires[0]), len(wires[1]))
+		}
+		switch {
+		case i%1000 == 500:
+			late, lateOf = wires[0], i
+		case i%1000 == 600:
+			take(late, lateOf)
+			take(wires[0], i)
+		case i%7 == 3:
+			take(wires[1], i)
+		default:
+			take(wires[0], i)
+		}
 	}
 }
 

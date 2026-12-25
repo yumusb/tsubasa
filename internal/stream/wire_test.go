@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"reflect"
 	"testing"
+
+	"github.com/AFK-in-RL/tsubasa/internal/fec"
 )
 
 func parsePacket(p []byte) (uint64, uint64, []frame, error) { return parsePacketInto(p, nil) }
@@ -39,13 +41,13 @@ func TestFramesGoInTheRoomGiven(t *testing.T) {
 }
 
 func BenchmarkParsePacket(b *testing.B) {
-	data := appendMember(appendStream([]byte{7, 1}, 3, 0, make([]byte, 1200), false), 1, 1)
+	data := appendMember(appendStream([]byte{7, 1}, 3, 0, make([]byte, 1200), false), 1, false, 1)
 	reported := append(reportPart(nil, appendTally(nil, &tally{largest: 9, next: 7})), data...)
 	batch := []byte{7, 1}
 	for range 16 {
 		batch = appendDatagram(batch, 3, make([]byte, 64))
 	}
-	batch = appendMember(batch, 1, 1)
+	batch = appendMember(batch, 1, false, 1)
 	for _, c := range []struct {
 		name string
 		p    []byte
@@ -83,8 +85,8 @@ func TestPacketRoundTrip(t *testing.T) {
 	p = appendMaxData(p, 0, 1<<30)
 	p = appendReset(p, 7, 2)
 	p = append(p, fPing)
-	p = appendRepair(p, 1000, 300, 256, 0xC0FFEE01, []byte("coded symbol"))
-	p = appendMember(p, 255, 12)
+	p = appendRepair(p, 1000, 300, 256, false, false, 5, []byte("coded symbol"))
+	p = appendMember(p, 255, false, 12)
 	pn, below, fs, err := parsePacket(p)
 	if err != nil || pn != 77 || below != 12 || len(fs) != 9 {
 		t.Fatalf("pn %d, watermark %d below it, %d frames, err %v", pn, below, len(fs), err)
@@ -106,13 +108,13 @@ func TestPacketRoundTrip(t *testing.T) {
 	if fs[5].typ != fMaxData || fs[5].max != 1<<30 || fs[6].typ != fReset || fs[6].code != 2 || fs[7].typ != fPing {
 		t.Fatalf("tail frames: %+v %+v %+v", fs[5], fs[6], fs[7])
 	}
-	if r := fs[8]; r.typ != fRepair || r.off != 1000 || r.max != 300 || r.id != 256 || r.seed != 0xC0FFEE01 || string(r.data) != "coded symbol" {
+	if r := fs[8]; r.typ != fRepair || r.off != 1000 || r.max != 300 || r.id != 256 || r.seed != fec.RepairSeed(0, 5) || string(r.data) != "coded symbol" {
 		t.Fatalf("repair: %+v", r)
 	}
 	if m := fs[9]; m.typ != fMember || m.id != 255 || m.off != 12 {
 		t.Fatalf("member: %+v", m)
 	}
-	if first, index := memberOf(pn, fs); first != 65 || index != 255 {
+	if first, index, _ := memberOf(pn, fs); first != 65 || index != 255 {
 		t.Fatalf("the packet is number %d of the stripe beginning at %d, want 255 of 65", index, first)
 	}
 	// Its own content is what a stripe holds of it, and reads as a packet.
@@ -136,6 +138,48 @@ func TestPacketRoundTrip(t *testing.T) {
 	}
 	if _, _, _, err := parsePacket(binary.AppendUvarint(binary.AppendUvarint(reportPart(nil, appendTally(nil, &tally{largest: 1, settled: 2, next: 2})), 0), 0)); err == nil {
 		t.Fatal("content numbered 0 was read")
+	}
+}
+
+// The short forms are read as what they are short for.
+func TestTheFormsThatEndAPacket(t *testing.T) {
+	const pn = 70000
+	head := putUv(putUv(nil, pn), 900)
+	for flags := range 4 {
+		one, two := flags&1 != 0, flags&2 != 0
+		long := appendStream(appendStream(head, 3, 1<<33, []byte("and"), true), 5, 1<<40, []byte("some data"), one)
+		long = appendMember(long, 255, two, 1023)
+		short := appendStream(head, 3, 1<<33, []byte("and"), true)
+		at := len(short)
+		short = endLast(append(appendLast(short, 5, 1<<40, one), "some data"...), at, 255, two, 1023)
+		if len(short) >= len(long) {
+			t.Fatalf("a STREAM and its MEMBER take %d bytes, and %d in the short form", len(long), len(short))
+		}
+		sameFrames(t, long, short)
+
+		long = appendRepair(head, pn-1500, 1023, 256, two, one, 517, []byte("a symbol"))
+		short = appendLastRepair(head, 1500, 1023, 256, two, one, 517, []byte("a symbol"))
+		if len(short)-len(head) != repairHead(pn, true)-2+len("a symbol") || len(short) >= len(long) {
+			t.Fatalf("a REPAIR takes %d bytes, and %d in the short form", len(long)-len(head), len(short)-len(head))
+		}
+		sameFrames(t, long, short)
+	}
+	// One of a stripe that would begin before the first packet of all is of none.
+	if _, _, fs, err := parsePacket(appendLastRepair(putUv(putUv(nil, 9), 0), 10, 5, 4, false, false, 0, []byte("x"))); err != nil || fs[0].off != 0 {
+		t.Fatalf("%+v, %v", fs, err)
+	}
+}
+
+// sameFrames has two packets read alike.
+func sameFrames(t *testing.T, a, b []byte) {
+	t.Helper()
+	pa, wa, fa, err := parsePacket(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, wb, fb, err := parsePacket(b)
+	if err != nil || pa != pb || wa != wb || !reflect.DeepEqual(fa, fb) {
+		t.Fatalf("%+v\n%+v\n%v", fa, fb, err)
 	}
 }
 
@@ -164,6 +208,13 @@ func TestTruncatedPacketsAreRefused(t *testing.T) {
 
 func FuzzParsePacket(f *testing.F) {
 	p := reportPart(nil, appendTally(nil, &tally{largest: 9, settled: 8, next: 3, stripes: []heldStripe{{first: 1, packets: 2}}}))
-	f.Add(binary.AppendUvarint(binary.AppendUvarint(p, 1), 0))
+	p = binary.AppendUvarint(binary.AppendUvarint(p, 1), 0)
+	f.Add(p)
+	f.Add(endLast(append(appendLast(p, 1, 9, true), "hello"...), len(p), 3, true, 0))
+	f.Add(appendLastRepair(p, 0, 3, 4, true, true, 7, []byte("hello")))
 	f.Fuzz(func(t *testing.T, b []byte) { _, _, _, _ = parsePacket(b) })
+}
+
+func appendStream(b []byte, id, off uint64, data []byte, fin bool) []byte {
+	return append(appendStreamHeader(b, id, off, uint64(len(data)), fin), data...)
 }

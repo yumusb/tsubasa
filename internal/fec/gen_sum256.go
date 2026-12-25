@@ -30,7 +30,9 @@ func main() {
 // with the others masked out.
 //
 // AX is the table: of matrices, or of the products of nibbles. The sources'
-// addresses are at SI, their coefficients, four bytes to each, at R9.
+// addresses are at SI, their coefficients, four bytes to each, at R9. The
+// packets of a stripe lie anywhere, and another core had many of them last:
+// each source is fetched while the one eight before it is added.
 `)
 	for i := range 8 {
 		w("DATA last<>+%d(SB)/8, $%d", 8*i, -(i / 4))
@@ -45,6 +47,8 @@ func main() {
 		os.Exit(1)
 	}
 }
+
+const fetchAhead = 8 // sumAhead of kernel_amd64.go
 
 var dst = []string{"DI", "R11", "R12", "R13"}
 
@@ -82,7 +86,12 @@ func pass(label string, gfni bool, r, c int, tail bool) {
 	for a := range r * c {
 		w("\tVPXOR Y%[1]d, Y%[1]d, Y%[1]d", a)
 	}
-	w("\tMOVQ SI, R14\n\tMOVQ R9, R15\n\tMOVQ R10, BX\n%s:\n\tMOVQ (R14), CX\n\tADDQ R8, CX\n\tADDQ $8, R14", label)
+	w("\tMOVQ SI, R14\n\tMOVQ R9, R15\n\tMOVQ R10, BX\n%s:", label)
+	w("\tMOVQ %d(R14), CX", 8*fetchAhead)
+	for i := 2; i <= max(c, 2); i += 2 {
+		w("\tPREFETCHT0 %d(CX)(R8*1)", 32*min(i, c)-1)
+	}
+	w("\tMOVQ (R14), CX\n\tADDQ R8, CX\n\tADDQ $8, R14")
 	in := 8 // the source's registers begin here
 	if gfni {
 		for i := range c {

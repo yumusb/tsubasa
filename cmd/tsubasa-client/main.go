@@ -43,17 +43,17 @@ func main() {
 	autotune := flag.Duration("autotune", 0, "try both prefixes of the obfuscation on the path, keep the one that loses less, and again this often (e.g. 30m; 0=off; needs -obfs)")
 	mtu := flag.Int("mtu", 1452, "max UDP payload to put on the wire (avoid IP fragmentation)")
 	policy := flag.String("policy", "auto", "reshaping policy: auto|padup|split")
-	obfsOn := flag.Bool("obfs", false, "wrap the wire in PSK-keyed obfuscation (hide the header fingerprint; set on both ends)")
-	look := flag.String("look", "", "how the wire looks to someone watching it (set on both ends): empty, as -obfs says; quic, a session opens as a browser's QUIC handshake and every packet after is a QUIC short-header packet, in the obfuscation's place. UDP transport only; the handshake's datagrams are 1250 bytes, so the path must carry those")
-	lookName := flag.String("look-name", "", "with -look quic: the server name the handshake asks for, the name of the site the server's -look-site is")
+	obfsOn := flag.Bool("obfs", false, "wrap the wire in PSK-keyed obfuscation (a server older than 312.25 has to be given it too)")
+	look := flag.String("look", "", "how the wire looks to someone watching it: empty, as -obfs says; quic, a session opens as a browser's QUIC handshake and every packet after is a QUIC short-header packet, in the obfuscation's place. The handshake's datagrams are 1250 bytes, so the path must carry those. A server older than 312.25 has to be given it too")
+	lookName := flag.String("look-name", "", "with -look quic: the name of the site the handshake asks for: one that serves HTTP/3, and that someone here might plausibly ask the server's address for. A server with no -look-site carries strangers there")
 	obfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix: none|tls (tls begins each datagram like a TLS record; the peer decodes either, so it need NOT match; with -autotune the client adapts it per path)")
 	transport := flag.String("transport", "udp", "wire transport: udp | faketcp | auto. faketcp carries the wire under TCP headers, for paths that discard UDP (Linux as root, or Windows as administrator with WinDivert.dll and WinDivert64.sys beside the executable); auto is UDP, and faketcp where it is counted to deliver more: the server has to listen with auto too.")
-	paths := flag.Int("paths", 1, "sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")
+	paths := flag.Int("paths", 1, "sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path")
 	reorder := flag.Bool("reorder", true, "resequence received DATA so path reordering does not false-trigger retransmits in an inner TCP tunnel")
 	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver waits for a missing datagram before giving it up and passing on what is held behind it (0 = the default, 40ms)")
 	reorderDepth := flag.Int("reorder-depth", 0, "how many datagrams ahead of a missing one the receiver holds before giving it up without waiting longer (0 = the default, 256; made a power of two)")
-	keepalive := flag.Duration("keepalive", 15*time.Second, "keepalive interval (0 to disable)")
-	hop := flag.Duration("hop", 0, "after about this long (give or take a third) a session that has carried something is left for a new one, from fresh source ports and with a handshake of its own; the new one serves before the old is let go, and streams go on across it. A session is then a flow of minutes to one port, not of days (0: never)")
+	keepalive := flag.Duration("keepalive", 15*time.Second, "keepalive interval (0 to disable); under -look quic 27s, unless this is under 15s")
+	hop := flag.String("hop", "", "after about this long (give or take a third) a session that has carried something is left, at its next rest, for a new one, from fresh source ports and with a handshake of its own; the new one serves before the old is let go, and streams go on across it. A session is then a flow of minutes to one port, not of days. 0: never. Unless given, 15m with -look, and never without")
 	metricsAddr := flag.String("metrics", "", "serve metrics at this address (e.g. 127.0.0.1:9300; JSON at /, Prometheus at /metrics)")
 	password := flag.String("password", "", "PSK password (prefer TSUBASA_PASSWORD env)")
 	verbose := flag.Bool("v", false, "verbose logging")
@@ -78,6 +78,10 @@ func main() {
 	pol, err := relay.ParsePolicy(*policy)
 	if err != nil {
 		log.Fatalf("tsubasa-client: %v", err)
+	}
+	every, err := relay.ParseHop(*hop)
+	if err != nil {
+		log.Fatalf("tsubasa-client: -hop: %v", err)
 	}
 
 	listenAddr, err := net.ResolveUDPAddr("udp", *listen)
@@ -125,7 +129,7 @@ func main() {
 		Reorder:     *reorder,
 		ReorderHold: *reorderHold, ReorderDepth: *reorderDepth,
 		Paths: *paths,
-		Hop:   *hop,
+		Hop:   every,
 	}
 	cfg.Calib.DiscoverMTU = *pmtu
 	if *report > 0 {
@@ -149,6 +153,7 @@ func main() {
 	}
 	defer conn.Close()
 
+	relay.GoFirst()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

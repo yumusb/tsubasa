@@ -4,10 +4,8 @@ package netcfg
 
 import (
 	"fmt"
-	"math"
 	"net"
 	"net/netip"
-	"strconv"
 	"strings"
 	"unicode"
 )
@@ -208,29 +206,4 @@ func parseLinuxDefaultRoute(out string) (gw, iface string, err error) {
 		}
 	}
 	return "", "", fmt.Errorf("no default route")
-}
-
-func parseWindowsDefaultRoute(out string) (gw string, idx int, err error) {
-	bestMetric := math.MaxInt
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		// netsh columns: Publish Type Metric Prefix Idx Gateway/InterfaceName.
-		if len(fields) < 6 || fields[3] != "0.0.0.0/0" {
-			continue
-		}
-		metric, metricErr := strconv.Atoi(fields[2])
-		candidateIdx, idxErr := strconv.Atoi(fields[4])
-		if metricErr != nil || idxErr != nil || candidateIdx <= 0 || metric >= bestMetric {
-			continue
-		}
-		candidateGW := fields[5]
-		if ip := net.ParseIP(candidateGW); ip == nil || ip.To4() == nil {
-			continue
-		}
-		bestMetric, gw, idx = metric, candidateGW, candidateIdx
-	}
-	if idx == 0 {
-		return "", 0, fmt.Errorf("no default route")
-	}
-	return gw, idx, nil
 }

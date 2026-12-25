@@ -151,6 +151,24 @@ func NewCTR(key []byte) *CTR {
 	return &CTR{block, newTable(key)}
 }
 
+// First is the first block of the keystream of a nonce.
+func (c *CTR) First(nonce *[nonceSize]byte) (b [aes.BlockSize]byte) {
+	switch width {
+	case 512:
+		xor512(c.t, &b[0], &b[0], len(b), nonce)
+	case 256:
+		var last [32]byte
+		xor256(c.t, &b[0], &b[0], 0, nonce, &last)
+		copy(b[:], last[:])
+	default:
+		iv := make([]byte, len(b))
+		copy(iv, nonce[:])
+		c.block.Encrypt(iv, iv)
+		copy(b[:], iv)
+	}
+	return b
+}
+
 // XOR adds the keystream of a nonce, from its first block, to src, into dst,
 // which is at least as long and may be src.
 func (c *CTR) XOR(dst, src []byte, nonce *[nonceSize]byte) {

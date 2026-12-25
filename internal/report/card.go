@@ -34,8 +34,9 @@ type PathSample struct {
 	Came, Went   uint64 // bytes received on it, and this end's the peer counted, in all
 }
 
-// Sample is the session once a second.
+// Sample is the session at one look.
 type Sample struct {
+	At                   time.Time
 	Paths                []PathSample
 	Silent               bool   // every way to the peer asked and not answered: nothing gets through
 	Sent                 uint64 // datagrams the peer has sent, in all; streams resend what they lose and are not counted
@@ -69,9 +70,10 @@ type pathAcc struct {
 	pressed, seen       float64       // the most measured with the path full, and the most seen otherwise
 	lossOut, lossIn     float64       // sums, over nOut and nIn samples
 	nOut, nIn           int
-	came, went          uint64 // the last sample's
-	cameMax, wentMax    uint64 // the most in a second
-	cameAll, wentAll    uint64 // in all, over the window
+	came, went          uint64    // the last sample's
+	cameMax, wentMax    float64   // the most in a second
+	cameAll, wentAll    uint64    // in all,
+	since               time.Time // from the first sample on
 }
 
 // Card accumulates samples over a window and renders a scorecard.
@@ -91,18 +93,19 @@ type Card struct {
 	hops map[int]*hopAcc // link-aware per-hop accumulation (nil until ObserveHops)
 }
 
-// New starts a fresh card.
-func New() *Card { return &Card{start: time.Now(), paths: map[uint8]*pathAcc{}} }
+// New starts a fresh card at now.
+func New(now time.Time) *Card { return &Card{start: now, paths: map[uint8]*pathAcc{}} }
 
-// Observe folds one sample in. The counts of the first are what the others'
-// are counted from.
+// Observe folds one sample in; they come a second apart at the least. The
+// counts of the first are what the others' are counted from.
 func (c *Card) Observe(s Sample) {
+	held := s.At.Sub(c.last.At)
 	if c.n > 0 {
+		c.tally.add(stateOf(c.last), held)
 		c.sent += counted(s.Sent, c.last.Sent)
 		c.came += counted(s.Delivered, c.last.Delivered)
 		c.recovered += counted(s.Recovered, c.last.Recovered)
 	}
-	c.tally.add(second(s))
 	c.last = s
 	c.n++
 	if s.Silent && !c.inSilent {
@@ -112,14 +115,16 @@ func (c *Card) Observe(s Sample) {
 	for _, p := range s.Paths {
 		a := c.paths[p.ID]
 		if a == nil {
-			a = &pathAcc{came: p.Came, went: p.Went}
+			a = &pathAcc{came: p.Came, went: p.Went, since: s.At}
 			c.paths[p.ID] = a
 		}
 		a.n++
 		came, went := counterDelta(p.Came, a.came), counterDelta(p.Went, a.went)
 		a.came, a.went = p.Came, p.Went
-		a.cameMax, a.wentMax = max(a.cameMax, came), max(a.wentMax, went)
 		a.cameAll, a.wentAll = a.cameAll+came, a.wentAll+went
+		if c.n > 1 {
+			a.cameMax, a.wentMax = max(a.cameMax, float64(came)/held.Seconds()), max(a.wentMax, float64(went)/held.Seconds())
+		}
 		if p.MinRTT > 0 && (a.minRTT == 0 || p.MinRTT < a.minRTT) {
 			a.minRTT = p.MinRTT
 		}
@@ -187,13 +192,10 @@ func counterDelta(last, first uint64) uint64 {
 	return last - first
 }
 
-// Score is the window's; ok is false while there is nothing to go by.
-func (c *Card) Score() (points int, ok bool) { return c.tally.score() }
-
-// Render produces the human-readable scorecard.
-func (c *Card) Render() string {
+// Render produces the human-readable scorecard, up to now.
+func (c *Card) Render(now time.Time) string {
 	const ms = time.Millisecond
-	ran := time.Since(c.start).Round(time.Second)
+	ran := now.Sub(c.start).Round(time.Second)
 	var b strings.Builder
 	fmt.Fprintf(&b, "\n═══ tsubasa scorecard · ran %s ═══\n", ran)
 	if c.n == 0 {
@@ -221,10 +223,10 @@ func (c *Card) Render() string {
 		}
 		fmt.Fprintf(&b, "  path %d%s    own %v · this end's queue %v · varies ±%v · way out %s\n",
 			id, mark, a.minRTT.Round(ms), (a.queue / n).Round(ms), (a.rttvar / n).Round(ms), rate)
-		mbit := func(bytes uint64, per float64) float64 { return float64(bytes) * 8 / 1e6 / per }
-		secs := float64(max(a.n-1, 1)) // the first sample is where the counts start
+		mbit := func(bytes, per float64) float64 { return bytes * 8 / 1e6 / per }
+		secs := max(now.Sub(a.since).Seconds(), 1)
 		fmt.Fprintf(&b, "             came %.1f Mbit/s at most in a second (%.1f on average) · went %.1f (%.1f)\n",
-			mbit(a.cameMax, 1), mbit(a.cameAll, secs), mbit(a.wentMax, 1), mbit(a.wentAll, secs))
+			mbit(a.cameMax, 1), mbit(float64(a.cameAll), secs), mbit(a.wentMax, 1), mbit(float64(a.wentAll), secs))
 		out, in := "not yet known", "not yet known"
 		if a.nOut > 0 {
 			out = fmt.Sprintf("%.2f%%", a.lossOut/float64(a.nOut)*100)
@@ -241,9 +243,11 @@ func (c *Card) Render() string {
 	} else {
 		fmt.Fprintf(&b, "  datagrams  none received: streams resend what they lose\n")
 	}
-	if down := c.tally.down; down > 0 {
-		fmt.Fprintf(&b, "  available  %.1f%% of %s (nothing got through %d time(s), %ds in all)\n",
-			(1-float64(down)/float64(c.n))*100, ran, c.silences, down)
+	t := c.tally
+	t.add(stateOf(c.last), now.Sub(c.last.At))
+	if t.down > 0 {
+		fmt.Fprintf(&b, "  available  %.1f%% of %s (nothing got through %d time(s), %.0fs in all)\n",
+			t.up/(t.up+t.down)*100, ran, c.silences, t.down)
 	} else {
 		fmt.Fprintf(&b, "  available  all of %s\n", ran)
 	}
@@ -253,7 +257,7 @@ func (c *Card) Render() string {
 	}
 	fmt.Fprintf(&b, "  window     %s\n", win)
 	c.renderChain(&b)
-	if score, ok := c.Score(); ok {
+	if score, ok := t.score(); ok {
 		fmt.Fprintf(&b, "  SCORE      %d / 100\n", score)
 	} else {
 		fmt.Fprintf(&b, "  SCORE      none: no round trip was measured\n")

@@ -249,54 +249,6 @@ func TestOnlyPeersAreServedAndARefusedKeyIsNamed(t *testing.T) {
 	}
 }
 
-// The stream transport enforces the same binding.
-func TestPeerBindingHoldsOnTheStreamTransport(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cfg, aliceKey, bobKey := peerHubConfig(false)
-	dev := &swapEchoDevice{ch: make(chan []byte, 64), done: make(chan struct{})}
-	defer close(dev.done)
-	udp := udpListen(t)
-	defer udp.Close()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	go func() { _ = RunDualTunServer(ctx, udp, ln, dev, cfg) }()
-
-	stream := func(psk []byte) *chanApp {
-		ccfg := cfg
-		ccfg.PSK, ccfg.Peers = psk, nil
-		app := &chanApp{in: make(chan []byte, 8), out: make(chan []byte, 8)}
-		if err := NewStreamClient(app, StreamDialer(ln.Addr().String(), nil), ccfg).Start(ctx); err != nil {
-			t.Fatal(err)
-		}
-		return app
-	}
-	got := func(app *chanApp, wait time.Duration) string {
-		select {
-		case p := <-app.out:
-			return string(p[20:])
-		case <-time.After(wait):
-			return ""
-		}
-	}
-	alice, bob := stream(aliceKey), stream(bobKey)
-	alice.in <- innerPkt("10.9.0.2", "8.8.8.8", []byte("alice-1"))
-	if g := got(alice, 2*time.Second); g != "alice-1" {
-		t.Fatalf("alice, from her own address, received %q", g)
-	}
-	bob.in <- innerPkt("10.9.0.2", "8.8.8.8", []byte("bob-as-alice"))
-	if g := got(bob, 400*time.Millisecond); g != "" {
-		t.Fatalf("bob received %q for a packet sent from the address bound to alice", g)
-	}
-	alice.in <- innerPkt("10.9.0.2", "8.8.8.8", []byte("alice-2"))
-	if g := got(alice, 2*time.Second); g != "alice-2" {
-		t.Fatalf("after the attempt alice received %q", g)
-	}
-}
-
 // A client that comes back from another port of the same address -- each
 // session it makes has a socket of its own -- has its key tried first, as one
 // from the same port does: while the time for trying every key is spent, it is
@@ -319,6 +271,7 @@ func TestAClientBackFromAnotherPortIsTriedUnderItsKeyFirst(t *testing.T) {
 			if err := cli.Start(ctx); err != nil {
 				t.Fatal(err)
 			}
+			defer func() { cancel(); cli.Wait() }() // it reads what the next test may set (quickTrials)
 			s.keys.gate.mu.Lock()
 			s.keys.gate.credit, s.keys.gate.at = -time.Hour, time.Now()
 			s.keys.gate.mu.Unlock()

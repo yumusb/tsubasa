@@ -27,11 +27,14 @@ type WireConn interface {
 type WirePacketConn interface {
 	ReadFrom(b []byte) (int, netip.AddrPort, error)
 	WriteTo(b []byte, peer netip.AddrPort) (int, error)
+	// WriteRun is WriteTo of several datagrams, together. joined says that the peer can take
+	// apart what a stack or a card has joined of them (a reader here can).
+	WriteRun(data [][]byte, peer netip.AddrPort, joined bool) error
 	SetReadDeadline(t time.Time) error
 	Close() error
 }
 
-// Listen opens a fake-TCP listener on port: ListenPorts on one port.
+// Listen opens a fake-TCP listener on port over IPv4: ListenPorts on one port.
 func Listen(port uint16, baseISN uint32) (WirePacketConn, error) {
-	return ListenPorts(port, port, baseISN)
+	return ListenPorts(port, port, baseISN, false)
 }

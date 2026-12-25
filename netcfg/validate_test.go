@@ -100,10 +100,6 @@ func TestSplitRoutesPinIPv6Servers(t *testing.T) {
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("routes\n%v\nwant\n%v", got, want)
 	}
-	pins, err := requiredServerPins([]string{"0.0.0.0/0"}, []*net.UDPAddr{{IP: net.ParseIP("2001:db8::1"), Port: 1}, {IP: net.ParseIP("203.0.113.9"), Port: 1}})
-	if err != nil || strings.Join(pins, " ") != "203.0.113.9/32" {
-		t.Fatalf("pins %v, %v", pins, err)
-	}
 }
 
 // IPv6 routes read back as IPv6 prefixes: the default, and a host route
@@ -132,18 +128,5 @@ func TestParseLinuxDefaultRouteKeepsFieldsOnOneLine(t *testing.T) {
 	}
 	if _, _, err := parseLinuxDefaultRoute("unreachable default\n"); err == nil {
 		t.Fatal("expected no-default-route error")
-	}
-}
-
-func TestParseWindowsDefaultRouteChoosesLowestMetric(t *testing.T) {
-	out := `
-Publish  Type      Met  Prefix         Idx  Gateway/Interface Name
-No       Manual    50   0.0.0.0/0     18   192.168.1.1
-No       Manual    10   0.0.0.0/0     7    10.0.0.1
-No       Manual    bad  0.0.0.0/0     3    172.16.0.1
-`
-	gw, idx, err := parseWindowsDefaultRoute(out)
-	if err != nil || gw != "10.0.0.1" || idx != 7 {
-		t.Fatalf("route = %s idx=%d err=%v, want 10.0.0.1 idx=7", gw, idx, err)
 	}
 }

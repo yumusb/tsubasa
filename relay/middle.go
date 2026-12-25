@@ -126,12 +126,12 @@ func (h *hop) bareUp(channel uint32, pkt []byte) {
 // ReadApp is the next payload from the next hop.
 func (h *hop) ReadApp() ([]byte, error) { return asDatagram(h.nextBack()) }
 
-func (h *hop) nextBack() (classed, error) { return takeClassed(h.back, h.ctx.Done()) }
+func (h *hop) nextBack() (classed, error) { return takeClassed(h.back, nil, h.ctx.Done()) }
 
 // ReadPacket is ReadApp's other side: what the client sends to the next hop.
 func (h *hop) ReadPacket() ([]byte, error) { return asDatagram(h.nextOut()) }
 
-func (h *hop) nextOut() (classed, error) { return takeClassed(h.up, h.ctx.Done()) }
+func (h *hop) nextOut() (classed, error) { return takeClassed(h.up, nil, h.ctx.Done()) }
 
 // WritePacket takes what the client decoded from the next hop.
 func (h *hop) WritePacket(pkt []byte) error {

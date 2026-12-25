@@ -45,6 +45,9 @@ type Settings struct {
 	MaxWire      int           // largest legal wire size (PMTU cap / ceiling)
 	DiscoverMTU  bool          // also probe for the largest non-fragmenting wire size
 	Logger       *log.Logger
+	// Watched, when set, says that somebody watches for sizes that do not arrive, and
+	// would have a run made (Look). Without that runs are made unasked.
+	Watched func() bool
 }
 
 const (
@@ -140,6 +143,8 @@ type Calibrator struct {
 	s        Settings
 	sendReq  func(gen uint32, specs []frame.ProbeSpec) error
 	onResult func(win sizing.Window, maxWire int)
+	look     chan struct{} // Look
+	found    bool          // the last run found a window, or a path that takes less than MaxWire
 
 	mu      sync.Mutex
 	gen     uint32
@@ -175,7 +180,16 @@ func New(s Settings, sendReq func(uint32, []frame.ProbeSpec) error, onResult fun
 		s:        s.withDefaults(),
 		sendReq:  sendReq,
 		onResult: onResult,
+		look:     make(chan struct{}, 1),
 		pending:  make(map[uint32]map[int]int),
+	}
+}
+
+// Look has a run made as soon as one may be again: datagrams of some size do not arrive.
+func (c *Calibrator) Look() {
+	select {
+	case c.look <- struct{}{}:
+	default:
 	}
 }
 
@@ -195,27 +209,57 @@ func (c *Calibrator) OnProbe(gen uint32, size int) {
 	c.mu.Unlock()
 }
 
-// Run calibrates once, then re-calibrates every Interval until ctx is done. A run
-// that could not get its answers applies nothing and is tried again sooner.
+// Run calibrates when it is told to (Look) until ctx is done; and unasked every Interval
+// where nobody watches (Settings.Watched), or while there is something to keep clear of,
+// which may be gone. A run is a burst of datagrams of a dozen sizes, three of each,
+// which nothing else sends, and it finds nothing on nearly every path: it is not made for
+// nothing. One that finds nothing though it was told to look puts the next off, for longer
+// each time; one that could not get its answers applies nothing and is tried again sooner.
 func (c *Calibrator) Run(ctx context.Context) {
-	retry := retryAfter
+	if !c.watched() {
+		c.Look()
+	}
+	var again <-chan time.Time
+	var ready time.Time
+	retry, rest := retryAfter, retryAfter
 	for {
-		wait := c.nextInterval()
-		if c.runOnce(ctx) {
-			retry = retryAfter
-		} else {
-			if retry < wait {
-				wait = retry
-			}
-			retry *= 2
-		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(wait):
+		case <-again:
+		case <-c.look:
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Until(ready)):
+			}
+		}
+		again = nil
+		done := c.runOnce(ctx)
+		select {
+		case <-c.look: // said while it was made: it has answered that
+		default:
+		}
+		if !done {
+			again = time.After(min(retry, c.nextInterval()))
+			retry *= 2
+			continue
+		}
+		retry = retryAfter
+		if c.found {
+			rest = retryAfter
+		}
+		ready = time.Now().Add(rest)
+		if !c.found {
+			rest = min(2*rest, c.s.Interval)
+		}
+		if c.found || !c.watched() {
+			again = time.After(c.nextInterval())
 		}
 	}
 }
+
+func (c *Calibrator) watched() bool { return c.s.Watched != nil && c.s.Watched() }
 
 // nextInterval draws the wait until the next regular run: Interval, give or
 // take intervalSpread of it.
@@ -237,6 +281,7 @@ func (c *Calibrator) runOnce(ctx context.Context) bool {
 			return false
 		}
 	}
+	c.found = win.Hi >= win.Lo && win.Hi > 0 || maxWire < c.s.MaxWire
 	c.onResult(win, maxWire)
 	return true
 }
@@ -418,24 +463,14 @@ func (c *Calibrator) upperEdge(ctx context.Context, loDrop, hiPass int) (int, bo
 	return loDrop, true
 }
 
-// dropped asks whether the path drops datagrams of size. One arrival says it
-// does not. No arrival says it does only when a size known to pass (the canary)
-// came back beside it, to show the request arrived, and then only when chance
-// no longer explains it: probes of a size the path passes are all lost as
-// often as the loss rate to the power of their number, and on the paths this
-// is for that is often.
-//
-// Asking twice and believing two answers was right once in a thousand runs at
-// 20 % loss and once in a hundred at 30 %, each time a window or a path MTU
-// that is not there, kept for five minutes. How many probes it takes depends on
-// the loss, and the loss is measured where it matters: the canary's probes go
-// in the same flights, shuffled among the size's, and what they lose is what
-// the size's would. The size is taken for dropped when, at that loss (drawn
-// towards a half while little is known of it), a passing size would have lost
-// all its probes less often than dropDoubt; until then it is asked again, for
-// as many probes as that still takes. A path that loses nothing is believed
-// after two requests, as before; one that loses three in ten after two or
-// three, of more probes.
+// dropped asks whether the path drops datagrams of size. One arrival says it does not. No arrival
+// says it does only when a size known to pass (the canary) came back beside it, to show that the
+// request arrived, and then only when chance no longer explains it. How many probes that takes
+// depends on the loss, which is measured where it matters: the canary's probes go in the same
+// flights, shuffled among the size's. The size is taken for dropped when, at that loss (drawn
+// towards a half while little is known of it), a passing size would have lost all its probes less
+// often than dropDoubt; until then it is asked again. (Two answers were believed once: wrong once
+// in a hundred runs at 30 % loss, each time a window or a path MTU that is not there.)
 //
 // ok is false when the requests stopped being answered, or ctx is done.
 func (c *Calibrator) dropped(ctx context.Context, size int) (drop, ok bool) {

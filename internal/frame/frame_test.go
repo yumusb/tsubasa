@@ -210,3 +210,13 @@ func TestPipeline(t *testing.T) {
 		}
 	}
 }
+
+// BuildKeepalive encodes a KEEPALIVE frame padded to padTo bytes.
+func BuildKeepalive(padTo int) []byte {
+	if padTo < 1 {
+		padTo = 1
+	}
+	b := make([]byte, 1, padTo)
+	b[0] = byte(TypeKeepalive)
+	return zeroPad(b, padTo)
+}

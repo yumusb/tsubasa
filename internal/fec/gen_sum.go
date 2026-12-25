@@ -140,6 +140,10 @@ func regs(from, to int) []string {
 	return s
 }
 
+// fetchAhead is how many sources on a kernel fetches: the packets of a stripe lie anywhere,
+// and another core had many of them last.
+const fetchAhead = 8
+
 func kernel(r, t int, in bool) {
 	p := fmt.Sprintf("R%d", r)
 	name, lab, body := fmt.Sprintf("sum%dGFNI512", r), fmt.Sprintf("r%d", r), "B"
@@ -228,6 +232,13 @@ func kernel(r, t int, in bool) {
 		w("%s:", v)
 		w("\t%sL%d", p, c)
 		w("%ss:", v)
+		w("\tCMPQ R10, $-%d", fetchAhead)
+		w("\tJGE  %sn", v)
+		w("\tMOVQ %d(R9), R14", 24*fetchAhead)
+		for i := 1; i <= c; i++ {
+			w("\tPREFETCHT0 %d(R14)(R8*1)", 64*i-1)
+		}
+		w("%sn:", v)
 		if in {
 			w("\tMOVQ 8(R9), R14")
 			w("\tCMPQ R14, %s", l)

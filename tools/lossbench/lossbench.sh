@@ -55,6 +55,12 @@ path() {
 	for l in "lbs lbvs" "lbc lbvc" "lbr lbrs" "lbr lbrc"; do set -- $l; ip -n "$1" link set "$2" up; done
 	ip -n lbs route add default via 10.250.1.254; ip -n lbc route add default via 10.250.2.254
 	ip netns exec lbr sysctl -q -w net.ipv4.ip_forward=1
+	# Each knows its neighbour's address for good. Asked for, it is lost like
+	# anything else: at 30 % loss the kernel went without it, and sent nothing
+	# at all, for one second or more every few minutes.
+	know() { ip -n "$1" neigh replace "$3" lladdr "$(ip netns exec "$4" cat "/sys/class/net/$5/address")" dev "$2" nud permanent; }
+	know lbs lbvs 10.250.1.254 lbr lbrs; know lbr lbrs 10.250.1.1 lbs lbvs
+	know lbc lbvc 10.250.2.254 lbr lbrc; know lbr lbrc 10.250.2.2 lbc lbvc
 	for dev in lbrs lbrc; do
 		ip netns exec lbr tc qdisc add dev $dev root netem delay "${DELAY}ms" loss "$LOSS%" rate "${RATE}mbit" limit 20000
 	done

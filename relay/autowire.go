@@ -2,7 +2,11 @@
 
 package relay
 
-import "time"
+import (
+	"time"
+
+	"github.com/AFK-in-RL/tsubasa/internal/cc"
+)
 
 // autoWire is how a client with transport=auto comes to be on fake-TCP, and
 // comes back: by carrying the session on the other wire for a while and
@@ -12,13 +16,10 @@ import "time"
 // its bytes through the tunnel, both ways, in each tick; and where those do
 // not tell the wires apart, the round trip. A tick of one wire is clearly
 // better than what the other did in its last autoPast ticks when it is
-// outside all of them by more than they differ among themselves: more bytes
-// than the most of them by more than their most is above their least; or
-// no fewer than their least, and a round trip shorter than their shortest by
-// more than their longest is above it. What a wire does of itself, as the
-// traffic on it rises and falls and its queues fill and empty, is then not
-// taken for a difference between wires; and where the ticks kept are of
-// every kind, nothing is clearly better than them, and the session stays.
+// outside all of them: more bytes than the most of them; or no fewer than
+// their least, and a round trip shorter than their shortest by more than
+// their longest is above it. Where the ticks kept are of every kind little is
+// outside them, and the session stays.
 //
 // A session is moved only to a wire that is clearly better: every one of
 // autoTicks ticks of the wire on trial has to be, and the first that is not
@@ -38,10 +39,18 @@ import "time"
 // packets at random delivers nearly all it is given, repaired, and TCP
 // headers buy nothing; one whose UDP is held to a rate delivers a fraction of
 // what the other would, and shows a few percent, the senders having slowed to
-// what gets through. Loss is only the reason to look: UDP that has lost
-// nothing is left alone. (Loss of 15 % moved a session to fake-TCP, for good,
-// once a TCP connection got through; less never did.) And a look begins only
-// while traffic flows: a trial with nothing to carry shows nothing.
+// what gets through. (Loss of 15 % moved a session to fake-TCP, for good,
+// once a TCP connection got through; less never did.) Loss is one reason to
+// look. The other is a transfer that goes on: it takes what the wire gives,
+// and nothing but a trial says whether that is all there is. (A virtual
+// machine whose host passes on so many packets a second lost next to nothing,
+// and gave half as much again under TCP headers, where the card cuts one large
+// segment into many.) A transfer is what came on streams, tick after tick, more
+// in each round trip than is sent on a path of which nothing is known: less
+// never asked the wire how much it takes. It is held against its own ticks
+// alone, for what the wire did when it was asked for less is not its measure.
+// Games and calls, which are datagrams, are no reason to look. And a look begins
+// only while traffic flows: a trial with nothing to carry shows nothing.
 //
 // After a trial, won or lost, the wires have just been counted, and the next
 // comes after autoMost times a trial's length: a trial lost has the session
@@ -71,8 +80,8 @@ type autoWire struct {
 	wait int // ticks a look that came to no trial puts the next off for
 	rest int // ticks until the next may begin
 
-	last    uint64 // the bytes delivered, as the last tick had them
-	counted bool   // and that was on this wire: the difference is a tick of it
+	last, lastStreams uint64 // the bytes delivered, as the last tick had them
+	counted           bool   // and that was on this wire: the difference is a tick of it
 }
 
 type autoPhase int
@@ -98,15 +107,18 @@ const (
 type autoTick struct {
 	bytes uint64        // the application's, both ways
 	rtt   time.Duration // the round trip; 0 where none was measured
+	asked bool          // some of it was a transfer, which takes what the wire gives
 }
 
 // autoIn is what the client has counted when it steps the machine.
 type autoIn struct {
 	bytes   uint64        // the application's bytes through the tunnel since the client began
+	streams uint64        // those of them that went on streams
 	took    time.Duration // since the last step, where that was not a tick's length (0: it was)
 	rtt     time.Duration // the round trip of the path the traffic is on
 	lossy   bool          // the wire has lost something of late, either way
-	silent  bool          // nothing put to the server is answered (link.Silent)
+	silent  bool          // nothing put to the server on it is answered
+	back    bool          // on fake-TCP: something is on UDP
 	probeUp bool          // the fake-TCP connection asked for got through
 }
 
@@ -118,22 +130,35 @@ const (
 	autoProbe = 2               // ticks a fake-TCP connection is given to get through
 	autoFirst = 1 + autoTicks   // the wait after a look: a trial's length
 	autoMost  = 64              // and it grows to this many times that
+
+	firstFlight = cc.FirstWindow * 1400 // bytes that go on a path before anything is known of it
 )
 
 func newAutoWire() *autoWire { return &autoWire{wait: autoFirst} }
+
+// pause says that for d nothing crossed, and no step was taken.
+func (a *autoWire) pause(d time.Duration) {
+	n := int(d / autoEvery)
+	a.rest = max(a.rest-n, 0)
+	a.past = append(a.past, make([]autoTick, min(max(n, 1), autoPast))...)
+	a.past = a.past[max(len(a.past)-autoPast, 0):]
+	a.counted = false
+}
 
 // step takes a tick's counts and says what the client is to do.
 func (a *autoWire) step(in autoIn) autoAct {
 	// The first tick on a wire has nothing to be the difference from, and
 	// has the change of wire in it: it is not counted.
 	fresh := !a.counted
-	t := autoTick{in.bytes - a.last, in.rtt}
-	if in.took > 0 {
-		// A step that came late or early, a handshake having held the
-		// client: what the wire would have carried in a tick at that rate.
-		t.bytes = uint64(float64(t.bytes) * float64(autoEvery) / float64(in.took))
+	took := in.took
+	if took <= 0 {
+		took = autoEvery
 	}
-	a.last, a.counted = in.bytes, true
+	// A step may come late or early, a handshake having held the client: what
+	// the wire would have carried in a tick at that rate.
+	t := autoTick{bytes: uint64(float64(in.bytes-a.last) * float64(autoEvery) / float64(took)), rtt: in.rtt}
+	t.asked = float64(in.streams-a.lastStreams)*float64(in.rtt)/float64(took) > firstFlight
+	a.last, a.lastStreams, a.counted = in.bytes, in.streams, true
 	if a.rest > 0 {
 		a.rest--
 	}
@@ -146,8 +171,22 @@ func (a *autoWire) step(in autoIn) autoAct {
 	case autoSteady:
 		switch {
 		case in.silent:
-		case a.rest > 0 || !a.fake && !in.lossy || !carrying(a.past):
+		case a.fake && a.dead:
+			// UDP was left for that it answered nothing, not for what it
+			// carries: it has the session back as soon as it does.
+			if !in.back {
+				return actNone
+			}
+			a.dead, a.past, a.rest = false, nil, autoFirst
+			return a.move()
+		case a.rest > 0 || !carrying(a.past):
 			return actNone
+		case !a.fake && !in.lossy:
+			own := transfer(a.past)
+			if len(own) < autoTicks {
+				return actNone
+			}
+			a.past = own
 		}
 		if a.dead = in.silent; a.fake {
 			return a.try()
@@ -229,20 +268,6 @@ func (a *autoWire) nothing(trial bool) {
 	}
 }
 
-// switchFailed is told when the session could not be made on the wire the
-// last step named: it is still on the one it was on. That is the wire kept,
-// if a trial was to begin. Otherwise the session has a wire the machine was
-// leaving, the other taking no session: it stays, and is counted from
-// nothing.
-func (a *autoWire) switchFailed() {
-	a.fake, a.counted = !a.fake, false
-	if a.phase == autoTrial {
-		a.nothing(false)
-		return
-	}
-	a.phase, a.past, a.tried = autoSteady, nil, nil
-}
-
 // span is the least and the most of ts: of the bytes, and of the round trips
 // that were measured.
 func span(ts []autoTick) (lo, hi autoTick) {
@@ -260,9 +285,10 @@ func span(ts []autoTick) (lo, hi autoTick) {
 }
 
 // better says whether a tick is outside the span lo..hi of another wire's
-// ticks, on the better side, by more than the span is wide.
+// ticks, on the better side: more bytes, or a round trip shorter by more than
+// the span is wide.
 func better(t, lo, hi autoTick) bool {
-	if t.bytes > hi.bytes+(hi.bytes-lo.bytes) {
+	if t.bytes > hi.bytes {
 		return true
 	}
 	return t.bytes >= lo.bytes && t.rtt > 0 && lo.rtt > 0 && t.rtt+(hi.rtt-lo.rtt) < lo.rtt
@@ -273,6 +299,15 @@ func better(t, lo, hi autoTick) bool {
 // longer round trip than the longest.
 func worse(t, lo, hi autoTick) bool {
 	return t.bytes < lo.bytes || t.bytes <= hi.bytes && t.rtt > 0 && hi.rtt > 0 && t.rtt > hi.rtt
+}
+
+// transfer is the last of ts, those through which a transfer has gone on.
+func transfer(ts []autoTick) []autoTick {
+	i := len(ts)
+	for i > 0 && ts[i-1].asked {
+		i--
+	}
+	return ts[i:]
 }
 
 // carrying says whether the last autoTicks ticks all carried traffic.

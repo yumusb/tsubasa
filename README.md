@@ -31,8 +31,8 @@ adapter, split routing and a desktop panel.
 > have.
 
 Source-available under the [PolyForm Noncommercial License](LICENSE): free for
-any noncommercial use. It is a release candidate, and its handshake has had no
-review from outside (see *Limits*).
+any noncommercial use. Its handshake has had no review from outside (see
+*Limits*).
 
 ## Why
 
@@ -45,7 +45,7 @@ not have.
 
 tsubasa does not wait for retransmissions. It sends a little extra so that
 the far end can rebuild what was lost, spreads a session over several routes
-and keeps to those that lose least, and puts packets back in order before
+and sends by those that serve it best, and puts packets back in order before
 handing them on. Measured on a real international path that was losing a
 fifth of its packets:
 
@@ -126,8 +126,9 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
   1000 packets a second, asking again took loss from 0.87 % to 0.001 %.
 - **Uses several routes at once.** Routers send different ports down
   different links, and those links lose differently. With `-paths N` the
-  client opens N sockets in one session; each end measures every route and
-  sends on those that lose least.
+  client opens N sockets in one session, and each end measures every route.
+  TCP as streams goes by all that add something, each packet by the one that
+  has it there soonest; the rest goes by those that lose least.
 - **Finds the routes that lose least, each way.** A route is drawn by both
   ports of a flow, and drawn again for the way back. A server that listens
   on a range of ports (`-listen :15300-15307`) lets its clients draw: each
@@ -143,21 +144,23 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
   [qbreak](https://github.com/AFK-in-RL/qbreak) measures such ranges.
 - **Puts packets back in order**, so that TCP inside the tunnel does not take
   a reordering path for a lossy one.
-- **Works where UDP does not.** On Linux it can send the same packets under
-  TCP headers, and switch to that by itself when UDP stops getting through.
+- **Works where UDP does not.** On Linux, and from a Windows client with
+  WinDivert, it can send the same packets under TCP headers. With
+  `-transport auto` a client does so by itself where that delivers more, and
+  at once where UDP is not answered.
 - **Is a full VPN.** `tsubasa-tun` carries all IP traffic on Linux, Windows
   and FreeBSD, and as a client on macOS; it can make the server an internet
   gateway, and serves up to 64 clients, each with a password and addresses
   of its own, who reach each other where the server says so
   (`-client-to-client`).
-- **Carries TCP as streams instead of packets** (`-streams` on the VPN
-  server). TCP inside a tunnel puts one retransmitting layer on top of
-  another. With streams, a connection ends at the client, crosses the tunnel
-  as a reliable stream paced by the rate the path was measured to carry, and
-  is opened again by the server. In a controlled test at 7.5 % loss each way,
-  with error correction on in both cases, that took a download through
-  yamabiko from about 10 to about 32 Mbit/s. Told the speed the host's port
-  is sold at (`-max-rate 100M`), it never sends above it.
+- **Carries TCP as streams instead of packets** (`-streams` on the VPN server).
+  TCP inside a tunnel puts one retransmitting layer on top of another. With
+  streams, a connection ends at the client, crosses the tunnel as a reliable
+  stream paced by the rate the path was measured to carry, and is opened again
+  by the server. In a controlled test over 40 Mbit/s that lost 7.5 % each way,
+  with error correction on in both cases, that took a download through yamabiko
+  from about 10 to about 32 Mbit/s. Told the speed the host's port is sold at
+  (`-max-rate 100M`), it never sends above it.
 - **Relays through other hosts.** `tsubasa-middle` passes a session on to the
   next hop. Each hop repairs its own loss, and the client sees how every hop
   is doing. A VPN client can keep its session with the server through the
@@ -172,14 +175,15 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
   does** (`-look quic`): over UDP as an HTTP/3 connection to a site you name,
   its first flight Chrome 158's QUIC Initial as captured, and under TCP
   headers with Chrome's TLS ClientHello. To a prober, the server is that
-  site.
+  site. All of it is set at the client: the server answers each in what it
+  wears.
 - **Can pace what it carries at the path's measured rate** (`-cc`): experimental, and off by default.
 
 ## Quick start
 
 Take the archive for your system from the
 [releases](https://github.com/AFK-in-RL/tsubasa/releases), or build with Go
-1.27.3 or later:
+1.27.5 or later:
 
 ```sh
 go build ./cmd/...
@@ -189,7 +193,7 @@ go build ./cmd/...
 
 ```sh
 TSUBASA_PASSWORD='a long random secret' \
-  tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
+  tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -streams -multi
 ```
 
 [yamabiko's own page](https://github.com/AFK-in-RL/yamabiko) has the other
@@ -197,7 +201,8 @@ end. It decides what goes through the tunnel and what stays, and its TCP goes
 as streams, which is where most of the speed on a bad path comes from. Do not
 leave out `-streams`: without it yamabiko runs all the same, slower. With it,
 yamabiko's log says `the exit takes streams` when it starts: look for that.
-The same command with `-link server.example`, the address it is reached at,
+`-multi` takes more than one device, each at an address of its own in the tunnel,
+which yamabiko picks when a link is pasted into it. The same command with `-link server.example`, the address it is reached at,
 prints the link that is pasted into yamabiko's panel, and ends.
 
 [`deploy/exit.toml.example`](deploy/exit.toml.example) is the same as a
@@ -209,9 +214,9 @@ keep it running.
 whatever the server is started with:
 
 ```sh
-TSUBASA_PASSWORD='…' tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -streams
+TSUBASA_PASSWORD='…' tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -streams -multi
 TSUBASA_PASSWORD='…' tsubasa-tun -mode client -tun-addr 10.9.0.2/24 \
-    -server server.example:15300 -routes 0.0.0.0/0 -fec
+    -server server.example:15300 -routes 0.0.0.0/0 -fec -obfs
 ```
 
 The routes, NAT and forwarding it sets up are removed when it exits. The
@@ -232,7 +237,7 @@ On your machine:
 
 ```sh
 TSUBASA_PASSWORD='a long random secret' \
-  ./tsubasa-client -listen 127.0.0.1:15301 -server far.example.net:15300 -fec -paths 4
+  ./tsubasa-client -listen 127.0.0.1:15301 -server far.example.net:15300 -fec -obfs -paths 4
 ```
 
 Then point the application at `127.0.0.1:15301`; for WireGuard, that is the
@@ -243,6 +248,12 @@ This pair makes up what the path loses of one UDP port's packets, and needs no
 adapter and no privilege. What runs over it -- WireGuard, another tunnel or
 proxy -- goes on doing its own retransmitting on top, as TCP inside a VPN
 does. Another tunnel stacked on the pair was not measured.
+
+**What it looks like on the wire** is set at the client. `-obfs` needs nothing
+chosen. To open as a browser's HTTP/3 connection to a site instead, give
+`-look quic -look-name NAME` in its place, and have the server listen on port
+443 (`-listen :443`), where such connections go.
+[The explanation](docs/how-it-works.md#the-quic-look) says which sites will do.
 
 ## Which server to take
 
@@ -259,7 +270,7 @@ processor time a server needs to send 1 GB as one stream, in seconds:
 | Ryzen 9 9950X (2024) | 3.5 | 9.1 | 16.1 |
 | EPYC, third generation (2021): VAES, no AVX-512 | 3.3 | 8.7 | 17.4 |
 | Xeon E5-2690 v4 (2016): AVX2 | 6.2 | 13.9 | 34.1 |
-| Xeon Platinum (2017): AVX-512 without GFNI and VAES | 13.2 | 21.9 | 35.2 |
+| Xeon Platinum (2017), a provider's cheapest kind: AVX-512 without GFNI and VAES | 13.2 | 21.9 | 35.2 |
 
 These are rented virtual machines, so part of a difference is the host's. On
 one and the same processor, the first three of the table, a download went 25
@@ -293,15 +304,18 @@ builds release archives.
   implementation.
 - **[THREAT-MODEL.md](THREAT-MODEL.md)**: what is defended against and what is
   not.
-- **[CHANGELOG.md](CHANGELOG.md)**: what changed, and what 1.x promises to keep.
+- **[CHANGELOG.md](CHANGELOG.md)**: what changed, and which releases work
+  together.
 
 ## Limits
 
 - **The handshake is this project's own design.** It is built from standard
   primitives, but nobody outside the project has reviewed it. Treat it as
   protection for a private link.
-- **Error correction costs bandwidth**: a few percent on a clean link, about a
-  quarter more at 8 % loss.
+- **Repairing loss costs bandwidth.** For TCP that yamabiko carries as streams,
+  nothing on a clean link and about 12 % more at 8 % loss, 9 of them for what
+  was lost itself (simulated). For packets with `-fec`, about 1 % on a clean
+  link and about a quarter more at 8 % loss.
 - **A rebuilt packet arrives late**, up to a few hundred milliseconds after
   its neighbours. For real-time traffic, that can be as bad as lost.
 - **Putting packets back in order costs time when packets are lost.** A
@@ -311,8 +325,12 @@ builds release archives.
   For real-time UDP on one route without `-fec`, turn it off with
   `-reorder=false`.
 - **Obfuscation removes fixed bytes; it does not imitate any protocol.** The
-  QUIC look imitates how a browser's connection opens and the form of its
-  packets, not how a browser behaves afterwards.
+  look (`-look quic`) does, while a connection opens: Chrome's handshake with a
+  real site, the site's own answer, and the first exchange after it. From then
+  on the packets keep the form of such a connection's, but their sizes and
+  timing are the tunnel's, not those of pages being loaded. yamabiko lets a
+  connection with nothing open go, as a browser does; the other clients keep
+  theirs up.
 - **`tsubasa-tun` routes IPv4**, on Linux, Windows, FreeBSD and macOS. IPv6
   beside it has run on Linux, FreeBSD and Windows; on macOS its address and
   routes have passed their test on a Mac. yamabiko refuses IPv6 while its
@@ -348,6 +366,12 @@ or have permission to use.
   <img src="https://raw.githubusercontent.com/AFK-in-RL/tsubasa/stats/stars.svg" alt="tsubasa: stars and forks over time" width="100%">
 </picture>
 
+## Support
+
+If tsubasa is useful to you, you can send USDT or USDC on Solana to
+`AQ4poB1f5ur8Q2AaRPVoMwq5ZkTLGYBMy7HPe3DW3YwQ`.
+It is a thank-you: it buys no support and no commercial licence.
+
 ## License
 
 The [PolyForm Noncommercial License 1.0.0](LICENSE)
@@ -361,9 +385,10 @@ service built on it, needs a separate licence from the author: ask through
 this repository's issues. Copies passed on carry the licence and the
 `Required Notice:` line in [NOTICE](NOTICE).
 
-The libraries it is built from keep their own licences (BSD-style: the Go
-standard library and golang.org/x); each release archive lists them, with
-their texts, in `THIRD-PARTY-LICENSES.txt`.
+The libraries it is built from keep their own licences (BSD-style for the Go
+standard library and golang.org/x, Apache 2.0 for gVisor and google/btree);
+each release archive lists them, with their texts, in
+`THIRD-PARTY-LICENSES.txt`.
 
 If you send a change, you agree that the author may distribute it under these
 terms and under any other terms, commercial licences included.

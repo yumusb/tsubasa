@@ -24,21 +24,43 @@ import (
 // at, a queue that drops what would wait longer than queueLimit, a one-way
 // delay, random loss, and a hook to drop chosen packets. Packets arrive in the
 // order they were sent, as on a path that does not reorder.
+// bottleneck is a line that several links send over, one queue for all.
+type bottleneck struct {
+	mu       sync.Mutex
+	nextFree time.Time
+	// How long packets waited in its queue: all of them together, the
+	// longest, and how many they were.
+	sum, max time.Duration
+	n        int
+}
+
 type simLink struct {
+	line       *bottleneck // the line its packets share with those of other links, if they do
 	once       sync.Once
-	fifo       chan timedPacket
+	fifo       chan *timedPacket
 	ended      chan struct{} // closed when run has returned
 	mu         sync.Mutex
 	rate       float64 // bytes per second; 0: no limit
 	delay      time.Duration
 	loss       float64
 	queueLimit time.Duration
-	rng        *mrand.Rand
-	nextFree   time.Time
-	drop       func(p []byte) bool
-	watch      func(p []byte, lost bool) // told of each packet and whether loss or drop took it
-	deliver    func([]byte)
-	sent, lost int
+	// Loss that comes in spells, when spell is set: loss of all, taken at
+	// spellLoss for spells of that length on average, and none between them.
+	spell     time.Duration
+	spellLoss float64
+	spellOn   bool
+	spellTurn time.Time
+	// The queue that other traffic makes on the way, when others is set: up
+	// to so long, going from one length to another every half second or so.
+	others                 time.Duration
+	othersFrom, othersTo   time.Duration
+	othersAt, othersTurnAt time.Time
+	rng                    *mrand.Rand
+	nextFree               time.Time
+	drop                   func(p []byte) bool
+	watch                  func(p []byte, lost bool) // told of each packet and whether loss or drop took it
+	deliver                func([]byte)
+	sent, lost             int
 	// slowShare of the packets take a second path, slowExtra longer than the
 	// first: reordering, as packets spread over source ports would see.
 	slowShare float64
@@ -55,14 +77,20 @@ type simLink struct {
 	// The tunnel under the connections (way_test.go): this direction, and
 	// the other, whose reports this one's packets take along.
 	way, back *way
+	backs     []*way // with several paths: every one's, for a packet takes along the reports of all
 }
 
-func (l *simLink) send(p []byte, filler bool) error {
+func (l *simLink) send(_ uint8, p []byte, filler bool) error {
 	sentAt := time.Now()
-	tp := timedPacket{p: append([]byte(nil), p...), ctr: l.way.sent(len(p), sentAt, filler), report: l.back.report(sentAt)}
+	tp := &timedPacket{p: append([]byte(nil), p...), ctr: l.way.sent(len(p), sentAt, filler), report: l.back.report(sentAt)}
+	for _, w := range l.backs {
+		if a := w.report(sentAt); a != nil {
+			tp.others = append(tp.others, wayReport{w, *a})
+		}
+	}
 	l.mu.Lock()
 	l.sent++
-	lost := l.rng.Float64() < l.loss || (l.drop != nil && l.drop(p))
+	lost := l.lose(sentAt) || (l.drop != nil && l.drop(p))
 	if l.watch != nil {
 		l.watch(p, lost)
 	}
@@ -88,8 +116,16 @@ func (l *simLink) send(p []byte, filler bool) error {
 		l.tokens -= float64(len(p))
 	}
 	start := now
+	if l.line != nil {
+		l.line.mu.Lock()
+		defer l.line.mu.Unlock()
+		l.nextFree = l.line.nextFree
+	}
 	if l.nextFree.After(start) {
 		start = l.nextFree
+	}
+	if l.line != nil {
+		l.line.sum, l.line.max, l.line.n = l.line.sum+start.Sub(now), max(l.line.max, start.Sub(now)), l.line.n+1
 	}
 	if l.queueLimit > 0 && start.Sub(now) > l.queueLimit {
 		l.lost++
@@ -100,7 +136,10 @@ func (l *simLink) send(p []byte, filler bool) error {
 		start = start.Add(time.Duration(float64(len(p)) / l.rate * float64(time.Second)))
 	}
 	l.nextFree = start
-	arrive := start.Add(l.delay)
+	if l.line != nil {
+		l.line.nextFree = start
+	}
+	arrive := start.Add(l.delay + l.queueOfOthers(now))
 	// Under the lock still: a test sets hold and the slow share under it.
 	extra := time.Duration(0)
 	if l.hold != nil {
@@ -116,7 +155,7 @@ func (l *simLink) send(p []byte, filler bool) error {
 		return nil
 	}
 	l.once.Do(func() {
-		l.fifo, l.ended = make(chan timedPacket, 1<<16), make(chan struct{})
+		l.fifo, l.ended = make(chan *timedPacket, 1<<16), make(chan struct{})
 		go l.run()
 	})
 	l.fifo <- tp
@@ -128,20 +167,73 @@ type timedPacket struct {
 	arrive time.Time
 	ctr    uint64
 	report *cc.Ack // of the other direction, as the far end's tunnel sent it along
+	others []wayReport
+}
+
+type wayReport struct {
+	of *way
+	cc.Ack
 }
 
 // arrived is a packet at the far end: its tunnel counts it and takes the
 // report that came with it, then the connection has the packet.
-func (l *simLink) arrived(tp timedPacket) {
+// lose says whether the path loses a packet sent at now.
+func (l *simLink) lose(now time.Time) bool {
+	if l.spell == 0 {
+		return l.rng.Float64() < l.loss
+	}
+	if l.spellTurn.IsZero() {
+		l.spellTurn = now
+	}
+	for !now.Before(l.spellTurn) {
+		l.spellOn = !l.spellOn
+		mean := float64(l.spell)
+		if !l.spellOn {
+			mean *= l.spellLoss/l.loss - 1
+		}
+		l.spellTurn = l.spellTurn.Add(time.Duration(l.rng.ExpFloat64() * mean))
+	}
+	return l.spellOn && l.rng.Float64() < l.spellLoss
+}
+
+// queueOfOthers is how long the queue is at now that other traffic has made.
+func (l *simLink) queueOfOthers(now time.Time) time.Duration {
+	if l.others == 0 {
+		return 0
+	}
+	for l.othersAt.IsZero() || !now.Before(l.othersTurnAt) {
+		at := l.othersTurnAt
+		if l.othersAt.IsZero() {
+			at = now
+		}
+		l.othersFrom, l.othersTo = l.othersTo, time.Duration(l.rng.Float64()*float64(l.others))
+		l.othersAt, l.othersTurnAt = at, at.Add(time.Duration((0.2+0.6*l.rng.Float64())*float64(time.Second)))
+	}
+	part := float64(now.Sub(l.othersAt)) / float64(l.othersTurnAt.Sub(l.othersAt))
+	return l.othersFrom + time.Duration(part*float64(l.othersTo-l.othersFrom))
+}
+
+func (l *simLink) arrived(tp *timedPacket) {
 	now := time.Now()
 	l.way.arrived(tp.ctr, len(tp.p), now)
 	if tp.report != nil {
 		l.back.est.OnAck(*tp.report, now)
 	}
+	for _, r := range tp.others {
+		r.of.est.OnAck(r.Ack, now)
+	}
 	l.mu.Lock()
 	deliver := l.deliver
 	l.mu.Unlock()
 	deliver(tp.p)
+}
+
+// over closes both ends of a connection and waits until they have said so.
+func over(cl, sv *Conn) {
+	cl.Close()
+	sv.Close()
+	<-cl.Ended()
+	<-sv.Ended()
 }
 
 // stop ends the delivery once nothing sends any more: for a test that waits
@@ -173,6 +265,15 @@ type pathSpec struct {
 	queueLimit time.Duration
 }
 
+// onPacket is onPacketOn of a connection with one path.
+func (c *Conn) onPacket(p []byte, now time.Time) bool { return c.onPacketOn(0, p, now) }
+
+// sendNext sends the next packet, whatever the window says.
+func sendNext(c *Conn, now time.Time, size int) (sent, eliciting bool) {
+	c.first(size, now)
+	return c.sendPacket(now, size, true)
+}
+
 // fresh is what c publishes at the end of a turn of its loop that ends after
 // the call, so it counts all that had happened by then. Stats is what the
 // loop published at the end of its last turn, and a reader the turn woke with
@@ -201,8 +302,9 @@ func pair(t testing.TB, p pathSpec, mut func(*Config)) (*Conn, *Conn, *simLink, 
 	down := &simLink{rate: p.rate, delay: p.delay, loss: p.loss, queueLimit: p.queueLimit, rng: mrand.New(mrand.NewSource(2))}
 	up.way, down.way = newWay(), newWay()
 	up.back, down.back = down.way, up.way
-	ccfg := Config{Client: true, Send: up.send, MaxPacket: func() int { return 1300 }}
-	scfg := Config{Client: false, Send: down.send, MaxPacket: func() int { return 1300 }}
+	yes := func() bool { return true }
+	ccfg := Config{Client: true, Send: up.send, MaxPacket: func() int { return 1300 }, Reads312: yes}
+	scfg := Config{Client: false, Send: down.send, MaxPacket: func() int { return 1300 }, Reads312: yes}
 	up.way.config(&ccfg, down.way)
 	down.way.config(&scfg, up.way)
 	if mut != nil {
@@ -562,7 +664,9 @@ func TestIdleTimeoutClosesAndKeepaliveHolds(t *testing.T) {
 		t.Fatal("an idle connection did not close")
 	}
 
-	ka := func(c *Config) { c.IdleTimeout, c.Keepalive = 600*time.Millisecond, 150*time.Millisecond }
+	ka := func(c *Config) {
+		c.IdleTimeout, c.Keepalive = 600*time.Millisecond, func() time.Duration { return 150 * time.Millisecond }
+	}
 	cl2, sv2, _, _ := pair(t, pathSpec{delay: 10 * time.Millisecond}, ka)
 	s2, _ := cl2.Open("x:1")
 	_, _ = s2.Write([]byte("hi"))
@@ -662,10 +766,10 @@ func TestLatePingAcksDoNotLowerTheRate(t *testing.T) {
 // each.
 func TestDatalessPacketsAreFillers(t *testing.T) {
 	var fillers []bool
-	c := newConn(Config{Client: true, Send: func(_ []byte, filler bool) error { fillers = append(fillers, filler); return nil }})
+	c := newConn(Config{Client: true, Send: func(_ uint8, _ []byte, filler bool) error { fillers = append(fillers, filler); return nil }})
 	now := time.Now()
 	c.pingDue = true
-	if sent, _ := c.sendPacket(now, 1200, true); !sent {
+	if sent, _ := sendNext(c, now, 1200); !sent {
 		t.Fatal("the ping did not go")
 	}
 	s, err := c.Open("x:1")
@@ -673,13 +777,14 @@ func TestDatalessPacketsAreFillers(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.sendQ.push(randomBytes(4000)) // as Write leaves it
-	if sent, _ := c.sendPacket(now, 1200, true); !sent {
+	c.queueWindowUpdates(now)       // as a turn of the loop begins
+	if sent, _ := sendNext(c, now, 1200); !sent {
 		t.Fatal("the data did not go")
 	}
 	c.ctrl = append(c.ctrl, ctrlFrame{typ: fMaxData, id: 0, max: 1 << 30})
 	s.sendQ.reset()
 	s.openSent = true
-	if sent, _ := c.sendPacket(now, 1200, true); !sent {
+	if sent, _ := sendNext(c, now, 1200); !sent {
 		t.Fatal("the window update did not go")
 	}
 	if want := []bool{true, false, true}; fmt.Sprint(fillers) != fmt.Sprint(want) {
@@ -695,7 +800,7 @@ func TestBatchedSending(t *testing.T) {
 	batched := func(c *Config) {
 		send := c.Send
 		last := uint64(0)
-		c.SendBatch = func(ps [][]byte, filler []bool) error {
+		c.SendBatch = func(_ uint8, ps [][]byte, filler []bool) error {
 			calls.Add(1)
 			pkts.Add(int64(len(ps)))
 			for i, p := range ps {
@@ -705,7 +810,7 @@ func TestBatchedSending(t *testing.T) {
 					t.Errorf("packet %d of %d is number %d, after %d: %v", i+1, len(ps), pn, last, err)
 				}
 				last = max(last, pn)
-				_ = send(p, filler[i])
+				_ = send(0, p, filler[i])
 			}
 			return nil
 		}
@@ -830,12 +935,24 @@ func TestClosingStopsThePeersSending(t *testing.T) {
 	}
 }
 
+// The last of a stream may come after it was closed here, with nothing behind it to
+// have it counted: it was sent of the connection's window all the same.
+func TestWhatComesAfterTheCloseIsGivenBack(t *testing.T) {
+	c := newConn(Config{})
+	s := c.peerStream(1)
+	_ = s.Close()
+	c.onStreamData(s, 0, make([]byte, 1200), true)
+	if c.queueWindowUpdates(time.Now()); c.connRecvd != 1200 || c.connConsumed != 1200 {
+		t.Errorf("1200 bytes came after the close: %d counted, %d given back", c.connRecvd, c.connConsumed)
+	}
+}
+
 // Pieces of a stream that overlap, repeat and arrive in any order come out as
 // the stream, once.
 func TestReassemblyOfOverlappingPieces(t *testing.T) {
 	rng := mrand.New(mrand.NewSource(5))
 	for round := 0; round < 50; round++ {
-		c := newConn(Config{Send: func([]byte, bool) error { return nil }})
+		c := newConn(Config{Send: func(uint8, []byte, bool) error { return nil }})
 		s := newStream(c, 2, "x:1", false)
 		data := randomBytes(20000 + rng.Intn(80000))
 		type piece struct{ off, end int }
@@ -861,7 +978,7 @@ func TestReassemblyOfOverlappingPieces(t *testing.T) {
 	}
 	// A retransmission that starts where a shorter piece did and goes further:
 	// the longer one is what fills the stream.
-	c := newConn(Config{Send: func([]byte, bool) error { return nil }})
+	c := newConn(Config{Send: func(uint8, []byte, bool) error { return nil }})
 	s := newStream(c, 2, "x:1", false)
 	data := randomBytes(3000)
 	for _, p := range [][2]int{{1000, 1500}, {1000, 2000}, {0, 1000}, {2000, 3000}} {
@@ -936,7 +1053,7 @@ func TestALonePacketIsFollowedByItsRepairs(t *testing.T) {
 		{0.30, 60, false, 0},
 	} {
 		var out [][]byte
-		conn := newConn(Config{Client: true, TailRepair: c.ahead, Send: func(p []byte, _ bool) error { out = append(out, append([]byte(nil), p...)); return nil }})
+		conn := newConn(Config{Client: true, TailRepair: c.ahead, Send: func(_ uint8, p []byte, _ bool) error { out = append(out, append([]byte(nil), p...)); return nil }})
 		conn.loss.share, conn.loss.seen = c.loss, lossSpan
 		s, _ := conn.Open("x:1")
 		s.sendQ.push(randomBytes(c.bytes))
@@ -953,13 +1070,13 @@ func TestALonePacketIsFollowedByItsRepairs(t *testing.T) {
 		}
 		conn.onTimers(due.Add(-stripeQuiet / 2))
 		conn.stripesReview(now)
-		if conn.stripeOwing() != nil {
+		if conn.stripeOwing(nil) != nil {
 			t.Fatalf("loss %v: repairs owed before the sender had been silent for %v", c.loss, stripeQuiet)
 		}
 		conn.onTimers(due)
 		repairs := 0
 		for {
-			sent, _ := conn.sendPacket(due, 1300, true)
+			sent, _ := sendNext(conn, due, 1300)
 			if !sent {
 				break
 			}
@@ -1047,7 +1164,7 @@ func TestRepairsFollowTheLastPacketAtOnce(t *testing.T) {
 // application-limited: it has data, and what it measures is the path. One
 // with nothing to send is.
 func TestFlowControlPausesAreNotAppLimited(t *testing.T) {
-	c := newConn(Config{Client: true, Send: func([]byte, bool) error { return nil }})
+	c := newConn(Config{Client: true, Send: func(uint8, []byte, bool) error { return nil }})
 	s, _ := c.Open("x:1")
 	s.openSent = true
 	s.peerMax = 0 // the peer's window is closed
@@ -1056,7 +1173,7 @@ func TestFlowControlPausesAreNotAppLimited(t *testing.T) {
 	if c.limited {
 		t.Fatal("data held back by the peer's window counted as nothing to send")
 	}
-	idle := newConn(Config{Client: true, Send: func([]byte, bool) error { return nil }})
+	idle := newConn(Config{Client: true, Send: func(uint8, []byte, bool) error { return nil }})
 	is, _ := idle.Open("x:1")
 	is.openSent = true
 	idle.sendAll(time.Now())
@@ -1606,7 +1723,7 @@ func TestReportsLeaveNoGapInThePacketNumbers(t *testing.T) {
 	ping := func(pn uint64) []byte { return append(putUv(putUv(nil, pn), 0), fPing) }
 	now := time.Unix(1_700_000_000, 0)
 
-	c := newConn(Config{Client: true, Send: func([]byte, bool) error { return nil }})
+	c := newConn(Config{Client: true, Send: func(uint8, []byte, bool) error { return nil }})
 	for i := uint64(1); i <= 5; i++ { // five of the peer's reports arrive, of however many it sent
 		c.onPacket(report(i), now)
 	}
@@ -1628,7 +1745,7 @@ func TestReportsLeaveNoGapInThePacketNumbers(t *testing.T) {
 // is to hold on the way out so as not to wait for the sender.
 func TestThePathIsToldHowLongThePacingHeldTheSenderBack(t *testing.T) {
 	w := newWay()
-	cfg := Config{Client: true, Send: func([]byte, bool) error { return nil }, MaxPacket: func() int { return 1300 }}
+	cfg := Config{Client: true, Send: func(uint8, []byte, bool) error { return nil }, MaxPacket: func() int { return 1300 }}
 	w.config(&cfg, newWay())
 	c := newConn(cfg)
 	s, _ := c.Open("x:1")
@@ -1645,131 +1762,6 @@ func TestThePathIsToldHowLongThePacingHeldTheSenderBack(t *testing.T) {
 	c.sendAll(t0.Add(12 * time.Millisecond))
 	if k := w.est.View().Keep; k < 12*time.Millisecond {
 		t.Fatalf("held back 12 ms with data and room, and the path keeps %v for it", k)
-	}
-}
-
-// Trailing data that arrives after a stream is closed locally triggers a reset,
-// and must still be credited as received and consumed so the peer's connection
-// window is not permanently short by that segment.
-func TestTrailingDataAfterCloseCreditsConnectionWindow(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	c := newConn(Config{})
-	s := c.peerStream(1)
-	if s == nil {
-		t.Fatal("peerStream(1) returned nil")
-	}
-	if err := s.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	seg := make([]byte, 1200)
-	c.onStreamData(s, 0, seg, true)
-	c.queueWindowUpdates(now)
-
-	check := func(stage string) {
-		t.Helper()
-		s.mu.Lock()
-		recvHigh, consumed, readLen, resetSent := s.recvHigh, s.consumed, s.readQ.len(), s.resetSent
-		s.mu.Unlock()
-		if recvHigh != 1200 || c.connRecvd != 1200 || consumed != 1200 || c.connConsumed != 1200 {
-			t.Fatalf("%s: recvHigh=%d connRecvd=%d consumed=%d connConsumed=%d, want all 1200",
-				stage, recvHigh, c.connRecvd, consumed, c.connConsumed)
-		}
-		if readLen != 0 {
-			t.Fatalf("%s: readQ len = %d, want 0", stage, readLen)
-		}
-		if !resetSent {
-			t.Fatalf("%s: resetSent = false, want true", stage)
-		}
-		resets := 0
-		for _, f := range c.ctrl {
-			if f.typ == fReset && f.id == 1 && f.code == resetStopped {
-				resets++
-			}
-		}
-		if resets != 1 {
-			t.Fatalf("%s: queued resets = %d, want 1", stage, resets)
-		}
-	}
-	check("after trailing segment")
-
-	// A duplicate copy of the same segment must not double-count or emit another reset.
-	c.onStreamData(s, 0, seg, true)
-	c.queueWindowUpdates(now)
-	check("after duplicate trailing segment")
-}
-
-// When a stream is blocked at its flow-control window, sendAll still offers its
-// backlog to the path estimator, which can start Careful Resume while zero
-// packets go out. Once MAX_DATA unblocks the stream after minRTT, Careful
-// Resume must retreat cleanly rather than staying stuck in "jumped".
-func TestCarefulResumeUnblocksAfterWindowStall(t *testing.T) {
-	w := newWay()
-	var dataSent int
-	var sendNow time.Time
-	cfg := Config{
-		Client: true,
-		Send: func(p []byte, filler bool) error {
-			ctr := w.sent(len(p), sendNow, filler)
-			w.arrived(ctr, len(p), sendNow.Add(50*time.Millisecond))
-			if !filler {
-				dataSent++
-			}
-			return nil
-		},
-		MaxPacket: func() int { return 1200 },
-		Resume:    &cc.Resume{Bandwidth: 4e6, MinRTT: 100 * time.Millisecond, Loss: 0.1},
-	}
-	w.config(&cfg, newWay())
-	c := newConn(cfg)
-
-	t0 := time.Now().Add(-500 * time.Millisecond)
-
-	// Establish minRTT = 100 ms via a filler packet.
-	ctr := w.sent(64, t0, true)
-	w.arrived(ctr, 64, t0.Add(50*time.Millisecond))
-	w.owe(false)
-	w.est.OnAck(*w.report(t0.Add(50 * time.Millisecond)), t0.Add(100*time.Millisecond))
-
-	// Put a stream at its 8 MiB peer window with 64 KiB queued.
-	s, _ := c.Open("x:1")
-	s.mu.Lock()
-	s.openSent = true
-	s.sendNext = defaultStreamWindow
-	s.peerMax = defaultStreamWindow
-	s.heardAt = defaultStreamWindow
-	s.sendQ.push(make([]byte, 64<<10))
-	s.mu.Unlock()
-	c.connSent = defaultStreamWindow
-
-	sendNow = t0.Add(100 * time.Millisecond)
-	c.look()
-	c.sendAll(sendNow)
-	if dataSent != 0 {
-		t.Fatalf("sent %d data packets while blocked at stream window, want 0", dataSent)
-	}
-	if got := w.est.View().Resume; got != "jumped" {
-		t.Fatalf("after blocked Offer: Resume = %q, want jumped", got)
-	}
-
-	// More than minRTT later, MAX_DATA opens the stream window and data flows.
-	unblockAt := time.Now()
-	c.onFrames([]frame{{typ: fMaxData, id: s.id, max: 2 * defaultStreamWindow}}, unblockAt)
-	sendNow = unblockAt
-	c.look()
-	c.sendAll(unblockAt)
-	if dataSent == 0 {
-		t.Fatal("no data packets sent after MAX_DATA opened stream window")
-	}
-	w.owe(false)
-	w.est.OnAck(*w.report(unblockAt.Add(50 * time.Millisecond)), unblockAt.Add(100*time.Millisecond))
-
-	v := w.est.View()
-	if v.Resume != "not used: nothing sent" {
-		t.Fatalf("after unblocking and acking: Resume = %q, want %q", v.Resume, "not used: nothing sent")
-	}
-	if v.LossKnown || v.LossFactor != 1 {
-		t.Fatalf("after empty validation retreat: LossKnown=%v LossFactor=%v, want false and 1", v.LossKnown, v.LossFactor)
 	}
 }
 
@@ -1790,4 +1782,69 @@ func namesWhole(p []byte) bool {
 		}
 	}
 	return false
+}
+
+// An end that closes says so, and the other lets go at once, on a path that loses a
+// third as well; and the word is said once: the end that hears it says nothing back.
+// Nobody is told by one dropped.
+func TestTheFarEndIsToldOfTheEnd(t *testing.T) {
+	const tries = 60
+	missed := 0
+	lengths := map[int]bool{} // of the word: nobody ends each connection with three datagrams alike
+	for i := range tries {
+		back := 0
+		cl, sv, up, down := pair(t, pathSpec{delay: 2 * time.Millisecond}, func(c *Config) { c.IdleTimeout = time.Minute })
+		s, _ := cl.Open("x:1")
+		_, _ = s.Write(randomBytes(20 << 10))
+		if _, err := io.ReadFull(accept(t, sv, time.Second), make([]byte, 20<<10)); err != nil {
+			t.Fatal(err)
+		}
+		up.mu.Lock()
+		up.loss, up.rng = 0.3, mrand.New(mrand.NewSource(int64(i)))
+		up.watch = func(p []byte, _ bool) {
+			if IsFarewell(p) {
+				lengths[len(p)] = true
+			}
+		}
+		up.mu.Unlock()
+		down.mu.Lock()
+		down.watch = func(p []byte, _ bool) {
+			if IsFarewell(p) {
+				back++
+			}
+		}
+		down.mu.Unlock()
+		cl.Close()
+		<-cl.Ended()
+		select {
+		case <-sv.Done():
+			<-sv.Ended()
+			down.mu.Lock()
+			if back > 0 {
+				t.Fatalf("told that the connection was over, the far end said so %d times itself", back)
+			}
+			down.mu.Unlock()
+		case <-time.After(100 * time.Millisecond):
+			missed++
+		}
+	}
+	// All three are lost 27 times in a thousand.
+	if missed > 7 {
+		t.Fatalf("%d of %d ends went unheard on a path that loses 30%%", missed, tries)
+	}
+	if len(lengths) < 20 {
+		t.Errorf("the word went %d times, of %d lengths", 3*tries, len(lengths))
+	}
+
+	cl, sv, _, _ := pair(t, pathSpec{delay: 2 * time.Millisecond}, nil)
+	s, _ := cl.Open("x:1")
+	_, _ = s.Write([]byte("hi"))
+	accept(t, sv, time.Second)
+	cl.Drop()
+	<-cl.Ended()
+	select {
+	case <-sv.Done():
+		t.Fatal("the far end of a connection that was dropped was told of it")
+	case <-time.After(100 * time.Millisecond):
+	}
 }

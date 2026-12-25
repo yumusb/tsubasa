@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -37,7 +38,8 @@ type HostRoutes struct {
 	mine    map[netip.Addr]routeSpec
 }
 
-var errHostRouteTaken = errors.New("a route for the address is there already and is not this run's")
+// ErrHostRouteTaken is Set's of an address that has a route which is not this run's.
+var ErrHostRouteTaken = errors.New("a route for the address is there already and is not this run's")
 
 func newHostRoutes(tunnel, direct routeSpec, add func(routeSpec) (bool, error), del func(routeSpec) error, j *hostJournal) *HostRoutes {
 	return &HostRoutes{tunnel: tunnel, direct: direct, add: add, del: del, journal: j, mine: map[netip.Addr]routeSpec{}}
@@ -81,7 +83,7 @@ func (h *HostRoutes) Set(a netip.Addr, viaTunnel bool) error {
 			h.journal.note('-', spec) // not made by this run: not this run's to remove
 		}
 		if err == nil {
-			err = errHostRouteTaken
+			err = ErrHostRouteTaken
 		}
 		return fmt.Errorf("netcfg: route %s: %w", prefix, err)
 	}
@@ -287,4 +289,26 @@ func openHostJournal(path string, boot int64, snapshot routeSnapshot, del func(r
 		return nil
 	}
 	return &hostJournal{path: path, boot: boot, f: f, lines: 1, live: map[routeSpec]bool{}}
+}
+
+// Near says whether no gateway leads to a: it is of this machine, or on a network that
+// one of its interfaces but tunName is on. The route there is narrower than any of a
+// tunnel's, and one of its own by the gateway would only be a detour.
+func Near(tunName string, a netip.Addr) bool {
+	if a.IsLoopback() {
+		return true
+	}
+	ifaces, _ := net.Interfaces()
+	for _, ifc := range ifaces {
+		if ifc.Name == tunName || ifc.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, _ := ifc.Addrs()
+		for _, on := range addrs {
+			if p, err := netip.ParsePrefix(on.String()); err == nil && p.Contains(a) {
+				return true
+			}
+		}
+	}
+	return false
 }

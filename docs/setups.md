@@ -11,7 +11,7 @@ last column is where the speed on a bad path comes from
 | some of it by one server, some by another | yamabiko, with a lane for each | `tsubasa-tun` with `-streams` on each | **streams** |
 | the TV and the console at home as well | yamabiko on a Linux machine, with `[gateway]` | `tsubasa-tun` with `-streams` | **streams** |
 | all traffic of a server or a small box, nothing sorted | `tsubasa-tun -mode client` | `tsubasa-tun` | packets |
-| machines that reach each other | yamabiko or `tsubasa-tun -mode client` | `tsubasa-tun` with `-client-to-client` | packets |
+| clients of one server reaching each other | yamabiko or `tsubasa-tun -mode client` | `tsubasa-tun` with `-client-to-client` | packets |
 | one application's UDP: a WireGuard peer, a game | `tsubasa-client` | `tsubasa-server` | packets |
 
 - [Why yamabiko](#why-yamabiko)
@@ -41,13 +41,15 @@ On Linux, as root, with its UDP port open in the firewall:
 
 ```sh
 TSUBASA_PASSWORD='a long random secret' \
-  tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
+  tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -streams -multi
 ```
 
 `-gateway` sends on what comes as packets (UDP, DNS) and `-streams` opens the
-TCP connections; an exit wants both. For more than one client add `-multi`,
-and give each client a `tun-addr` of its own, or list them with a password
-each in a `-peers` file.
+TCP connections; an exit wants both. (One older than 312.25 needs `-obfs` too,
+where its clients obfuscate.) `-multi` takes more than one client, each with a
+`tun-addr` of its own (yamabiko picks one when a link is pasted into it), or list
+them with a password each in a `-peers` file. Without it two clients take turns,
+and answers to UDP go to the wrong one.
 
 What a client pastes into yamabiko's panel, the same command prints with
 `-link server.example` added, the address the server is reached at: one
@@ -91,18 +93,21 @@ Routers send flows over different links by their addresses and ports, and the
 links lose differently. One yamabiko can use several:
 
 - `paths = 4` in its configuration opens four flows from different ports;
-- `-listen :15300-15307` on the server gives them eight ports to go to.
+- `-listen :15300-15307` on the server gives them eight ports to go to;
+- `also=` in the node's link names another address of the same server, its IPv6
+  one say, or a host that forwards to it.
 
-It measures each and sends by those that lose least, each way on its own. One
-process does this for one server. Several processes to the same server measure
-nothing of each other.
+It measures each. TCP as streams goes by all that add something, and the rest by
+those that lose least, each way on its own. One process does this for one
+server. Several processes to the same server measure nothing of each other.
 
 For several servers, put them all into one yamabiko: `nodes`, with a lane for
 whatever should go by a particular one.
 
 ## Machines that reach each other
 
-Clients of one server can reach each other at their inner addresses, when
+**Clients of one server** can reach each other through it at their inner
+addresses, when
 
 - the server runs with `-client-to-client`, and with `-multi` or `-peers`;
 - each has an inner address of its own (`tun-addr`, `-tun-addr`).
@@ -112,9 +117,9 @@ same either way, and the server needs both kinds of address.
 
 What they send each other goes through the server; there is no direct
 connection between them. It is all or nothing: there are no rules for who may
-reach whom. Clients of different servers do not reach each other. A machine's
-own firewall has the last word, and Windows often counts the adapter as a
-public network, where it lets nothing in.
+reach whom. Clients of different servers do not reach each other this way. A
+machine's own firewall has the last word, and Windows often counts the adapter
+as a public network, where it lets nothing in.
 
 Without `-client-to-client` the server keeps its clients apart, and says in its
 log what it dropped.
@@ -168,13 +173,12 @@ To find out which you have:
 
 With the line there and still slow:
 
-- **It is a download over HTTP/3.** That is UDP, and goes as packets. A
-  browser with QUIC turned off fetches the same over TCP.
+- **It is a download over HTTP/3.** That is UDP, and goes as packets. With its
+  adapter yamabiko has browsers use TCP instead; one of 310.34 or older does not,
+  and neither does its proxy: turn QUIC off in the browser there.
 - **Uploads are slow, or everything waits while one runs.** Tell yamabiko the
   line's upload speed: `max-rate = "30M"`. At the server, `-max-rate` does the
   same for a port that is sold at some speed.
-- **`paths` is above 1.** A stream keeps to one path; 1 is the setting to
-  start from.
 - **One end is older than the other.** Upgrade both.
 
 ## When it does not come up
@@ -183,7 +187,6 @@ With the line there and still slow:
 |---|---|
 | `no config found` | there is no `yamabiko.toml` in the directory yamabiko was started from: name the file with `-config`. On a Mac a double click starts it from your home directory |
 | `array missing closing ]` | the bracket is missing; or, in releases up to 301.01, the array runs over several lines: write it on one |
-| `dial tcp …: connection refused` | the server takes UDP. Set `transport = "udp"`, and take `transport=tcp` out of a node's link. If the server does not answer then, look at the port in the firewall, the password, `-obfs` at one end and not at the other, or a server with several addresses (above) |
 | `open TUN (needs root …)` | no root, or no `/dev/net/tun` |
 | `this host has no IPv4 default route` | the server runs, and sends nothing on by IPv4 |
 | `-client-to-client lets them through` | one client sent to another, and the server keeps them apart |

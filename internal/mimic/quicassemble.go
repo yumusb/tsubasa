@@ -3,7 +3,6 @@
 package mimic
 
 import (
-	"crypto/rand"
 	"errors"
 	mrand "math/rand/v2"
 )
@@ -26,6 +25,7 @@ type FlightParams struct {
 	SCID         []byte // the Source Connection ID; empty for the captured Chrome
 	DatagramSize int    // pad every datagram to this; 1250 for the captured Chrome
 	FirstPacket  uint64 // the first packet number (the next datagram uses the next number)
+	Token        []byte // that the site gave the browser the last time, if any
 
 	// Rand, when set, lays each datagram's frames out like a browser's: the
 	// stream cut into several CRYPTO frames with PING and PADDING scattered among
@@ -35,10 +35,10 @@ type FlightParams struct {
 }
 
 // initialHeaderOverhead is the bytes an Initial packet's long header takes
-// before its payload, for the given connection IDs, a zero-length token written
-// in one byte, a two-byte length field and a one-byte packet number.
-func initialHeaderOverhead(dcid, scid []byte) int {
-	return 1 + 4 + 1 + len(dcid) + 1 + len(scid) + 1 + 2 + 1
+// before its payload, for the given connection IDs and token, a two-byte length
+// field and a one-byte packet number.
+func initialHeaderOverhead(dcid, scid, token []byte) int {
+	return 1 + 4 + 1 + len(dcid) + 1 + len(scid) + varintLen(uint64(len(token))) + len(token) + 2 + 1
 }
 
 // AssembleClientInitial returns the datagrams of a client's Initial flight
@@ -62,7 +62,7 @@ func assembleInitial(keys InitialKeys, stream []byte, p FlightParams, lead []byt
 	if len(p.DCID) > 20 || len(p.SCID) > 20 {
 		return nil, errors.New("mimic: connection ID longer than QUIC allows")
 	}
-	overhead := initialHeaderOverhead(p.DCID, p.SCID)
+	overhead := initialHeaderOverhead(p.DCID, p.SCID, p.Token)
 	room := p.DatagramSize - overhead - keys.aead.Overhead() // frame bytes per datagram
 	if room < 64 {
 		return nil, errors.New("mimic: DatagramSize too small for the headers")
@@ -117,7 +117,7 @@ func assembleInitial(keys InitialKeys, stream []byte, p FlightParams, lead []byt
 		}
 		// The Length field counts the packet number and the payload-with-tag
 		// (RFC 9000 section 17.2): a one-byte packet number here.
-		hdr := buildInitialHeader(p.DCID, p.SCID, 1+len(frames)+keys.aead.Overhead(), pn)
+		hdr := buildInitialHeader(p.DCID, p.SCID, p.Token, 1+len(frames)+keys.aead.Overhead(), pn)
 		pkt, err := keys.Seal(hdr, 1, pn, frames)
 		if err != nil {
 			return nil, err
@@ -132,16 +132,16 @@ func assembleInitial(keys InitialKeys, stream []byte, p FlightParams, lead []byt
 }
 
 // buildInitialHeader writes the unprotected long header of an Initial packet
-// through a one-byte packet number: a zero-length token, the payload length
-// (which must count the packet number and the tag) in two bytes.
-func buildInitialHeader(dcid, scid []byte, payloadLen int, pn uint64) []byte {
+// through a one-byte packet number: the token, the payload length (which must
+// count the packet number and the tag) in two bytes.
+func buildInitialHeader(dcid, scid, token []byte, payloadLen int, pn uint64) []byte {
 	h := []byte{0xc0} // long header, fixed bit, type Initial, a one-byte packet number
 	h = append(h, 0, 0, 0, 1)
 	h = append(h, byte(len(dcid)))
 	h = append(h, dcid...)
 	h = append(h, byte(len(scid)))
 	h = append(h, scid...)
-	h = append(h, 0)                           // token length 0
+	h = append(appendVarint(h, uint64(len(token)), 0), token...)
 	h = appendVarint(h, uint64(payloadLen), 2) // length, in two bytes as browsers write it
 	return append(h, byte(pn))
 }
@@ -234,13 +234,4 @@ func ReadClientInitial(datagrams [][]byte) (hello, scid []byte, err error) {
 		return nil, nil, err
 	}
 	return raw[:n], scid, nil
-}
-
-// RandConnID returns n random bytes for a connection ID.
-func RandConnID(n int) ([]byte, error) {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return nil, err
-	}
-	return b, nil
 }

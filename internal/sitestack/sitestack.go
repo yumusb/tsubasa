@@ -8,19 +8,19 @@ package sitestack
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"net"
 	"sync"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/ferry"
+
 	"github.com/sagernet/gvisor/pkg/buffer"
 	"github.com/sagernet/gvisor/pkg/tcpip"
-	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
 	"github.com/sagernet/gvisor/pkg/tcpip/header"
 	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
 	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv4"
+	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv6"
 	"github.com/sagernet/gvisor/pkg/tcpip/stack"
 	"github.com/sagernet/gvisor/pkg/tcpip/transport/tcp"
 	"github.com/sagernet/gvisor/pkg/waiter"
@@ -51,16 +51,17 @@ type Stack struct {
 }
 
 // New is a stack whose connections go to site (host:port, over TCP); out
-// puts on the wire a whole IPv4 packet it sends.
+// puts on the wire a whole IP packet it sends.
 func New(site string, out func([]byte) error) (*Stack, error) {
 	if _, _, err := net.SplitHostPort(site); err != nil {
 		return nil, fmt.Errorf("sitestack: site %q: %w", site, err)
 	}
 	st := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
 	})
 	ep := channel.New(512, mtu, "")
+	ep.LinkEPCapabilities = stack.CapabilityRXChecksumOffload // whoever injects has looked; a packet joined of several has none that is right
 	ok := false
 	defer func() {
 		if !ok {
@@ -78,7 +79,7 @@ func New(site string, out func([]byte) error) (*Stack, error) {
 	if err := st.SetSpoofing(nicID, true); err != nil {
 		return nil, tcpErr("spoofing", err)
 	}
-	st.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	st.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}, {Destination: header.IPv6EmptySubnet, NIC: nicID}})
 	// As a Linux server's TCP does by default: SACK, CUBIC, a receive buffer
 	// that grows, and that buffer's window scale.
 	sack := tcpip.TCPSACKEnabled(true)
@@ -100,14 +101,18 @@ func New(site string, out func([]byte) error) (*Stack, error) {
 	return s, nil
 }
 
-// Inject takes a packet of a stranger's flow, as it came: a whole IPv4
-// packet. The caller must not touch pkt again.
+// Inject takes a packet of a stranger's flow, as it came: a whole IP
+// packet, whose checksum has been looked at. The caller must not touch pkt again.
 func (s *Stack) Inject(pkt []byte) {
-	if len(pkt) == 0 || pkt[0]>>4 != 4 || s.ctx.Err() != nil {
+	if len(pkt) == 0 || s.ctx.Err() != nil {
 		return
 	}
+	proto := header.IPv4ProtocolNumber
+	if pkt[0]>>4 == 6 {
+		proto = header.IPv6ProtocolNumber
+	}
 	pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(pkt)})
-	s.ep.InjectInbound(header.IPv4ProtocolNumber, pkb)
+	s.ep.InjectInbound(proto, pkb)
 	pkb.DecRef()
 }
 
@@ -146,12 +151,12 @@ func (s *Stack) onFlow(r *tcp.ForwarderRequest) {
 	go func() {
 		defer s.wg.Done()
 		defer func() { <-s.flows }()
-		s.carry(gonet.NewTCPConn(&wq, ep))
+		s.carry(ferry.StackTCP(&wq, ep))
 	}()
 }
 
 // carry splices a stranger's connection with one to the site, until either
-// end closes.
+// end closes, or is cut, as the stranger would see it of the site.
 func (s *Stack) carry(stranger net.Conn) {
 	defer stranger.Close()
 	ctx, cancel := context.WithTimeout(s.ctx, dialWait)
@@ -163,22 +168,7 @@ func (s *Stack) carry(stranger net.Conn) {
 	defer site.Close()
 	stop := context.AfterFunc(s.ctx, func() { _ = stranger.Close(); _ = site.Close() })
 	defer stop()
-	done := make(chan struct{}, 2)
-	half := func(dst, src net.Conn) {
-		if _, err := io.Copy(dst, src); err != nil && !errors.Is(err, net.ErrClosed) {
-			_ = dst.Close()
-			_ = src.Close()
-		} else if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		} else {
-			_ = dst.Close()
-		}
-		done <- struct{}{}
-	}
-	go half(site, stranger)
-	go half(stranger, site)
-	<-done
-	<-done
+	ferry.Join(stranger, site)
 }
 
 // Close ends the stack and every stranger's connection.

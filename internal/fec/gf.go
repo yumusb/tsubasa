@@ -187,7 +187,7 @@ func scale(v []byte, c byte) {
 // seeds are dependent over GF(2) are dependent equations, and no more than 33
 // seeds can be independent: a generation that needs more repairs than that
 // never decodes, and one that needs a score of them decodes only if its seeds
-// happen to be independent. Seeds spread by a hash (repairSeed) make the
+// happen to be independent. Seeds spread by a hash (RepairSeed) make the
 // latter likely; mixed (splitmix64), which peers must agree to use, removes
 // the limit.
 func fillCoeffs(dst []byte, seed uint32, mixed bool) {
@@ -235,18 +235,4 @@ func fillCoeffsMixed(dst []byte, seed uint32) {
 			}
 		}
 	}
-}
-
-// genCoeffsMixed derives n non-zero coefficients through splitmix64.
-func genCoeffsMixed(seed uint32, n int) []byte {
-	out := make([]byte, (n+7)&^7)
-	fillCoeffsMixed(out, seed)
-	return out[:n]
-}
-
-// coeffsFor returns the coefficient row of a repair under either scheme.
-func coeffsFor(seed uint32, n int, mixed bool) []byte {
-	out := make([]byte, n)
-	fillCoeffs(out, seed, mixed)
-	return out
 }

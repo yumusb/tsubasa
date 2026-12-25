@@ -4,6 +4,8 @@ package faketcp
 
 import (
 	"crypto/rand"
+	"hash/maphash"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -26,19 +28,40 @@ import (
 // sent again, and what is acknowledged is the highest byte seen, holes or
 // not.
 const (
-	mss       = 1460  // on an Ethernet path
-	synWindow = 64240 // 44 segments, on a SYN and a SYN-ACK alike
-
 	dialerTTL    = 128
 	dialerScale  = 8
-	dialerWindow = 262656     // what Windows offers once the handshake is over
+	dialerWindow = 256 << 10  // what Windows offers once the handshake is over, up to whole segments
 	dialerMost   = 65535 << 8 // and the most its window grows to
 
-	listenerTTL    = 64
-	listenerScale  = 7
-	listenerWindow = 64128   // 64240 to its scale
-	listenerMost   = 3 << 20 // half of Linux's largest receive buffer
+	listenerTTL   = 64
+	listenerScale = 7
+	listenerMost  = 3 << 20 // half of Linux's largest receive buffer
+
+	sixTTL = 64 // of both over IPv6: Linux's own, and Windows' where the router says so, as most do
 )
+
+// mssTo is how much a segment to ip carries on an Ethernet path.
+func mssTo(ip netip.Addr) uint32 {
+	if ip.Is4() {
+		return 1500 - ipv4HdrLen - tcpHdrLen
+	}
+	return 1500 - ipv6HdrLen - tcpHdrLen
+}
+
+// whole is n down to a multiple of unit.
+func whole(n, unit uint32) uint32 { return n / unit * unit }
+
+// synWindow is the window on a SYN and a SYN-ACK alike: whole segments under 64 KB.
+func (e *Endpoint) synWindow() uint32 { return whole(65535, mssTo(e.remoteIP)) }
+
+// firstWindow is what each offers once the handshake is over.
+func (e *Endpoint) firstWindow() uint32 {
+	if e.isServer {
+		return whole(e.synWindow(), 1<<listenerScale)
+	}
+	mss := mssTo(e.remoteIP)
+	return whole(whole(dialerWindow+mss-1, mss), 1<<dialerScale)
+}
 
 // offer is what a SYN's options ask for.
 type offer struct {
@@ -78,10 +101,11 @@ func parseOffer(opts []byte) offer {
 // Windows orders them; the listener's as Linux does, with what the dialer
 // asked for and no more.
 func (e *Endpoint) synOptions() []byte {
+	mss := mssTo(e.remoteIP)
+	o := []byte{2, 4, byte(mss >> 8), byte(mss)}
 	if !e.isServer {
-		return []byte{2, 4, mss >> 8, mss & 0xFF, 1, 3, 3, dialerScale, 1, 1, 4, 2}
+		return append(o, 1, 3, 3, dialerScale, 1, 1, 4, 2)
 	}
-	o := []byte{2, 4, mss >> 8, mss & 0xFF}
 	if e.peer.sack {
 		o = append(o, 1, 1, 4, 2)
 	}
@@ -109,13 +133,10 @@ func (e *Endpoint) scale() uint8 {
 // a stack tunes it, each time half of it has arrived.
 func (e *Endpoint) windowField(flags uint8) uint16 {
 	if flags&flagSYN != 0 {
-		return synWindow
+		return uint16(e.synWindow())
 	}
 	if e.win == 0 {
-		e.win = dialerWindow
-		if e.isServer {
-			e.win = listenerWindow
-		}
+		e.win = e.firstWindow()
 	}
 	free := e.win - min(e.unread, e.win/4)
 	e.unread = 0
@@ -155,7 +176,10 @@ func (e *Endpoint) ident(flags uint8) uint16 {
 }
 
 func (e *Endpoint) ttl() uint8 {
-	if e.isServer {
+	switch {
+	case !e.remoteIP.Is4():
+		return sixTTL
+	case e.isServer:
 		return listenerTTL
 	}
 	return dialerTTL
@@ -165,15 +189,17 @@ func (e *Endpoint) ttl() uint8 {
 // differ from a Linux server's: every packet says "don't fragment"; a SYN-ACK
 // has IP identification 0 and Linux's window, 65535 rounded down to whole
 // segments (64240, or 65160 with timestamps, which take 12 bytes of each);
-// later packets count their identification up from a start drawn per flow.
+// later packets count their identification up from a start drawn per flow. Over
+// IPv6 a flow's packets have a label in its place, the same on all.
 type LinuxLook struct {
+	seed  maphash.Seed
 	mu    sync.Mutex
 	ids   map[flowKey]*flowID
 	swept time.Time
 }
 
 type flowKey struct {
-	peer       [4]byte
+	peer       netip.Addr
 	local, far uint16
 }
 
@@ -183,7 +209,9 @@ type flowID struct {
 }
 
 // NewLinuxLook is a LinuxLook with no connection seen yet.
-func NewLinuxLook() *LinuxLook { return &LinuxLook{ids: make(map[flowKey]*flowID)} }
+func NewLinuxLook() *LinuxLook {
+	return &LinuxLook{seed: maphash.MakeSeed(), ids: make(map[flowKey]*flowID)}
+}
 
 // Out is pkt as a Linux server would have sent it; a packet it cannot read,
 // as it came.
@@ -194,6 +222,7 @@ func (l *LinuxLook) Out(pkt []byte) []byte {
 	}
 	now := time.Now()
 	key := flowKey{s.dstIP, s.srcPort, s.dstPort}
+	s.label = uint32(maphash.Comparable(l.seed, key)>>44) | 1
 	l.mu.Lock()
 	if now.Sub(l.swept) > time.Minute {
 		for k, f := range l.ids {
@@ -205,10 +234,11 @@ func (l *LinuxLook) Out(pkt []byte) []byte {
 	}
 	if s.flags&flagSYN != 0 {
 		s.id = 0
-		s.window = synWindow
+		mss := mssTo(s.dstIP)
 		if parseOffer(s.options).ts {
-			s.window = 65535 / (mss - 12) * (mss - 12)
+			mss -= 12
 		}
+		s.window = uint16(whole(65535, mss))
 		delete(l.ids, key)
 	} else {
 		f := l.ids[key]

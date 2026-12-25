@@ -21,12 +21,6 @@ type wireConn interface {
 	Close() error
 }
 
-// batchWire is an optional wireConn capability for sending multiple datagrams
-// in one system call (sendmmsg on Linux).
-type batchWire interface {
-	WriteBatch(pkts [][]byte) error
-}
-
 // plainWire is a wireConn over a connected datagram socket (UDP or fake-TCP) with
 // no obfuscation.
 type plainWire struct{ c wireConn }
@@ -35,18 +29,6 @@ func (w plainWire) Read(p []byte) (int, error)        { return w.c.Read(p) }
 func (w plainWire) Write(p []byte) (int, error)       { return w.c.Write(p) }
 func (w plainWire) SetReadDeadline(t time.Time) error { return w.c.SetReadDeadline(t) }
 func (w plainWire) Close() error                      { return w.c.Close() }
-
-func (w plainWire) WriteBatch(pkts [][]byte) error {
-	if bw, ok := w.c.(batchWire); ok {
-		return bw.WriteBatch(pkts)
-	}
-	for _, p := range pkts {
-		if _, err := w.c.Write(p); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
 // writeBare sends b bare where the wire is a chain's channel, and as Write
 // does elsewhere.
@@ -57,49 +39,44 @@ func (w plainWire) writeBare(b []byte) (int, error) {
 	return w.c.Write(b)
 }
 
-// obfsWire wraps a connected datagram socket (UDP or fake-TCP), obfuscating writes
-// and de-obfuscating reads with the PSK-keyed Obfuscator. A datagram too short to
-// be one of ours is skipped, not reported: the relay loops take a read error for a
-// broken socket and reconnect.
-type obfsWire struct {
+// shapedWire wraps a connected datagram socket (UDP or fake-TCP): what is written
+// goes out under s, and what is read has s taken off. A datagram that is not one of
+// s's -- a stray, a late copy of the server's handshake flight -- is passed over and
+// not reported: the relay loops take a read error for a broken socket and reconnect.
+type shapedWire struct {
 	c wireConn
-	o *obfs.Obfuscator
+	s wireShaper
 }
 
-// obfsPool hands each Read and Write its own scratch buffer so two goroutines
-// reading the same wire (pumpWire and drainOld during a make-before-break
-// re-handshake) never share one, while still reusing buffers across them to avoid
-// a 64 KiB allocation per packet.
-var obfsPool = sync.Pool{New: func() any { b := make([]byte, maxDatagram+64); return &b }}
+// shapePool is where a datagram is wrapped on its way out.
+var shapePool = sync.Pool{New: func() any { b := make([]byte, wrapRoom+maxDatagram); return &b }}
 
-func (w *obfsWire) Read(p []byte) (int, error) {
-	bp := obfsPool.Get().(*[]byte)
-	defer obfsPool.Put(bp)
-	buf := *bp
+// Read reads into p and unwraps there: several goroutines may read one wire (pumpWire
+// and drainOld while a session is made in another's place), each with a p of its own.
+func (w *shapedWire) Read(p []byte) (int, error) {
 	for {
-		n, err := w.c.Read(buf)
+		n, err := w.c.Read(p)
 		if err != nil {
 			return 0, err // propagate timeouts etc. unchanged
 		}
-		inner, derr := w.o.UnwrapTo(p, buf[:n])
-		if derr != nil {
-			continue // a stray; the read deadline still bounds the wait
-		}
-		return len(inner), nil
+		if inner, err := w.s.UnwrapIn(p[:n]); err == nil {
+			return copy(p, inner), nil
+		} // else the read deadline still bounds the wait
 	}
 }
 
-func (w *obfsWire) Write(p []byte) (int, error) {
-	bp := obfsPool.Get().(*[]byte)
-	defer obfsPool.Put(bp)
-	if _, err := w.c.Write(w.o.WrapTo(*bp, p)); err != nil {
+func (w *shapedWire) Write(p []byte) (int, error) {
+	bp := shapePool.Get().(*[]byte)
+	defer shapePool.Put(bp)
+	b := (*bp)[:wrapRoom+copy((*bp)[wrapRoom:], p)]
+	if _, err := w.c.Write(w.s.WrapIn(b, wrapRoom)); err != nil {
 		return 0, err
 	}
 	return len(p), nil
 }
 
-func (w *obfsWire) SetReadDeadline(t time.Time) error { return w.c.SetReadDeadline(t) }
-func (w *obfsWire) Close() error                      { return w.c.Close() }
+func (w *shapedWire) SetReadDeadline(t time.Time) error { return w.c.SetReadDeadline(t) }
+func (w *shapedWire) Close() error                      { return w.c.Close() }
 
 // obfsMode maps Config.ObfsPrefix to an obfs.Mode.
 func (c Config) obfsMode() obfs.Mode {
@@ -120,60 +97,49 @@ func (c Config) newObf() *obfs.Obfuscator {
 	return nil
 }
 
-// wrapWire turns a freshly-dialed UDP socket into a wireConn, adding the
-// obfuscation layer when cfg.Obfs is set. If obf is non-nil it is reused (so
-// the caller's persistent, possibly-tuned shaping mode carries across a
-// reconnect); otherwise a fresh obfuscator is derived from cfg.
-func wrapWire(c wireConn, cfg Config, obf *obfs.Obfuscator) wireConn {
+// shaper is what stands between a client of c and the wire: what the datagrams of a
+// handshake go in, and the packets of a session, or, short, of one with short headers
+// (crypto.Cap312). If obf is non-nil it is reused (so the caller's persistent,
+// possibly-tuned shaping mode carries across a reconnect); otherwise a fresh obfuscator
+// is derived from c.
+func (c Config) shaper(obf *obfs.Obfuscator, short bool) wireShaper {
+	var s wireShaper = unwrapped{}
+	switch {
+	case c.lookSegments():
+		s = mimic.NewRecordShaper(c.PSK)
+	case c.lookQUIC():
+		s = mimic.NewDataShaper(c.PSK, true)
+	case c.Obfs && obf != nil:
+		s = obf
+	case c.Obfs:
+		s = obfs.New(c.PSK, c.obfsMode())
+	}
+	if short {
+		return shorter(s)
+	}
+	return s
+}
+
+// shorter is s for the packets of a session with short headers.
+func shorter(s wireShaper) wireShaper {
+	switch s := s.(type) {
+	case *obfs.Obfuscator:
+		return s.Short()
+	case *mimic.DataShaper:
+		return s.Short()
+	case *mimic.RecordShaper:
+		return s.Short()
+	}
+	return s
+}
+
+// wrapWire turns a freshly-dialed UDP socket into a wireConn, with cfg's shaper on it.
+func wrapWire(c wireConn, cfg Config, obf *obfs.Obfuscator, short bool) wireConn {
 	if udp, ok := c.(*net.UDPConn); ok {
 		c = coalesced(udp)
 	}
-	if cfg.lookSegments() {
-		return &shapedWire{c: c, s: mimic.NewRecordShaper(cfg.PSK)}
+	if cfg.shaped() {
+		return &shapedWire{c: c, s: cfg.shaper(obf, short)}
 	}
-	c = wrapBatchRead(c)
-	if cfg.lookQUIC() {
-		return &shapedWire{c: c, s: mimic.NewDataShaper(cfg.PSK, true)}
-	}
-	if !cfg.Obfs {
-		return plainWire{c: c}
-	}
-	if obf == nil {
-		obf = obfs.New(cfg.PSK, cfg.obfsMode())
-	}
-	return &obfsWire{c: c, o: obf}
-}
-
-// obfsOverhead reports the wire bytes the obfuscation layer adds (0 if off), so
-// the link can reserve it from the size budget.
-func (c Config) obfsOverhead() int {
-	if c.lookSegments() {
-		return mimic.RecordOverhead
-	}
-	if c.lookQUIC() {
-		return mimic.DataOverheadClient // the larger of the two ends': see wireOverhead
-	}
-	if c.Obfs {
-		return obfs.New(c.PSK, c.obfsMode()).Overhead()
-	}
-	return 0
-}
-
-// wireOverhead is the bytes this end's wrapping adds to each datagram it sends:
-// what its link takes from the size budget, and what it works the lengths of
-// its datagrams out from. The obfuscation adds the same at both ends. The QUIC
-// look does not -- a client's packet carries a connection ID and a server's
-// none -- and an end that counted the other's would put the datagrams it pads
-// out of a drop window eight bytes off, which is to say back into it.
-func (c Config) wireOverhead(server bool) int {
-	if c.lookSegments() {
-		return mimic.RecordOverhead // a record's header, the same either way
-	}
-	if c.lookQUIC() {
-		if server {
-			return mimic.DataOverheadServer
-		}
-		return mimic.DataOverheadClient
-	}
-	return c.obfsOverhead()
+	return plainWire{c: c}
 }

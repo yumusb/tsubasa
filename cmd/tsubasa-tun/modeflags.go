@@ -16,10 +16,9 @@ import (
 // peer measures by) are not here, so they draw no warning.
 var (
 	clientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}
-	serverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "link"}
+	serverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "link"}
 
-	// Flags that work and are left out of the help and the documentation: the
-	// TCP stream transport, which is retired.
+	// Flags of the TCP channel that releases before 312 had: passed over, and the log says so.
 	retiredFlags = []string{"tcp-listen", "tcp-cert", "tcp-key"}
 )
 
@@ -44,6 +43,9 @@ func wrongModeFlags(fs *flag.FlagSet, mode string) []string {
 	}
 	var out []string
 	fs.Visit(func(f *flag.Flag) {
+		if slices.Contains(retiredFlags, f.Name) {
+			out = append(out, fmt.Sprintf("warning: -%s is passed over: the TCP channel is gone. Where UDP does not get through, -transport auto on the server and faketcp-auto in yamabiko do", f.Name))
+		}
 		if unread[f.Name] {
 			out = append(out, fmt.Sprintf("warning: -%s is read only with -mode %s; with -mode %s it does nothing", f.Name, other, mode))
 		}

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/internal/frame"
@@ -30,6 +31,107 @@ func overdue(l *Link) {
 		l.ctl.mine[i].again = time.Time{}
 	}
 	l.ctl.mu.Unlock()
+}
+
+// Whoever has a stream connection's packet answers it in a moment, and what the end has to
+// say meanwhile -- a naming, a word of its own -- goes with that answer. If none goes, it goes
+// by itself, soon after. A report that is due goes at once: a rate control waits for it.
+func TestWhatThereIsToSayGoesWithTheAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := pair(t)
+		packet := func() (w []byte, answers int) {
+			t.Helper()
+			w, err := a.EncodeStream(7, append([]byte{1, 0}, make([]byte, 300)...), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			evs, err := b.Decode(w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return w, len(said(evs, EventAnswer))
+		}
+		for i, answered := range []bool{true, false} {
+			time.Sleep(time.Second)
+			b.Round(time.Now())
+			a.AskFEC(1+i, 0, 0)
+			w, answers := packet()
+			if answers != 0 {
+				t.Fatal("a packet that is answered in a moment is answered by itself")
+			}
+			var err error
+			b.SayPorts([]uint16{443, uint16(444 + i)})
+			told := func(w []byte) {
+				t.Helper()
+				if _, _, fields, _ := taken(t, a, w); fields[frame.FieldSeen] == nil || fields[frame.FieldPorts] == nil {
+					t.Errorf("answered %v: a naming and a word were due, and it says %v", answered, fields)
+				}
+			}
+			if answered {
+				time.Sleep(rideFor - time.Millisecond)
+				if w, err = b.EncodeStream(7, []byte{0, 1, 0x0f}, false); err != nil {
+					t.Fatal(err)
+				}
+				told(w)
+				deliverAll(t, b, a.Tell()) // its naming
+				time.Sleep(lateAtLeast)
+				if ws := b.Round(time.Now()); len(ws) != 0 {
+					t.Errorf("%d datagrams of what went with the answer", len(ws))
+				}
+				continue
+			}
+			from := time.Now()
+			<-b.Alarm()
+			if wait := time.Since(from); wait < rideFor || wait > lateAtLeast {
+				t.Errorf("it waits %v for an answer to go with", wait)
+			}
+			if ws := b.Round(time.Now()); len(ws) != 1 {
+				t.Errorf("with nothing to go with, %d datagrams go", len(ws))
+			} else {
+				told(ws[0])
+			}
+		}
+		a.WantReports(ReportEvery)
+		settle(t, a, b)
+		time.Sleep(time.Second)
+		if _, answers := packet(); answers != 1 {
+			t.Error("a report that is due waits")
+		}
+	})
+}
+
+// The end that answered the handshake says nothing until something of the other's has come,
+// and then all it has to say in one datagram, of the length it is told to have.
+func TestTheEndThatAnsweredWaitsToBeSpokenTo(t *testing.T) {
+	a, b := pair(t)
+	b.Answered()
+	b.PadWords(300)
+	b.AskFEC(1, 0, 0)
+	b.SayPorts([]uint16{443, 444})
+	b.WantReports(time.Second)
+	if ws := append(late(b), b.EncodeShapeCfg(sizing.Window{}, 1452)); len(ws) != 1 || ws[0] != nil {
+		t.Fatalf("it speaks to nobody: %d datagrams", len(ws))
+	}
+	a.PadWords(73)
+	a.SayCarry(3)
+	words := late(a)
+	if len(words) != 1 || len(words[0]) != 73 {
+		t.Fatalf("the first words are %d datagrams, want one of 73 bytes", len(words))
+	}
+	evs, err := b.Decode(words[0])
+	if err != nil || len(said(evs, EventAnswer)) != 1 {
+		t.Fatalf("spoken to, it does not answer at once: %+v, %v", evs, err)
+	}
+	answer := b.TellOn(0)
+	if len(answer) != 300 {
+		t.Errorf("the answer is of %d bytes, want 300", len(answer))
+	}
+	if evs, err = a.Decode(answer); err != nil || len(said(evs, EventPorts)) != 1 || len(said(evs, EventShapeCfg)) != 1 {
+		t.Errorf("the answer does not say all there was to say: %+v, %v", evs, err)
+	}
+	if ws := b.Tell(); len(ws) != 0 {
+		t.Errorf("%d datagrams more", len(ws))
+	}
 }
 
 // A declaration goes when it is made, with a version; one that stands is not
@@ -139,7 +241,7 @@ func TestTheTimeANamingTakesIsLearned(t *testing.T) {
 	b.SetHandshakeRTT(time.Second)
 	a.WantReports(time.Hour)
 	b.WantReports(time.Hour)
-	fromA, fromB := a.Tell(), b.Tell()
+	fromA, fromB := late(a), late(b)
 	time.Sleep(3 * time.Millisecond)
 	deliverAll(t, b, fromA)
 	deliverAll(t, a, fromB)
@@ -360,7 +462,7 @@ func TestFieldsKeepToTheSizesThePathTakes(t *testing.T) {
 		{1411, true},  // 1452
 	} {
 		ask()
-		back, err := b.Encode(make([]byte, c.wire-b.Params().Overhead-frame.DataHdr))
+		back, err := b.Encode(make([]byte, c.wire-b.Params().Overhead-frame.DataShort))
 		if err != nil || len(back) != 1 {
 			t.Fatal(len(back), err)
 		}
@@ -403,7 +505,8 @@ func TestFieldsNotKnown(t *testing.T) {
 }
 
 // An end that wants a report every so often is told that often while its
-// packets arrive, and not at all when none does.
+// packets arrive, less often while there is little to tell of, and not at all
+// when none does.
 func TestReportsKeepToTheTimeWanted(t *testing.T) {
 	a, b := pair(t)
 	a.WantReports(40 * time.Millisecond)
@@ -416,14 +519,16 @@ func TestReportsKeepToTheTimeWanted(t *testing.T) {
 		}
 		return n
 	}
-	told := 0
-	for start := time.Now(); time.Since(start) < 210*time.Millisecond; time.Sleep(time.Millisecond) {
-		w, _ := a.Encode([]byte("x"))
-		deliverAll(t, b, w)
-		told += reports()
-	}
-	if told < 5 || told > 7 {
-		t.Fatalf("%d reports in 210 ms to an end that wants one every 40", told)
+	for _, c := range []struct{ size, least, most int }{{300, 5, 7}, {1, 0, 3}} {
+		told := 0
+		for start := time.Now(); time.Since(start) < 210*time.Millisecond; time.Sleep(time.Millisecond) {
+			w, _ := a.Encode(make([]byte, c.size))
+			deliverAll(t, b, w)
+			told += reports()
+		}
+		if told < c.least || told > c.most {
+			t.Fatalf("%d reports in 210 ms of datagrams of %d bytes to an end that wants one every 40, want %d to %d", told, c.size, c.least, c.most)
+		}
 	}
 	time.Sleep(60 * time.Millisecond)
 	if n := reports(); n != 0 {

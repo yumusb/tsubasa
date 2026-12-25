@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 // Command livetest is a throwaway transport benchmark over a real network path.
-// The server runs a tsubasa proxy (UDP + optional TCP stream) on a scratch port,
-// forwarding to a local UDP echo; the client measures handshake RTT for both
-// transports and a UDP data round-trip (RTT / loss / throughput). It touches
-// nothing else — pick a high scratch port and kill it when done.
+// The server runs a tsubasa proxy on a scratch port, forwarding to a local UDP
+// echo; the client measures the handshake's round trip and a data round-trip
+// (RTT / loss / throughput). It touches nothing else — pick a high scratch
+// port and kill it when done.
 //
-//	server:  livetest -mode server -listen :25500 -tcp :25501
+//	server:  livetest -mode server -listen :25500
 //	client:  livetest -mode client -server HOST -n 300 -size 1200
 package main
 
@@ -28,10 +28,8 @@ import (
 func main() {
 	mode := flag.String("mode", "", "server | client")
 	listen := flag.String("listen", ":25500", "server: UDP listen address")
-	tcp := flag.String("tcp", ":25501", "server: TCP stream listen address (empty = off)")
 	server := flag.String("server", "", "client: server host (no port)")
 	udpPort := flag.String("udp-port", "25500", "client: server UDP port")
-	tcpPort := flag.String("tcp-port", "25501", "client: server TCP port")
 	psk := flag.String("psk", "livetest psk — not for production use, scratch only", "shared PSK")
 	obfsOn := flag.Bool("obfs", true, "outer obfuscation (both ends)")
 	n := flag.Int("n", 300, "client: datagrams for the UDP data test")
@@ -47,18 +45,18 @@ func main() {
 
 	switch *mode {
 	case "server":
-		runServer(ctx, cfg, *listen, *tcp)
+		runServer(ctx, cfg, *listen)
 	case "client":
 		if *server == "" {
 			log.Fatal("livetest: -server required")
 		}
-		runClient(ctx, cfg, *server, *udpPort, *tcpPort, *n, *size)
+		runClient(ctx, cfg, *server, *udpPort, *n, *size)
 	default:
 		log.Fatal("livetest: -mode server|client required")
 	}
 }
 
-func runServer(ctx context.Context, cfg relay.Config, udpAddr, tcpAddr string) {
+func runServer(ctx context.Context, cfg relay.Config, udpAddr string) {
 	echo := startEcho()
 	log.Printf("livetest: local UDP echo at %s", echo)
 
@@ -69,30 +67,15 @@ func runServer(ctx context.Context, cfg relay.Config, udpAddr, tcpAddr string) {
 	go func() { _ = relay.NewServer(uc, echo, cfg).Run(ctx) }()
 	log.Printf("livetest: UDP server on %s -> echo", uc.LocalAddr())
 
-	if tcpAddr != "" {
-		ln, err := net.Listen("tcp", tcpAddr)
-		if err != nil {
-			log.Fatalf("livetest: tcp listen: %v", err)
-		}
-		go func() { _ = relay.NewStreamServer(ln, echo, cfg).Run(ctx) }()
-		log.Printf("livetest: TCP stream server on %s -> echo", ln.Addr())
-	}
 	<-ctx.Done()
 }
 
-func runClient(ctx context.Context, cfg relay.Config, host, udpPort, tcpPort string, n, size int) {
-	// 1) Handshake RTT for both transports (validates the path + auth).
-	if rtt, err := relay.Probe(ctx, net.JoinHostPort(host, udpPort), cfg, "udp", nil); err != nil {
+func runClient(ctx context.Context, cfg relay.Config, host, udpPort string, n, size int) {
+	// 1) Handshake RTT (validates the path + auth).
+	if rtt, err := relay.Probe(ctx, net.JoinHostPort(host, udpPort), cfg); err != nil {
 		log.Printf("UDP handshake: FAILED: %v", err)
 	} else {
 		log.Printf("UDP handshake RTT: %v", rtt.Round(time.Microsecond))
-	}
-	if tcpPort != "" {
-		if rtt, err := relay.Probe(ctx, net.JoinHostPort(host, tcpPort), cfg, "tcp", nil); err != nil {
-			log.Printf("TCP handshake: FAILED: %v", err)
-		} else {
-			log.Printf("TCP handshake RTT: %v", rtt.Round(time.Microsecond))
-		}
 	}
 
 	// 2) UDP data round-trip: tunnel n datagrams through a proxy client and echo.

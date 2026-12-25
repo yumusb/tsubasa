@@ -66,7 +66,7 @@ func ProbeSiteTLS(conn net.Conn, tmpl *Template, serverName string, wait time.Du
 	if _, err := conn.Write(appendRecord(nil, recHandshake, 0x0301, hello)); err != nil {
 		return st, err
 	}
-	typ, body, err := readRecord(conn, recMaxCipher, nil)
+	typ, body, err := readRecord(conn)
 	if err != nil {
 		return st, err
 	}
@@ -89,7 +89,7 @@ func ProbeSiteTLS(conn net.Conn, tmpl *Template, serverName string, wait time.Du
 	}
 	for len(st.Flight) < 16 {
 		_ = conn.SetReadDeadline(time.Now().Add(wait))
-		typ, body, err := readRecord(conn, recMaxCipher, nil)
+		typ, body, err := readRecord(conn)
 		if err != nil {
 			break // the site has sent its flight and waits for the client's
 		}

@@ -154,7 +154,14 @@ func testOverlapIsRefused(t *testing.T) {
 	g.Seal(b[8:8], make([]byte, 12), b[:300], nil)
 }
 
-func TestCTR(t *testing.T) { widths(t, testCTR) }
+func TestCTR(t *testing.T) {
+	func(w int) {
+		defer func() { width = w }()
+		width = 0
+		t.Run("std", testCTR)
+	}(width)
+	widths(t, testCTR)
+}
 
 func testCTR(t *testing.T) {
 	r := rand.New(rand.NewPCG(4, 4))
@@ -176,6 +183,11 @@ func testCTR(t *testing.T) {
 		c.XOR(src, src, nonce)
 		if !bytes.Equal(src, want) {
 			t.Fatalf("%d bytes in place: not the same", n)
+		}
+		first := make([]byte, aes.BlockSize)
+		cipher.NewCTR(block, iv[:]).XORKeyStream(first, first)
+		if got := c.First(nonce); !bytes.Equal(got[:], first) {
+			t.Fatalf("the first block of %x is %x, want %x", *nonce, got, first)
 		}
 	}
 }

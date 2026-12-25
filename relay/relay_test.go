@@ -563,9 +563,27 @@ func (tp *blackholeTap) run(ctx context.Context) {
 	}
 }
 
+// keepSending has an application send payloads of these lengths by turns to the client at
+// local, whatever comes back of them, until ctx is done.
+func keepSending(ctx context.Context, t *testing.T, local *net.UDPConn, lengths ...int) {
+	t.Helper()
+	app, err := net.DialUDP("udp", nil, local.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer app.Close()
+		for i := 0; ctx.Err() == nil; i++ {
+			_, _ = app.Write(make([]byte, lengths[i%len(lengths)]))
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+}
+
 // TestSelfCalibrationDiscoversWindow is the headline test: a black-hole middlebox
 // drops a window the client is NOT told about; the client must discover it by
-// probing and then shape both directions so dropped-size traffic flows again.
+// what does not arrive of its traffic, probe for its edges, and then shape both
+// directions so dropped-size traffic flows again.
 func TestSelfCalibrationDiscoversWindow(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -596,6 +614,8 @@ func TestSelfCalibrationDiscoversWindow(t *testing.T) {
 	if err := cli.Start(ctx); err != nil {
 		t.Fatalf("client start: %v", err)
 	}
+	busy, idle := context.WithCancel(ctx)
+	keepSending(busy, t, localConn, 40, 480)
 
 	// Wait for calibration to discover the window.
 	var win sizing.Window
@@ -608,6 +628,7 @@ func TestSelfCalibrationDiscoversWindow(t *testing.T) {
 	if win.Lo != dropLo || win.Hi != dropHi {
 		t.Fatalf("auto-discovered wire window [%d,%d], want [%d,%d]", win.Lo, win.Hi, dropLo, dropHi)
 	}
+	idle()
 
 	// A 500 B payload (natural wire 531, inside the hidden window) must now survive,
 	// because both directions are shaped past it.
@@ -667,6 +688,7 @@ func TestPMTUDiscovery(t *testing.T) {
 	if err := cli.Start(ctx); err != nil {
 		t.Fatalf("client start: %v", err)
 	}
+	keepSending(ctx, t, localConn, 40, 480, 1200)
 
 	var st Stats
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {

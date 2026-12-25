@@ -10,7 +10,7 @@
 // phantun/mimic approach (header rewrite, no faketcp state machine of the kernel's),
 // kept entirely in userspace over raw sockets (see raw_linux.go).
 //
-// This file is the portable, syscall-free core: IPv4/TCP header (de)serialisation
+// This file is the portable, syscall-free core: IP and TCP header (de)serialisation
 // and the per-connection Endpoint state machine. It is unit-tested by running two
 // Endpoints against each other in memory; the OS glue lives in raw_linux.go.
 package faketcp
@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
+	"net/netip"
 )
 
 // TCP flag bits.
@@ -32,13 +33,12 @@ const (
 
 const (
 	ipv4HdrLen = 20
+	ipv6HdrLen = 40
 	tcpHdrLen  = 20 // of a data segment: options go with the SYNs alone
-	// HdrOverhead is the per-datagram wire cost of the IPv4+TCP framing vs the
-	// bare payload; callers reduce their MTU budget by this (vs UDP's 8 over IP,
-	// TCP's 20 costs 12 more — matching phantun's accounting).
-	HdrOverhead = ipv4HdrLen + tcpHdrLen
+	// hdrMost is what goes ahead of a datagram at most, over IPv6; over IPv4 it is 20 less.
+	hdrMost = ipv6HdrLen + tcpHdrLen
 	// MaxPayload is the largest datagram that fits one fake-TCP segment without
-	// overflowing the 16-bit IPv4 total-length field. Real datagrams sit far below
+	// overflowing the 16-bit length in its IP header. Real datagrams sit far below
 	// this (the MTU budget); it is a defensive backstop.
 	MaxPayload = 0xFFFF - ipv4HdrLen - tcpHdrLen
 	maxPayload = MaxPayload
@@ -46,48 +46,69 @@ const (
 
 var (
 	errShort    = errors.New("faketcp: packet too short")
-	errNotTCP   = errors.New("faketcp: not an IPv4/TCP packet")
+	errNotTCP   = errors.New("faketcp: not a TCP packet")
 	errChecksum = errors.New("faketcp: bad TCP checksum")
 )
 
 // segment is a parsed TCP segment (the fields we use).
 type segment struct {
-	srcIP, dstIP     [4]byte
+	srcIP, dstIP     netip.Addr
 	srcPort, dstPort uint16
 	seq, ack         uint32
 	flags            uint8
 	payload          []byte
 	// What a stack sets beside: the options (a multiple of four bytes), the
-	// window as the field has it, the IP header's identification and time to
-	// live.
+	// window as the field has it, the IP header's time to live, and its
+	// identification (IPv4) or flow label (IPv6).
 	options []byte
 	window  uint16
-	id      uint16
 	ttl     uint8
+	id      uint16
+	label   uint32
+
+	whole []byte // of one parsed: the segment, header and all, that its checksum is of
 }
 
-// buildPacket marshals a full IPv4+TCP packet with both checksums.
+// buildPacket marshals a full IP+TCP packet with its checksums.
 func buildPacket(s segment) []byte {
-	hdr := tcpHdrLen + len(s.options)
-	total := ipv4HdrLen + hdr + len(s.payload)
-	if total > 0xFFFF {
-		return nil // payload would overflow the IPv4 total-length field; caller must cap
+	n := hdrMost + len(s.options) + len(s.payload)
+	if n > 0xFFFF {
+		return nil // payload would overflow the IP header's length; caller must cap
 	}
-	b := make([]byte, total)
+	b := make([]byte, n)
+	hdr := putHeader(b, s, len(s.payload))
+	complete(b[:hdr], len(s.options), s.payload)
+	return b[:hdr+copy(b[hdr:], s.payload)]
+}
 
-	// IPv4 header.
-	b[0] = 0x45 // version 4, IHL 5
-	binary.BigEndian.PutUint16(b[2:4], uint16(total))
-	binary.BigEndian.PutUint16(b[4:6], s.id)
-	b[6] = 0x40 // don't fragment
-	b[8] = s.ttl
-	b[9] = 6 // protocol = TCP
-	copy(b[12:16], s.srcIP[:])
-	copy(b[16:20], s.dstIP[:])
-	binary.BigEndian.PutUint16(b[10:12], checksum(b[:ipv4HdrLen]))
-
-	// TCP header.
-	t := b[ipv4HdrLen:]
+// putHeader writes into b what goes ahead of n bytes of payload, and returns how long it is. In the place of the TCP
+// checksum it leaves the sum of what goes into that beside the segment, for complete to finish, or a card.
+func putHeader(b []byte, s segment, n int) int {
+	ip, hdr := ipv4HdrLen, tcpHdrLen+len(s.options)
+	if s.srcIP.Is4() {
+		b[0] = 0x45 // version 4, IHL 5
+		b[1], b[7] = 0, 0
+		binary.BigEndian.PutUint16(b[2:4], uint16(ip+hdr+n))
+		binary.BigEndian.PutUint16(b[4:6], s.id)
+		b[6] = 0x40 // don't fragment
+		b[8] = s.ttl
+		b[9] = 6 // protocol = TCP
+		b[10], b[11] = 0, 0
+		src, dst := s.srcIP.As4(), s.dstIP.As4()
+		copy(b[12:16], src[:])
+		copy(b[16:20], dst[:])
+		binary.BigEndian.PutUint16(b[10:12], checksum(b[:ipv4HdrLen]))
+	} else {
+		ip = ipv6HdrLen
+		binary.BigEndian.PutUint32(b[0:4], 6<<28|s.label)
+		binary.BigEndian.PutUint16(b[4:6], uint16(hdr+n))
+		b[6] = 6 // next header = TCP
+		b[7] = s.ttl
+		src, dst := s.srcIP.As16(), s.dstIP.As16()
+		copy(b[8:24], src[:])
+		copy(b[24:40], dst[:])
+	}
+	t := b[ip:]
 	binary.BigEndian.PutUint16(t[0:2], s.srcPort)
 	binary.BigEndian.PutUint16(t[2:4], s.dstPort)
 	binary.BigEndian.PutUint32(t[4:8], s.seq)
@@ -95,32 +116,77 @@ func buildPacket(s segment) []byte {
 	t[12] = byte(hdr/4) << 4 // data offset, in words
 	t[13] = s.flags
 	binary.BigEndian.PutUint16(t[14:16], s.window)
+	binary.BigEndian.PutUint16(t[16:18], ^finish(pseudo(s.srcIP, s.dstIP, hdr+n)))
+	t[18], t[19] = 0, 0
 	copy(t[tcpHdrLen:], s.options)
-	copy(t[hdr:], s.payload)
-	binary.BigEndian.PutUint16(t[16:18], tcpChecksum(s.srcIP, s.dstIP, t[:hdr], s.payload))
-	return b
+	return ip + hdr
 }
 
-// parsePacket decodes an IPv4+TCP packet, verifying the TCP checksum.
+// complete finishes the TCP checksum of a header of putHeader's, with so many bytes of options, over payload.
+func complete(hdr []byte, options int, payload []byte) {
+	t := hdr[len(hdr)-options-tcpHdrLen:]
+	binary.BigEndian.PutUint16(t[16:18], finish(sum(sum(0, t), payload)))
+}
+
+// parsePacket decodes an IP+TCP packet, verifying the TCP checksum.
 func parsePacket(b []byte) (segment, error) {
+	s, err := parse(b)
+	if err == nil && !s.sound() {
+		err = errChecksum
+	}
+	return s, err
+}
+
+// sound reports whether the TCP checksum of a segment parsed is right, or is what a stack
+// leaves in its place that has checked it and joined others to it.
+func (s *segment) sound() bool {
+	beside := pseudo(s.srcIP, s.dstIP, len(s.whole))
+	return binary.BigEndian.Uint16(s.whole[16:]) == ^finish(beside) || finish(sum(beside, s.whole)) == 0
+}
+
+// record is the length of the TLS record of application data at the start of b, 0 if
+// there is none: under obfuscation or a look a datagram that goes under TCP headers is one
+// whole record, and says itself where it ends.
+func record(b []byte) int {
+	if len(b) < 5 || b[0] != 0x17 || b[1] != 3 || b[2] != 3 {
+		return 0
+	}
+	return 5 + int(binary.BigEndian.Uint16(b[3:]))
+}
+
+// cut takes the first datagram off what segments carried: several that came joined are
+// records, all but the last (Endpoint.seal).
+func cut(b []byte) (first, more []byte) {
+	if n := record(b); n > 0 && n < len(b) {
+		return b[:n], b[n:]
+	}
+	return b, nil
+}
+
+// parse is parsePacket but for the checksum. The segment's slices are b's.
+func parse(b []byte) (segment, error) {
 	var s segment
 	if len(b) < ipv4HdrLen {
 		return s, errShort
 	}
-	if b[0]>>4 != 4 || b[9] != 6 {
+	ip, total, proto := ipv6HdrLen, 0, byte(0)
+	switch v := b[0] >> 4; {
+	case v == 4:
+		ip, total, proto = int(b[0]&0x0F)*4, int(binary.BigEndian.Uint16(b[2:4])), b[9]
+		s.srcIP, s.dstIP = netip.AddrFrom4([4]byte(b[12:16])), netip.AddrFrom4([4]byte(b[16:20]))
+		s.id, s.ttl = binary.BigEndian.Uint16(b[4:6]), b[8]
+	case v == 6 && len(b) >= ipv6HdrLen:
+		total, proto = ipv6HdrLen+int(binary.BigEndian.Uint16(b[4:6])), b[6]
+		s.srcIP, s.dstIP = netip.AddrFrom16([16]byte(b[8:24])), netip.AddrFrom16([16]byte(b[24:40]))
+		s.label, s.ttl = binary.BigEndian.Uint32(b[0:4])&0xFFFFF, b[7]
+	}
+	if proto != 6 {
 		return s, errNotTCP
 	}
-	ihl := int(b[0]&0x0F) * 4
-	if ihl < ipv4HdrLen || len(b) < ihl+tcpHdrLen {
+	if ip < ipv4HdrLen || total < ip+tcpHdrLen || total > len(b) {
 		return s, errShort
 	}
-	copy(s.srcIP[:], b[12:16])
-	copy(s.dstIP[:], b[16:20])
-	total := int(binary.BigEndian.Uint16(b[2:4]))
-	if total < ihl+tcpHdrLen || total > len(b) {
-		return s, errShort
-	}
-	t := b[ihl:total]
+	t := b[ip:total]
 	dataOff := int(t[12]>>4) * 4
 	if dataOff < tcpHdrLen || dataOff > len(t) {
 		return s, errShort
@@ -132,11 +198,7 @@ func parsePacket(b []byte) (segment, error) {
 	s.flags = t[13]
 	s.window = binary.BigEndian.Uint16(t[14:16])
 	s.options = t[tcpHdrLen:dataOff]
-	s.id, s.ttl = binary.BigEndian.Uint16(b[4:6]), b[8]
-	s.payload = t[dataOff:]
-	if tcpChecksum(s.srcIP, s.dstIP, t, nil) != 0 {
-		return s, errChecksum
-	}
+	s.payload, s.whole = t[dataOff:], t
 	return s, nil
 }
 
@@ -176,20 +238,19 @@ func finish(s uint64) uint16 {
 	return ^bits.ReverseBytes16(uint16(s))
 }
 
-// tcpChecksum computes the TCP checksum over the pseudo-header + tcp header+payload.
-// When the header's checksum field is already set, the result is 0 iff it is valid
-// (so parse can verify by passing the segment with its checksum in place and nil
-// payload-append — the payload is contiguous in tcp here).
-func tcpChecksum(src, dst [4]byte, tcp, payload []byte) uint16 {
-	tcpLen := len(tcp)
-	if len(payload) > 0 { // building: tcp is header only, payload separate
-		tcpLen = len(tcp) + len(payload)
+// pseudo is the sum of what goes into the checksum of a segment of n bytes beside it.
+func pseudo(src, dst netip.Addr, n int) uint64 {
+	var b [2*16 + 4]byte
+	at := 2 * 16
+	if src.Is4() {
+		s, d := src.As4(), dst.As4()
+		at = copy(b[:], append(s[:], d[:]...))
+	} else {
+		s, d := src.As16(), dst.As16()
+		copy(b[:], s[:])
+		copy(b[16:], d[:])
 	}
-	var pseudo [12]byte
-	copy(pseudo[0:4], src[:])
-	copy(pseudo[4:8], dst[:])
-	pseudo[9] = 6
-	binary.BigEndian.PutUint16(pseudo[10:12], uint16(tcpLen))
-	// building: tcp's checksum field is still 0; verifying: it is in place
-	return finish(sum(sum(sum(0, pseudo[:]), tcp), payload))
+	b[at+1] = 6
+	binary.BigEndian.PutUint16(b[at+2:], uint16(n))
+	return sum(0, b[:at+4])
 }

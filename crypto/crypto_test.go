@@ -52,8 +52,8 @@ func TestHandshakeAndDataBothWays(t *testing.T) {
 	// Client -> server.
 	for _, msg := range [][]byte{[]byte("hello"), bytes.Repeat([]byte("x"), 1400), {}} {
 		wire := cli.Seal(msg)
-		if got := len(wire) - len(msg); got != Overhead {
-			t.Fatalf("data overhead %d, want %d", got, Overhead)
+		if got := len(wire) - len(msg); got != ShortHeader+tagSize || got != cli.Overhead() {
+			t.Fatalf("data overhead %d, want %d; the session says %d", got, ShortHeader+tagSize, cli.Overhead())
 		}
 		out, err := srv.Open(wire)
 		if err != nil {
@@ -214,3 +214,5 @@ func TestHandshakeLengthsVary(t *testing.T) {
 		t.Fatalf("%d distinct init lengths and %d response lengths in 300 handshakes", len(inits), len(resps))
 	}
 }
+
+func (w *replayWindow) check(ctr uint64) bool { return w.admit(ctr) == replayAccepted }

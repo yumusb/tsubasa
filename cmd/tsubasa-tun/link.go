@@ -18,8 +18,7 @@ import (
 // served is what a server's settings say to its clients.
 type served struct {
 	listen, transport string
-	obfs              bool
-	look, lookSite    string
+	look, lookSite    string // "": its clients obfuscate, which it knows them by
 	tunAddr           string
 	multi             bool
 	password          string
@@ -49,7 +48,7 @@ func (s served) links(at string) ([]string, error) {
 	if s.look != "" {
 		node.Look = s.look
 		node.SNI, _, _ = net.SplitHostPort(s.lookSite)
-	} else if s.obfs {
+	} else {
 		node.Obfs, node.ObfsPrefix = true, "tls"
 	}
 	link := func(n subscribe.Node) (string, error) {

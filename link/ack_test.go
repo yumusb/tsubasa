@@ -46,7 +46,7 @@ func taken(t *testing.T, by *Link, wire []byte) (typ frame.Type, want bool, fiel
 	if err != nil {
 		t.Fatal(err)
 	}
-	return frame.Type(body[0]), want, fields, evs
+	return frame.TypeOf(body), want, fields, evs
 }
 
 func report(t *testing.T, fields map[byte][]byte) frame.Ack {
@@ -58,12 +58,15 @@ func report(t *testing.T, fields map[byte][]byte) frame.Ack {
 	return a
 }
 
+// late is Tell when what there is to say has waited for a datagram to go with.
+func late(l *Link) [][]byte { return l.tell(time.Now().Add(rideFor), new(due)) }
+
 // settle passes between two ends what each has to say by itself until
 // neither has, and returns the datagrams that went each way.
 func settle(t *testing.T, a, b *Link) (toB, toA [][]byte) {
 	t.Helper()
 	for i := 0; i < 8; i++ {
-		fromA, fromB := a.Tell(), b.Tell()
+		fromA, fromB := late(a), late(b)
 		if len(fromA)+len(fromB) == 0 {
 			return toB, toA
 		}
@@ -172,7 +175,7 @@ func TestAReportRidesWhatIsGoing(t *testing.T) {
 	dueNow(b)
 	wires, _ = a.Encode([]byte("y"))
 	deliverAll(t, b, wires)
-	full := make([]byte, b.Params().MaxWire-b.Params().Overhead-frame.DataHdr)
+	full := make([]byte, b.Params().MaxWire-b.Params().Overhead-frame.DataShort)
 	back, err = b.Encode(full)
 	if err != nil || len(back) != 1 || len(back[0]) != b.Params().MaxWire {
 		t.Fatalf("%d datagrams, the first of %d bytes, %v", len(back), len(back[0]), err)
@@ -248,20 +251,21 @@ func TestAPathsProbesAreReportedAsOftenAsWanted(t *testing.T) {
 	a, b := pair(t)
 	a.WantReports(time.Hour)
 	toB, _ := settle(t, a, b)
-	for i := 0; i < 3; i++ {
+	for i := range 3 { // the first is told of with what next goes: nothing of the path has been for an hour
 		typ, want, fields, evs := taken(t, b, probe(a))
-		if typ != frame.TypeKeepalive || want || len(fields) != 0 || len(said(evs, EventAnswer)) != 0 {
-			t.Fatalf("a keepalive that asks nothing: frame %v, asking %v, fields %v, events %+v", typ, want, fields, evs)
+		if typ != frame.TypeKeepalive || want || len(fields) != 0 {
+			t.Fatalf("a keepalive that asks nothing: frame %v, asking %v, fields %v", typ, want, fields)
+		}
+		if n := len(said(evs, EventAnswer)); n != 0 || b.Due() != (i == 0) {
+			t.Fatalf("keepalive %d within the hour: answered %d times, a report due: %v", i+1, n, b.Due())
+		}
+		if i > 0 {
+			continue
+		}
+		if _, _, fields, _ := taken(t, a, b.TellOn(0)); report(t, fields).Packets != uint64(len(toB)+1) {
+			t.Fatalf("the report counts %d packets; %d arrived", report(t, fields).Packets, len(toB)+1)
 		}
 	}
-	told := b.Tell()
-	if len(told) != 1 {
-		t.Fatalf("%d datagrams for three keepalives arrived of an end that wants a report an hour", len(told))
-	}
-	if _, _, fields, _ := taken(t, a, told[0]); report(t, fields).Packets != uint64(len(toB)+3) {
-		t.Fatalf("the report counts %d packets; %d arrived", report(t, fields).Packets, len(toB)+3)
-	}
-	taken(t, b, probe(a))
 	if again := b.Tell(); len(again) != 0 || b.Due() {
 		t.Fatalf("%d datagrams more within the hour", len(again))
 	}

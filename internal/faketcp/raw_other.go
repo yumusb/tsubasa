@@ -15,6 +15,6 @@ func Dial(localIP netip.Addr, localPort uint16, server netip.AddrPort, isn uint3
 }
 
 // ListenPorts is unsupported where there is no raw socket to send fake TCP by.
-func ListenPorts(first, last uint16, baseISN uint32) (WirePacketConn, error) {
+func ListenPorts(first, last uint16, baseISN uint32, six bool) (WirePacketConn, error) {
 	return nil, ErrUnsupported
 }

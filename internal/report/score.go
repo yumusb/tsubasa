@@ -10,32 +10,33 @@ import (
 	"github.com/AFK-in-RL/tsubasa/link"
 )
 
-// tally is what a score is made of, over some seconds. The score is how good a
+// tally is what a score is made of, over some time. The score is how good a
 // line the session goes by, out of a hundred, by the rulers it chooses its paths
 // with: a point goes for each link.LeastDelay an answer takes and each
 // link.LeastLoss of what is sent that the line loses, the least differences it
-// changes its path for. It is the line's own loss, before repair. A second in
-// which nothing got through is worth nothing.
+// changes its path for. It is the line's own loss, before repair. Time in which
+// nothing got through is worth nothing.
 //
 // How long a way is counts whether the server is far or the way a roundabout
 // one: a tunnel sees the time and not the reason.
 type tally struct {
-	up, down int           // seconds measured, and seconds in which nothing got through
-	delay    time.Duration // over the first, summed: how long to allow for an answer
-	loss     float64       // and the share of what is sent there and back that is lost
+	up, down    float64 // seconds measured, and seconds in which nothing got through
+	delay, loss float64 // over the first, summed: seconds to allow for an answer, and the share of what is sent there and back that is lost
 }
 
-// second is what a sample says of its second: of the paths that carry the
-// traffic, each way's, the mean.
-func second(s Sample) (t tally) {
-	if s.Silent {
-		return tally{down: 1}
-	}
-	var out, in float64
+// state is a line as a look found it. It holds until the next one.
+type state struct {
+	known, silent bool
+	delay, loss   float64
+}
+
+// stateOf is of the paths that carry the traffic, each way's, the mean.
+func stateOf(s Sample) state {
+	var delay, out, in float64
 	var n, nOut, nIn int
 	for _, p := range s.Paths {
 		if p.Active && p.SRTT > 0 {
-			t.delay += p.SRTT + 4*p.RTTVar // what a sender allows for one (RFC 6298)
+			delay += (p.SRTT + 4*p.RTTVar).Seconds() // what a sender allows for one (RFC 6298)
 			n++
 		}
 		if p.Active && p.OutKnown {
@@ -47,16 +48,21 @@ func second(s Sample) (t tally) {
 			nIn++
 		}
 	}
-	if n == 0 {
-		return tally{}
+	return state{
+		known: n > 0, silent: s.Silent, delay: delay / float64(max(n, 1)),
+		loss: 1 - (1-out/float64(max(nOut, 1)))*(1-in/float64(max(nIn, 1))),
 	}
-	t.up, t.delay = 1, t.delay/time.Duration(n)
-	t.loss = 1 - (1-out/float64(max(nOut, 1)))*(1-in/float64(max(nIn, 1)))
-	return t
 }
 
-func (t *tally) add(o tally) {
-	t.up, t.down, t.delay, t.loss = t.up+o.up, t.down+o.down, t.delay+o.delay, t.loss+o.loss
+// add counts s for as long as it held.
+func (t *tally) add(s state, held time.Duration) {
+	switch secs := held.Seconds(); {
+	case secs <= 0:
+	case s.silent:
+		t.down += secs
+	case s.known:
+		t.up, t.delay, t.loss = t.up+secs, t.delay+s.delay*secs, t.loss+s.loss*secs
+	}
 }
 
 // score is what the tally comes to; ok is false while nothing was measured.
@@ -64,37 +70,48 @@ func (t tally) score() (points int, ok bool) {
 	if t.up+t.down == 0 {
 		return 0, false
 	}
-	cost := float64(t.delay)/float64(link.LeastDelay) + t.loss/link.LeastLoss + 100*float64(t.down)
-	return int(math.Round(max(100-cost/float64(t.up+t.down), 0))), true
+	cost := t.delay/link.LeastDelay.Seconds() + t.loss/link.LeastLoss + 100*t.down
+	return int(math.Round(max(100-cost/(t.up+t.down), 0))), true
 }
 
-// Recent is the score of the last two minutes, sampled once a second.
+// Recent is a line's scoreboard: its score of the last two minutes.
 type Recent struct {
 	mu    sync.Mutex
-	parts [4]tally // half a minute each
-	at    int      // the one being filled
-	in    int      // and the seconds in it
+	looks []look // oldest first, the first holding from before the two minutes
 }
 
-// Observe folds one sample in.
+type look struct {
+	at time.Time
+	state
+}
+
+const recent = 2 * time.Minute
+
+// Observe is the monitor's look at the line, at s.At.
 func (r *Recent) Observe(s Sample) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.in == 30 {
-		r.at, r.in = (r.at+1)%len(r.parts), 0
-		r.parts[r.at] = tally{}
+	past := 0
+	for past+1 < len(r.looks) && s.At.Sub(r.looks[past+1].at) >= recent {
+		past++
 	}
-	r.in++
-	r.parts[r.at].add(second(s))
+	r.looks = append(r.looks[:copy(r.looks, r.looks[past:])], look{s.At, stateOf(s)})
 }
 
-// Score is the score, once there is something to go by.
-func (r *Recent) Score() (points int, ok bool) {
+// Score is the score up to now, once there is something to go by.
+func (r *Recent) Score(now time.Time) (points int, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var all tally
-	for _, p := range r.parts {
-		all.add(p)
+	var t tally
+	for i, l := range r.looks {
+		from, to := l.at, now
+		if i+1 < len(r.looks) {
+			to = r.looks[i+1].at
+		}
+		if since := now.Add(-recent); from.Before(since) {
+			from = since
+		}
+		t.add(l.state, to.Sub(from))
 	}
-	return all.score()
+	return t.score()
 }

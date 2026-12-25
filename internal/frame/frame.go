@@ -18,6 +18,9 @@
 //	KEM       type=0x0E | kind u8 | n u8 | idx u8 | seed u32 | len u8 | data[len] | pad[*]
 //	STREAM    type=0x0F | realLen u16 | token u32 | data[realLen]             | pad[*]
 //
+// The four that most datagrams are have a short form too (TypeStreamShort and those
+// behind it), which says no length and has no padding.
+//
 // Behind a frame and its padding there may be fields (FlagFields): what the
 // two ends tell each other beside the traffic.
 package frame
@@ -129,12 +132,23 @@ func ParseAck(v []byte) (Ack, bool) {
 	}, true
 }
 
-// TypeOf is the type of the frame a datagram's plaintext begins with.
+// TypeOf is the type of the frame a datagram's plaintext begins with, in either form.
 func TypeOf(plain []byte) Type {
 	if len(plain) == 0 {
 		return 0
 	}
-	return Type(plain[0] & typeBits)
+	switch t := Type(plain[0] & typeBits); t {
+	case TypeStreamShort:
+		return TypeStream
+	case TypeDataShort:
+		return TypeData
+	case TypeFecDataShort:
+		return TypeFecData
+	case TypeFecRepairShort:
+		return TypeFecRepair
+	default:
+		return t
+	}
 }
 
 // Split takes a datagram's plaintext apart where it lies: the frame with its
@@ -158,14 +172,6 @@ func Split(plain []byte) (body, fields []byte, want bool, err error) {
 	}
 	body[0] = first & typeBits
 	return body, fields, first&FlagWant != 0, nil
-}
-
-// FieldsLen is how much longer fields make a plaintext.
-func FieldsLen(fields []byte) int {
-	if len(fields) == 0 {
-		return 0
-	}
-	return len(fields) + 2
 }
 
 // Join puts fields behind a frame, in a new slice, and marks its first byte.
@@ -219,6 +225,14 @@ const (
 	// does its own acknowledgement and retransmission. Token names the client's
 	// stream connection, which outlives any one session.
 	TypeStream Type = 0x0F
+	// To a peer that announces crypto.Cap312, those of the above that most datagrams are,
+	// without what it knows: of a number the last bytes alone, and no length, so that none
+	// is padded. A STREAM is, to a peer that has used its token; a FECREPAIR says which of
+	// its generation's it is, and not the seed.
+	TypeStreamShort    Type = 0x13 // token u8 | data
+	TypeDataShort      Type = 0x14 // seq u24 | data
+	TypeFecDataShort   Type = 0x15 // gen u16 | idx u8 | inner frame
+	TypeFecRepairShort Type = 0x16 // gen u16 | k-1 u8 | idx u8 | coded
 )
 
 // Header sizes, mirrored as DataHdr / FragHdr in a sizing.Params.
@@ -233,6 +247,11 @@ const (
 	NackEntryLen = 7  // gen(u32) + have(u16) + try(u8)
 	KEMHdr       = 9  // type + kind + n + idx + seed(u32) + len
 	StreamHdr    = 7  // type + realLen + token(u32)
+
+	StreamShort    = 2 // the same in the short forms
+	DataShort      = 4
+	FecDataShort   = 4
+	FecRepairShort = 5
 )
 
 // The flags of a FieldFEC.
@@ -300,6 +319,7 @@ var (
 // Frame is a parsed inner frame. Data aliases into the source buffer.
 type Frame struct {
 	Type              Type
+	Short             bool // it came in its short form: Seq, FecGen and Token are but the last bytes of what they are, and there is no FecSeed
 	Data              []byte
 	Seq               uint32 // DATA/FRAG: per-link app-datagram send-order number, for receive-side resequencing
 	MsgID, Off, Total uint16 // FRAG only
@@ -309,7 +329,7 @@ type Frame struct {
 	Specs     []ProbeSpec // PROBEREQ
 	// FEC fields
 	FecGen                uint32      // FECDATA / FECREPAIR
-	FecIdx                uint16      // FECDATA
+	FecIdx                uint16      // FECDATA; a short FECREPAIR: which repair it is of its generation's
 	FecK, FecE            uint16      // FECREPAIR
 	FecSeed               uint32      // FECREPAIR
 	Nacks                 []NackEntry // NACK
@@ -362,16 +382,6 @@ func BuildFrag(msgID uint16, seq uint32, off, total uint16, data []byte, padTo i
 	binary.BigEndian.PutUint16(b[11:13], uint16(len(data)))
 	b = append(b, data...)
 	return zeroPad(b, padTo), nil
-}
-
-// BuildKeepalive encodes a KEEPALIVE frame padded to padTo bytes.
-func BuildKeepalive(padTo int) []byte {
-	if padTo < 1 {
-		padTo = 1
-	}
-	b := make([]byte, 1, padTo)
-	b[0] = byte(TypeKeepalive)
-	return zeroPad(b, padTo)
 }
 
 // MaxPorts is the most ports a FieldPorts names.
@@ -453,10 +463,22 @@ type Ack struct {
 	Hold    uint32 // microseconds from then until this report was sent
 }
 
-// BuildStream encodes one STREAM frame of plaintext length
-// max(padTo, StreamHdr+len(data)).
-func BuildStream(token uint32, data []byte, padTo int) ([]byte, error) {
-	return AppendStream(nil, token, data, padTo)
+// AppendStreamShort encodes one STREAM frame in its short form onto dst, and those below
+// one DATA, FECDATA and FECREPAIR.
+func AppendStreamShort(dst []byte, token uint32, data []byte) []byte {
+	return append(append(slices.Grow(dst, StreamShort+len(data)), byte(TypeStreamShort), byte(token)), data...)
+}
+
+func BuildDataShort(data []byte, seq uint32) []byte {
+	return append(append(make([]byte, 0, DataShort+len(data)), byte(TypeDataShort), byte(seq>>16), byte(seq>>8), byte(seq)), data...)
+}
+
+func BuildFecDataShort(gen uint32, idx uint8, inner []byte) []byte {
+	return append(append(make([]byte, 0, FecDataShort+len(inner)), byte(TypeFecDataShort), byte(gen>>8), byte(gen), idx), inner...)
+}
+
+func BuildFecRepairShort(gen uint32, k uint16, idx uint8, coded []byte) []byte {
+	return append(append(make([]byte, 0, FecRepairShort+len(coded)), byte(TypeFecRepairShort), byte(gen>>8), byte(gen), byte(k-1), idx), coded...)
 }
 
 // AppendStream is BuildStream onto dst.
@@ -641,6 +663,27 @@ func Parse(plain []byte) (Frame, error) {
 			return Frame{}, ErrBounds
 		}
 		return Frame{Type: TypeStream, Token: binary.BigEndian.Uint32(plain[3:7]), Data: plain[StreamHdr : StreamHdr+n]}, nil
+	case TypeStreamShort:
+		if len(plain) < StreamShort {
+			return Frame{}, ErrShort
+		}
+		return Frame{Type: TypeStream, Short: true, Token: uint32(plain[1]), Data: plain[StreamShort:]}, nil
+	case TypeDataShort:
+		if len(plain) < DataShort {
+			return Frame{}, ErrShort
+		}
+		return Frame{Type: TypeData, Short: true, Seq: uint32(plain[1])<<16 | uint32(plain[2])<<8 | uint32(plain[3]), Data: plain[DataShort:]}, nil
+	case TypeFecDataShort:
+		if len(plain) < FecDataShort {
+			return Frame{}, ErrShort
+		}
+		return Frame{Type: TypeFecData, Short: true, FecGen: uint32(binary.BigEndian.Uint16(plain[1:3])), FecIdx: uint16(plain[3]), Data: plain[FecDataShort:]}, nil
+	case TypeFecRepairShort:
+		if len(plain) < FecRepairShort {
+			return Frame{}, ErrShort
+		}
+		return Frame{Type: TypeFecRepair, Short: true, FecGen: uint32(binary.BigEndian.Uint16(plain[1:3])), FecK: uint16(plain[3]) + 1, FecIdx: uint16(plain[4]),
+			FecE: uint16(len(plain) - FecRepairShort), Data: plain[FecRepairShort:]}, nil
 	default:
 		return Frame{}, ErrType
 	}

@@ -1,6 +1,6 @@
 module github.com/AFK-in-RL/tsubasa
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/sagernet/gvisor v0.0.0-20250811.0-sing-box-mod.1

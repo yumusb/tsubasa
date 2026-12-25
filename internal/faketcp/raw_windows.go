@@ -5,6 +5,7 @@
 package faketcp
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -12,9 +13,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/AFK-in-RL/tsubasa/internal/deadline"
 )
 
 // On Windows the raw socket is WinDivert's (https://reqrypt.org/windivert.html):
@@ -36,7 +40,8 @@ var divertPath = func() string {
 var (
 	divert       = windows.NewLazyDLL(divertPath)
 	procOpen     = divert.NewProc("WinDivertOpen")
-	procRecv     = divert.NewProc("WinDivertRecv")
+	procRecvEx   = divert.NewProc("WinDivertRecvEx")
+	procSetParam = divert.NewProc("WinDivertSetParam")
 	procSend     = divert.NewProc("WinDivertSend")
 	procShutdown = divert.NewProc("WinDivertShutdown")
 	procClose    = divert.NewProc("WinDivertClose")
@@ -56,27 +61,44 @@ const (
 	// The bit fields, from the least significant: Layer:8, Event:8, Sniffed,
 	// Outbound, Loopback, Impostor, IPv6, IPChecksum, TCPChecksum.
 	divertOutbound    = 1 << 17
+	divertIPv6        = 1 << 20
 	divertIPChecksum  = 1 << 21 // the IPv4 checksum is right
 	divertTCPChecksum = 1 << 22 // the TCP checksum is right
 	divertShutdownAll = 3       // WINDIVERT_SHUTDOWN_BOTH
+	divertQueueLength = 0       // WINDIVERT_PARAM_QUEUE_LENGTH, and the most it takes
+	divertMostPackets = 16384
+	divertQueueSize   = 2   // WINDIVERT_PARAM_QUEUE_SIZE, in bytes
+	divertBatchMost   = 255 // WINDIVERT_BATCH_MAX
 )
 
 // rawSock is a WinDivert handle that diverts our flow's inbound segments to
 // us, and sends ours.
 type rawSock struct {
-	h       uintptr
-	ports   portRange
-	recvCh  chan recvItem
-	closed  chan struct{}
-	closeMu sync.RWMutex // send holds RLock; the read loop holds Lock to close the handle
-	once    sync.Once
-	onPkt   func(src netip.AddrPort, dstIP [4]byte, raw []byte)
+	h        uintptr
+	ports    portRange
+	got      chan *batch
+	deadline deadline.Deadline
+	closed   chan struct{}
+	closeMu  sync.RWMutex // send holds RLock; the read loop holds Lock to close the handle
+	once     sync.Once
+
+	// One goroutine reads at a time.
+	cur  *batch
+	left []byte // of cur, not yet looked at
 }
 
-// openRawSock diverts inbound IPv4 TCP to port, and from peer only when there
-// is one: the system's own connections keep everything else.
-func openRawSock(port uint16, peer netip.AddrPort, onPkt func(netip.AddrPort, [4]byte, []byte)) (*rawSock, error) {
-	if runtime.GOARCH != "amd64" && runtime.GOARCH != "386" {
+// batch is packets that the driver has handed over together, one behind another.
+type batch struct {
+	b [1 << 17]byte
+	n uint32
+}
+
+var batches = sync.Pool{New: func() any { return new(batch) }}
+
+// openRawSock diverts the inbound segments of the flow from peer to port: the system's own
+// connections keep everything else.
+func openRawSock(_ netip.Addr, port uint16, peer netip.AddrPort) (*rawSock, error) {
+	if runtime.GOARCH != "amd64" {
 		return nil, fmt.Errorf("faketcp: WinDivert has no driver for Windows on %s", runtime.GOARCH)
 	}
 	if divertPath == "" {
@@ -85,10 +107,11 @@ func openRawSock(port uint16, peer netip.AddrPort, onPkt func(netip.AddrPort, [4
 	if err := divert.Load(); err != nil {
 		return nil, fmt.Errorf("faketcp: fake TCP on Windows needs WinDivert.dll and WinDivert64.sys beside the executable: %w", err)
 	}
-	filter := fmt.Sprintf("inbound and ip and tcp.DstPort == %d", port)
-	if peer.IsValid() {
-		filter += fmt.Sprintf(" and ip.SrcAddr == %s and tcp.SrcPort == %d", peer.Addr(), peer.Port())
+	ip := "ip"
+	if peer.Addr().Is6() {
+		ip = "ipv6"
 	}
+	filter := fmt.Sprintf("inbound and tcp.DstPort == %d and %s.SrcAddr == %s and tcp.SrcPort == %d", port, ip, peer.Addr(), peer.Port())
 	f, err := windows.BytePtrFromString(filter)
 	if err != nil {
 		return nil, err
@@ -103,11 +126,17 @@ func openRawSock(port uint16, peer netip.AddrPort, onPkt func(netip.AddrPort, [4
 		}
 		return nil, fmt.Errorf("faketcp: WinDivertOpen: %w", err)
 	}
-	return &rawSock{h: h, ports: onePort(port), recvCh: make(chan recvItem, 256), closed: make(chan struct{}), onPkt: onPkt}, nil
+	// What waits in the driver is dropped past 4 MB, or 4096 packets, unless told otherwise.
+	_, _, _ = procSetParam.Call(h, divertQueueLength, divertMostPackets)
+	_, _, _ = procSetParam.Call(h, divertQueueSize, roomToWait)
+	s := &rawSock{h: h, ports: onePort(port), got: make(chan *batch, 4), closed: make(chan struct{})}
+	go s.readLoop()
+	return s, nil
 }
 
-// readLoop hands each diverted segment to take. It owns the handle: however
-// it ends, it ends the wire and closes the handle once no send can be using it.
+// readLoop hands on what is diverted; what is not taken from it waits in the driver. It owns
+// the handle: however it ends, it ends the wire and closes the handle once no send can be
+// using it.
 func (s *rawSock) readLoop() {
 	defer func() {
 		s.close()
@@ -115,29 +144,60 @@ func (s *rawSock) readLoop() {
 		_, _, _ = procClose.Call(s.h)
 		s.closeMu.Unlock()
 	}()
-	buf := make([]byte, recvBufLen)
-	var addr divertAddress
+	addrs := make([]divertAddress, divertBatchMost)
 	for {
-		var n uint32
-		ok, _, err := procRecv.Call(s.h, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&n)), uintptr(unsafe.Pointer(&addr)))
-		select {
-		case <-s.closed:
-			return
-		default:
+		b, room := batches.Get().(*batch), uint32(len(addrs))*uint32(unsafe.Sizeof(addrs[0]))
+		ok, _, err := procRecvEx.Call(s.h, uintptr(unsafe.Pointer(&b.b[0])), uintptr(len(b.b)), uintptr(unsafe.Pointer(&b.n)), 0,
+			uintptr(unsafe.Pointer(&addrs[0])), uintptr(unsafe.Pointer(&room)), 0)
+		if ok == 0 && err != windows.ERROR_INSUFFICIENT_BUFFER { // one longer than any segment of ours is not of the flow
+			return // closed, or broken
 		}
 		if ok == 0 {
-			if err == windows.ERROR_INSUFFICIENT_BUFFER {
-				continue // longer than any segment of ours: not of the flow
-			}
-			return // fatal
+			b.n = 0
 		}
-		s.take(buf[:n])
+		select {
+		case s.got <- b:
+		case <-s.closed:
+			return
+		}
 	}
 }
 
-// send puts a whole IPv4+TCP packet on the outbound path; the system routes it
+// next is the next packet of the flow, good until the next call.
+func (s *rawSock) next() (segment, []byte, error) {
+	for {
+		for len(s.left) >= ipv4HdrLen {
+			n := int(binary.BigEndian.Uint16(s.left[2:]))
+			if s.left[0]>>4 == 6 {
+				n = ipv6HdrLen + int(binary.BigEndian.Uint16(s.left[4:]))
+			}
+			if n < ipv4HdrLen || n > len(s.left) {
+				break
+			}
+			pkt := s.left[:n]
+			s.left = s.left[n:]
+			if seg, err := parse(pkt); err == nil && s.ports.has(seg.dstPort) {
+				return seg, pkt, nil
+			}
+		}
+		if s.cur != nil {
+			batches.Put(s.cur)
+			s.cur, s.left = nil, nil
+		}
+		select {
+		case s.cur = <-s.got:
+			s.left = s.cur.b[:s.cur.n]
+		case <-s.deadline.Passed():
+			return segment{}, nil, os.ErrDeadlineExceeded
+		case <-s.closed:
+			return segment{}, nil, errClosed
+		}
+	}
+}
+
+// send puts a whole IP+TCP packet on the outbound path; the system routes it
 // by its destination.
-func (s *rawSock) send(pkt []byte, _ [4]byte) error {
+func (s *rawSock) send(to netip.Addr, pkt []byte) error {
 	s.closeMu.RLock()
 	defer s.closeMu.RUnlock()
 	select {
@@ -146,11 +206,35 @@ func (s *rawSock) send(pkt []byte, _ [4]byte) error {
 	default:
 	}
 	addr := divertAddress{bits: divertOutbound | divertIPChecksum | divertTCPChecksum}
+	if to.Is6() {
+		addr.bits |= divertIPv6
+	}
 	if ok, _, err := procSend.Call(s.h, uintptr(unsafe.Pointer(&pkt[0])), uintptr(len(pkt)), 0, uintptr(unsafe.Pointer(&addr))); ok == 0 {
 		return fmt.Errorf("faketcp: WinDivertSend: %w", err)
 	}
 	return nil
 }
+
+var sendRoom = sync.Pool{New: func() any { return new([2048]byte) }}
+
+// sendRun sends datagrams on e's connection.
+func (s *rawSock) sendRun(e *Endpoint, data [][]byte, _ bool) error {
+	room := sendRoom.Get().(*[2048]byte)
+	defer sendRoom.Put(room)
+	for i, d := range data {
+		var hdr [1][hdrMost]byte
+		long := e.seal(hdr[:], data[i:i+1], false)
+		if long == 0 {
+			return errNotUp
+		}
+		if err := s.send(e.remoteIP, append(append(room[:0], hdr[0][:long]...), d...)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *rawSock) setReadDeadline(t time.Time) error { s.deadline.Set(t); return nil }
 
 // close ends the wire and wakes the read loop, which closes the handle: shut
 // down, a handle fails the receive it is blocked in.
@@ -161,7 +245,10 @@ func (s *rawSock) close() {
 	})
 }
 
+// loosen is for Linux, whose own connection tracking would look at our segments.
+func loosen(*Endpoint) {}
+
 // ListenPorts is unsupported on Windows: serving fake TCP is left to Linux.
-func ListenPorts(first, last uint16, baseISN uint32) (WirePacketConn, error) {
+func ListenPorts(first, last uint16, baseISN uint32, six bool) (WirePacketConn, error) {
 	return nil, ErrUnsupported
 }

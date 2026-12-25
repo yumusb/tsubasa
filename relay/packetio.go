@@ -4,18 +4,19 @@ package relay
 
 import (
 	"context"
-	"github.com/AFK-in-RL/tsubasa/link"
 	"net"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/link"
 )
 
 // PacketIO is a Client's application side: the source and sink of what it
 // carries. A proxy client reads and writes a local UDP socket (udpApp), a VPN
 // client a TUN device (TunPacketIO); the SOCKS/HTTP inbound supplies a
-// netstack-backed one (no TUN). ReadPacket should block briefly and, when nothing
-// arrives, return ErrNoPacket, so the relay loop re-checks its context and reads
-// again. Any other error is a failure of the application side: the stream
-// transport ends its session on one and dials a fresh one.
+// netstack-backed one (no TUN). ReadPacket waits for a packet. It returns
+// ErrNoPacket when it is woken (ReadWaker), or, where it cannot be, now and then,
+// and is called again unless the client has ended. Any other error is a failure
+// of the application side.
 type PacketIO interface {
 	ReadPacket() ([]byte, error)
 	WritePacket(pkt []byte) error
@@ -23,11 +24,20 @@ type PacketIO interface {
 }
 
 // ReadWaker is a PacketIO whose ReadPacket, waiting for a packet, can be made
-// to return ErrNoPacket at once (and the next one too, if none is waiting).
+// to return ErrNoPacket at once (and the next one too, if none is waiting). A
+// client that ends does so.
 type ReadWaker interface{ WakeRead() }
 
-// ErrNoPacket is what a PacketIO's ReadPacket returns when nothing arrived within
-// its wait.
+// WakeAtEnd has a read of app's return once ctx has ended. The caller defers
+// what it returns.
+func WakeAtEnd(ctx context.Context, app PacketIO) (stop func() bool) {
+	if w, ok := app.(ReadWaker); ok {
+		return context.AfterFunc(ctx, w.WakeRead)
+	}
+	return func() bool { return true }
+}
+
+// ErrNoPacket is what a PacketIO's ReadPacket returns when it has none to give.
 var ErrNoPacket = errUpTimeout
 
 // NewPacketClient is a VPN-mode UDP client over a custom packet source/sink
@@ -40,8 +50,13 @@ func NewPacketClient(app PacketIO, servers []*net.UDPAddr, cfg Config, keepalive
 	return &Client{app: app, servers: cloneServers(servers), cfg: cfg, keepalive: keepalive, obf: cfg.newObf(), silence: make(chan *link.Link, 1)}
 }
 
-// NewStreamPacketClient is the stream-transport (TCP/TLS) variant of
-// NewPacketClient.
-func NewStreamPacketClient(app PacketIO, dial func(context.Context) (net.Conn, error), cfg Config) *StreamClient {
-	return &StreamClient{app: app, dial: dial, cfg: cfg}
+// Transport is a tunnel's client as the control plane drives it: a *Client, or what has
+// several of them.
+type Transport interface {
+	Start(ctx context.Context) error
+	Stats() Stats
+	Hops() []link.HopStatus
+	ActiveServer() int
+	ServerCount() int
+	SwitchTo(i int) error
 }

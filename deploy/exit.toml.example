@@ -6,16 +6,17 @@
 # Linux, as root. The keys are the flag names (tsubasa-tun -h), and a flag
 # given on the command line overrides the file. The same as one command:
 #
-#   tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
+#   tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -streams -multi
 #
 # What clients paste into yamabiko's panel (a tsubasa:// link, or one for each
 # client of the peers file) this prints, given the address they reach it at:
 #
 #   sudo TSUBASA_PASSWORD='…' tsubasa-tun -config /etc/tsubasa/exit.toml -link server.example
 #
-# What a client set up by hand must have the same as this file: the password, obfs (on at
-# both ends or at neither) and fec; and in its `exits`, this machine's address
-# with the port below. The yamabiko.toml that goes with this file is at its end.
+# What a client set up by hand must have the same as this file: the password
+# and fec; and in its `exits`, this machine's address with the port below.
+# Whether it obfuscates, or wears a look, is set there and not here. The
+# yamabiko.toml that goes with this file is at its end.
 
 mode     = "server"
 listen   = ":15300"        # the UDP port the clients connect to: open it in the firewall
@@ -25,11 +26,9 @@ tun-addr = "10.9.0.1/24"   # the tunnel's own network: this end is .1, the clien
 gateway  = true            # send the clients' traffic on to the internet (forwarding and NAT, undone on exit)
 streams  = true            # open the clients' TCP connections here: yamabiko sends TCP as streams where the exit takes them
 fec      = true            # error correction: the client has [fec] enabled = true
-obfs     = true            # obfuscation: the client has [obfs] enabled = true
+multi    = true            # more than one client, each with a tun-addr of its own: 10.9.0.2, 10.9.0.3, ...
 
-# More than one client. Each takes a tun-addr of its own: 10.9.0.2, 10.9.0.3, ...
-# multi = true
-# They are kept apart: a packet from one for another's inner address is
+# The clients are kept apart: a packet from one for another's inner address is
 # dropped. To let them reach each other through this machine:
 # client-to-client = true
 
@@ -40,8 +39,8 @@ obfs     = true            # obfuscation: the client has [obfs] enabled = true
 
 # How far each client's streams may run ahead of what is read here, all
 # together: what one client's uploads may make this machine hold. One stream
-# has a quarter of it.
-# conn-window = "32M"
+# has up to half of it. On a small machine it is a quarter of the memory.
+# conn-window = "64M"
 
 # A password for each client, and the addresses it may use (peers.toml.example).
 # peers = "/etc/tsubasa/peers.toml"

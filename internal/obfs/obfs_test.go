@@ -172,7 +172,7 @@ func TestInPlace(t *testing.T) {
 		for n := range 300 {
 			want := bytes.Repeat([]byte{byte(n)}, n)
 			b := append(make([]byte, o.Overhead()), want...)
-			o.WrapIn(b)
+			b = o.WrapIn(b, o.Overhead())
 			if n >= 16 && bytes.Contains(b, want) {
 				t.Fatalf("%d bytes: not hidden", n)
 			}

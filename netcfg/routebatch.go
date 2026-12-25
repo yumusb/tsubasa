@@ -9,8 +9,6 @@ import (
 	"log"
 	"net"
 	"net/netip"
-	"strconv"
-	"strings"
 	"sync"
 )
 
@@ -20,16 +18,6 @@ type routeSpec struct{ prefix, iface, gateway string }
 
 type routeSnapshot func() (map[routeSpec]bool, error)
 type routeWriter func([]routeSpec, bool) error // bool means delete
-
-// Server exceptions are needed for any covering tunnel route, not just /0.
-// The routes are IPv4: an IPv6 server is covered by none of them.
-func requiredServerPins(cidrs []string, servers []*net.UDPAddr) ([]string, error) {
-	servers4, _, err := serverPrefixes(servers)
-	if err != nil {
-		return nil, err
-	}
-	return pinsFor(cidrs, servers4)
-}
 
 // routesOfBothFamilies sends cidrs into tun, each family by itself: its
 // networks, and the servers of that family they cover kept on the way out4
@@ -164,27 +152,6 @@ func installRoutes(wanted []routeSpec, snapshot routeSnapshot, write routeWriter
 		return nil, errors.Join(writeErr, readErr, missingErr, cleanupErr)
 	}
 	return cleanup, nil
-}
-
-func parseWindowsRoutes(out string) map[routeSpec]bool {
-	routes := make(map[routeSpec]bool)
-	for _, line := range strings.Split(out, "\n") {
-		f := strings.Fields(line)
-		if len(f) < 6 {
-			continue
-		}
-		p, err := netip.ParsePrefix(f[3])
-		idx, idxErr := strconv.Atoi(f[4])
-		if err != nil || !p.Addr().Is4() || idxErr != nil || idx <= 0 {
-			continue
-		}
-		gateway := ""
-		if ip, err := netip.ParseAddr(f[5]); err == nil && ip.Is4() && !ip.IsUnspecified() {
-			gateway = ip.String()
-		}
-		routes[routeSpec{p.Masked().String(), strconv.Itoa(idx), gateway}] = true
-	}
-	return routes
 }
 
 // parseLinuxRoutes reads `ip -j route show` for one family: IPv6 with v6.

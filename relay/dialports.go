@@ -4,6 +4,7 @@ package relay
 
 import (
 	"net"
+	"net/netip"
 	"slices"
 )
 
@@ -11,21 +12,30 @@ import (
 // (explore.go), but a port can stop answering while the others go on: a
 // censor that judged a flow blocks the client's traffic to that port for
 // minutes, or closes the port for good. So the client keeps each server's
-// ports and sends a handshake to the port last found answering: at first the
-// one it was given; once the flows to the session's own port have died, the
-// port of a flow that carries the traffic; once a handshake goes unanswered,
-// the server's next port.
+// ports and addresses and sends a handshake to the place last found answering:
+// at first the one it was given; once the flows to the session's own have
+// died, that of a flow that carries the traffic; once a handshake goes
+// unanswered, the server's next.
 type dialPlan struct {
-	ports []uint16 // as the server gave them
-	port  uint16   // where the next handshake goes; 0 for the address the client was given
+	places []netip.AddrPort // the server's ports as it gave them, at each of its addresses
+	at     netip.AddrPort   // where the next handshake goes; the zero value: where the client was given
 }
 
 // dialAddr is where a handshake with server goes.
 func (c *Client) dialAddr(server *net.UDPAddr) *net.UDPAddr {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if p := c.dial[server.String()]; p != nil && p.port != 0 && int(p.port) != server.Port {
-		return &net.UDPAddr{IP: server.IP, Port: int(p.port), Zone: server.Zone}
+	if p := c.dial[server.String()]; p != nil && p.at.IsValid() && p.at != placeAt(server) {
+		return net.UDPAddrFromAddrPort(p.at)
+	}
+	return server
+}
+
+// tcpAddr is where a flow under TCP headers goes: the further ways to server
+// are UDP's.
+func (c *Client) tcpAddr(server *net.UDPAddr) *net.UDPAddr {
+	if a := c.dialAddr(server); a.IP.Equal(server.IP) {
+		return a
 	}
 	return server
 }
@@ -34,9 +44,14 @@ func (c *Client) dialAddr(server *net.UDPAddr) *net.UDPAddr {
 func (c *Client) learnPorts(server *net.UDPAddr, ports []uint16) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(ports) < 2 {
+	c.planLocked(server, ports)
+}
+
+func (c *Client) planLocked(server *net.UDPAddr, ports []uint16) *dialPlan {
+	places := c.cfg.places(server, ports)
+	if len(places) < 2 {
 		delete(c.dial, server.String())
-		return
+		return nil
 	}
 	if c.dial == nil {
 		c.dial = make(map[string]*dialPlan)
@@ -46,28 +61,34 @@ func (c *Client) learnPorts(server *net.UDPAddr, ports []uint16) {
 		p = &dialPlan{}
 		c.dial[server.String()] = p
 	}
-	p.ports = slices.Clone(ports)
+	p.places = places
+	return p
 }
 
 // dialFailed moves the next handshake with server on from tried, which did not
-// answer, to the server's next port; it says which, 0 for none.
-func (c *Client) dialFailed(server, tried *net.UDPAddr) uint16 {
+// answer, to the server's next place; it says which, the zero value for none.
+// A server not heard from yet has the port the client was given, at each of
+// its addresses.
+func (c *Client) dialFailed(server, tried *net.UDPAddr) netip.AddrPort {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	p := c.dial[server.String()]
-	if p == nil || len(p.ports) < 2 {
-		return 0
+	if p == nil && len(c.cfg.Also) > 0 {
+		p = c.planLocked(server, []uint16{uint16(server.Port)})
 	}
-	i := slices.Index(p.ports, uint16(tried.Port))
-	p.port = p.ports[(i+1)%len(p.ports)]
-	return p.port
+	if p == nil {
+		return netip.AddrPort{}
+	}
+	i := slices.Index(p.places, placeAt(tried))
+	p.at = p.places[(i+1)%len(p.places)]
+	return p.at
 }
 
-// dialOn sends the next handshake with server to port, found answering.
-func (c *Client) dialOn(server *net.UDPAddr, port uint16) {
+// dialOn sends the next handshake with server to at, found answering.
+func (c *Client) dialOn(server *net.UDPAddr, at netip.AddrPort) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if p := c.dial[server.String()]; p != nil && slices.Contains(p.ports, port) {
-		p.port = port
+	if p := c.dial[server.String()]; p != nil && slices.Contains(p.places, at) {
+		p.at = at
 	}
 }

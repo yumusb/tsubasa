@@ -94,3 +94,11 @@ func TestFieldsCutShortAreRefused(t *testing.T) {
 		}
 	}
 }
+
+// FieldsLen is how much longer fields make a plaintext.
+func FieldsLen(fields []byte) int {
+	if len(fields) == 0 {
+		return 0
+	}
+	return len(fields) + 2
+}

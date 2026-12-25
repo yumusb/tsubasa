@@ -23,16 +23,11 @@ import (
 // was most of what a stream cost the server. Runs of full-size datagrams of
 // one size to one address go further, as one message the kernel cuts up (UDP
 // generic segmentation offload, Linux 4.18): one trip down the stack for
-// several instead of one each.
+// several instead of one each. Short datagrams go alone.
 //
-// A run stays one packet to a queueing discipline -- netem, or a local fq
-// under pressure -- which drops it whole, and it leaves back to back, where a
-// burst of loss takes it whole. Runs of up to 64 made a path losing a fifth
-// of its packets lose them in runs, and the repairs, sized for packets lost
-// one by one, and the copies of data lost twice, sent right after their
-// originals, were lost with them: 26 Mbit/s fell to 16. So runs are short (8,
-// as quic-go keeps its own near 10), and only full-size datagrams -- data --
-// go in them: repairs, acknowledgements and short packets each go alone.
+// A run is one packet to a queueing discipline, and netem, which stands for a bad
+// path in tests, loses it whole. On a real path what is lost is lost behind the
+// card, datagram by datagram, wherever a run begins or ends.
 type batchWriter struct {
 	v4    *ipv4.PacketConn
 	v6    *ipv6.PacketConn
@@ -46,24 +41,31 @@ type batchWriter struct {
 	// datagram goes by the one its flow came to.
 	set *PortSet
 	per []*batchWriter
+
+	fake *faketcpServerConn // a wire under TCP headers, which has a way of its own for runs
 }
 
 const (
-	gsoMaxSegments      = 8     // default on lossy paths (0.5%-5% loss)
-	gsoMaxSegmentsClean = 32    // clean paths (<0.5% loss): up to ~44 KB per GSO send
-	gsoMaxBytes         = 65000 // a message's payload, under the 64 kB a datagram may be
-	gsoMinSize          = 1000  // smaller datagrams go alone
+	gsoMaxSegments = 64    // what every kernel takes (UDP_MAX_SEGMENTS)
+	gsoMaxBytes    = 65000 // a message's payload, under the 64 kB a datagram may be
+	gsoMinSize     = 1000  // smaller datagrams go alone
 )
 
-// newBatchWriter returns a writer for a plain UDP socket, or nil for any
-// other wire (fake-TCP), which then sends one datagram at a time.
+// newBatchWriter returns a writer for a UDP socket or a fake-TCP wire, or nil for
+// any other, which then sends one datagram at a time.
 func newBatchWriter(w packetWire) *batchWriter {
-	if set, ok := w.(*PortSet); ok {
-		b := &batchWriter{set: set}
-		for _, c := range set.socks {
+	switch w := w.(type) {
+	case *PortSet:
+		b := &batchWriter{set: w}
+		for _, c := range w.socks {
+			b.per = append(b.per, newBatchWriter(c))
+		}
+		for _, c := range w.fakes {
 			b.per = append(b.per, newBatchWriter(c))
 		}
 		return b
+	case *faketcpServerConn:
+		return &batchWriter{fake: w}
 	}
 	c, ok := w.(*net.UDPConn)
 	if !ok {
@@ -76,20 +78,28 @@ func newBatchWriter(w packetWire) *batchWriter {
 	return &batchWriter{v6: ipv6.NewPacketConn(c)}
 }
 
-// write sends bufs[i] to addrs[i], all of them unless the socket fails;
-// maxSeg > 1 enables GSO runs up to maxSeg segments (0 or 1 disables GSO).
-func (b *batchWriter) write(bufs [][]byte, addrs []*net.UDPAddr, maxSeg int) error {
+// write sends bufs[i] to addrs[i], all of them unless the socket fails; what is
+// under TCP headers as a stack would if joined says that the peers read that
+// (crypto.Cap312).
+func (b *batchWriter) write(bufs [][]byte, addrs []*net.UDPAddr, joined bool) error {
 	if b.set != nil && b.set.known.Load() == 0 {
 		b = b.per[0] // every flow is answered from the first socket
 	}
-	if b.set != nil {
+	if b.set != nil || b.fake != nil {
 		for i := 0; i < len(bufs); {
 			j := i + 1
 			for j < len(bufs) && sameAddr(addrs[j], addrs[i]) {
 				j++
 			}
+			if b.fake != nil {
+				if err := b.fake.l.WriteRun(bufs[i:j], toAddrPort(addrs[i]), joined); err != nil {
+					return err
+				}
+				i = j
+				continue
+			}
 			w := b.per[b.set.sockFor(addrs[i])]
-			if err := w.write(bufs[i:j], addrs[i:j], maxSeg); err != nil {
+			if err := w.write(bufs[i:j], addrs[i:j], joined); err != nil {
 				return err
 			}
 			if w.refused != nil {
@@ -99,10 +109,10 @@ func (b *batchWriter) write(bufs [][]byte, addrs []*net.UDPAddr, maxSeg int) err
 		}
 		return nil
 	}
-	if maxSeg <= 1 || b.noGSO {
+	if b.noGSO {
 		return b.send(bufs, addrs, 0)
 	}
-	err := b.send(bufs, addrs, maxSeg)
+	err := b.send(bufs, addrs, gsoMaxSegments)
 	if err != nil && !b.noGSO && gsoRefused(err) {
 		// Sent again whole: what went before the failure arrives twice,
 		// which a receiver drops, once.

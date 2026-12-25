@@ -10,15 +10,13 @@ listen      = ":15300"
 upstream    = "127.0.0.1:51820"
 fec         = true
 fec-gen     = 16
-fec-min     = 1
+fec-min     = 0             # repairs to a group, however little the path loses
 fec-target  = 0.001
 harq        = true
 cc          = false
-obfs        = true
-obfs-prefix = "tls"
-# In the obfuscation's place (set obfs = false): look like a browser's HTTP/3
-# connection, and be the named site to anyone who is not a client of yours.
-# look        = "quic"
+obfs-prefix = "tls"         # of what goes to clients that obfuscate; whether they do, or wear a look, is theirs to set
+# Whoever is not a client of yours finds the site that the clients' looks ask
+# for, once one has. This fixes the site, from the start on:
 # look-site   = "www.example.org:443"   # a real site that speaks HTTP/3
 workers     = 2
 idle        = "2m"

@@ -8,50 +8,24 @@ import (
 	"github.com/AFK-in-RL/tsubasa/link"
 )
 
-// calm is how an end comes to ask its peer to spend less on repairs than one
-// to a generation, on a path that has lost nothing for long.
+// calm is how an end comes to ask its peer to spend less on repairs than one to a generation,
+// on a path that has lost nothing for long: one packet in sixteen of a full stream, and half as
+// many bytes again on one of 200 small datagrams a second. A path that has lost none of 3/target
+// packets is within the target with no repairs at all, nineteen times in twenty.
 //
-// Repairs sent ahead of loss are paid for whether the path loses or not, and
-// the least an end asked for was one to a generation. Of a full stream that
-// is one packet in sixteen. On a stream of 200 small datagrams a second,
-// whose generations the flush timer closes after a few, it was half as many
-// bytes again on a path that lost nothing (1.47 bytes on the wire for each
-// carried, where a tunnel that repairs nothing spends 1.20). The redundancy
-// asked for is sized to leave no more than the target unrecovered, and a path
-// that has lost none of 3/target packets is within the target with no repairs
-// at all, nineteen times in twenty.
+// It earns two things separately. To widen (frame.FecCfgWide): a peer that fills a generation
+// and more in a flush interval makes its generations as large as the interval fills, with the
+// one repair each; a wrong guess when two packets are gone from one. To rest
+// (frame.FecCfgRest): a peer that sends less than that sends none, and its datagrams go plain;
+// a wrong guess at any loss, also one that a wide generation rebuilt.
 //
-// There are two things to ask of a peer then, and a path earns them
-// separately.
+// Both are made as a processor guesses a branch, quick to give up and slow to trust again. One
+// packet missing ends both at the next flush. A wrong guess makes the next one take twice the
+// clean packets, up to calmMost times the first count; one left undisturbed eight times as long
+// as it took to earn halves that again. What is counted is the session's own packet numbers
+// (link.Arrived); whether a missing one was rebuilt is seen a moment later (the wait).
 //
-// To widen (frame.FecCfgWide): a peer that fills a generation and more in a
-// flush interval makes its generations as large as the interval fills, with
-// the one repair each. That costs a hundredth where it cost a sixteenth, and
-// the packet that is lost after all is still rebuilt within the interval. It
-// is a wrong guess only when the repair does not cover what is lost: two
-// packets gone from one generation.
-//
-// To rest (frame.FecCfgRest): a peer that sends less than that, for whom one
-// repair is a large part of what it sends, sends none, and its datagrams go
-// plain, as with error correction off. (As the sources of generations that
-// get no repair they could not be told complete at the far end, which then
-// asked for a repair of every one of them.) Here any packet lost is lost
-// outright, so any loss at all makes it a wrong guess -- also one that a
-// wide generation rebuilt, on a stream that was full at the time: the path
-// loses, and the thin stream that comes after would have paid.
-//
-// Both are guesses about the packets to come, and loss comes in episodes: so
-// they are made as a processor guesses a branch, quick to give up and slow to
-// trust again. One packet missing ends both at once, at the next flush. A
-// wrong guess makes the next one take twice the clean packets, up to calmMost
-// times the first count; a guess left undisturbed eight times as long as it
-// took to earn halves that again. What is counted is the session's own
-// packet numbers (link.Arrived), not the decoder's symbols, of which a plain
-// stream has none; whether a missing packet was rebuilt is seen a moment
-// later (the wait), when its generation's repair has had time to come.
-//
-// An end whose least redundancy was set (FECConfig.MinRedundancy above 0)
-// asks for neither.
+// An end whose least redundancy was set (FECConfig.MinRedundancy above 0) asks for neither.
 type calm struct {
 	got, of uint64 // the session's counts when last looked at
 	rebuilt uint64 // and how many of the missing had been rebuilt from repairs
@@ -130,16 +104,16 @@ func (f FECConfig) wait() time.Duration { return 2*f.flushInterval() + 10*time.M
 
 // ask is what to tell the peer of l now, sealed, with the redundancy it asks
 // for, the loss, the symbols that rests on and the generation size it was
-// sized by. On a path that has earned it and with no least redundancy set
+// sized by; so many of the peer's last n packets are missing. On a path that has earned it and with no least redundancy set
 // the peer is asked to rest (r is 0) or told it may widen; and nothing but
 // the least is said (r is -1: the peer keeps to what it sends, if that is no
 // less) when none of the peer's symbols has been counted.
-func (f FECConfig) ask(l *link.Link, rest *calm) (wire []byte, r int, loss float64, symbols, k int) {
+func (f FECConfig) ask(l *link.Link, rest *calm, now time.Time, missing, n uint64) (wire []byte, r int, loss float64, symbols, k int) {
 	minR := f.minR()
 	loss, symbols = l.InboundLossSample()
 	k = f.generationFor(int(l.PeerGenerationSize() + 0.5))
 	got, of := l.Arrived()
-	level := rest.look(got, of, l.Rebuilt(), time.Now(), f.wait(), f.target())
+	level := rest.look(got, of, l.Rebuilt(), now, f.wait(), f.target())
 	if f.MinRedundancy > 0 {
 		level = 0
 	}
@@ -149,7 +123,9 @@ func (f FECConfig) ask(l *link.Link, rest *calm) (wire []byte, r int, loss float
 	if symbols == 0 {
 		return l.EncodeFecKeep(minR, level == calmWide), -1, 0, 0, k
 	}
-	r = f.redundancyFor(loss, symbols, k, minR)
+	if r = f.redundancyFor(loss, symbols, k, minR); k <= link.SparseGen {
+		r = f.repairsFor(missing, n, k)
+	}
 	if level == calmWide {
 		// Sized for the peer's generations as they are, wide ones too: on a
 		// path this clean that is the least.
@@ -158,38 +134,28 @@ func (f FECConfig) ask(l *link.Link, rest *calm) (wire []byte, r int, loss float
 	return l.EncodeFecCfg(r, int(loss*1e6)), r, loss, symbols, k
 }
 
+// repairsFor is how many repairs a peer that sends little is to add to a generation of k, when so
+// many of its last n packets are missing: for the loss that is likely then. For the worst that a
+// few packets leave possible, one datagram that had come whole over a clean path asked for sixteen
+// repairs to each of a call that began then.
+func (f FECConfig) repairsFor(missing, n uint64, k int) int {
+	return f.redundancyFor(float64(missing+1)/float64(n+2), 0, k, f.minR())
+}
+
 // fecAsk is what an end last asked of its peer: to rest, or r repairs to a
 // generation for the loss it counted, in generations it may widen or not.
 type fecAsk struct {
-	l    *link.Link // the session it was asked on
-	of   string     // and the peer's address
 	rest bool
 	wide bool
-	r    int
+	r    int // 0, and no rest: nothing yet
 	loss float64
 }
 
-// again is the same asked on l, a session made in place of the one it was
-// asked on.
-func (a fecAsk) again(l *link.Link, minR int) []byte {
-	switch {
-	case a.rest:
-		return l.EncodeFecRest(minR)
-	case a.wide:
-		return l.EncodeFecWide(a.r, int(a.loss*1e6))
-	}
-	return l.EncodeFecCfg(a.r, int(a.loss*1e6))
-}
-
-// stirred says, of a path that had earned something, that a packet has gone
-// missing since it was last looked at: that is over, and the peer is to be
-// told now, not at the next report. It also looks while a guess that has
-// ended waits to be judged.
-func (f FECConfig) stirred(l *link.Link, c *calm) bool {
-	if c.level == 0 && !c.judging {
-		return false
-	}
+// stirred looks at a path that had earned something and has lost a packet, or
+// at a guess that has ended and waits to be judged, and says whether what the
+// path had earned is over: the peer is to be told now, not at the next count.
+func (f FECConfig) stirred(l *link.Link, c *calm, now time.Time) bool {
 	was := c.level
 	got, of := l.Arrived()
-	return c.look(got, of, l.Rebuilt(), time.Now(), f.wait(), f.target()) == 0 && was > 0
+	return c.look(got, of, l.Rebuilt(), now, f.wait(), f.target()) == 0 && was > 0
 }

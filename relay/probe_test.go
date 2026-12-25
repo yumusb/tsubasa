@@ -4,7 +4,6 @@ package relay
 
 import (
 	"context"
-	"crypto/tls"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -37,7 +36,7 @@ func TestProbeUDP(t *testing.T) {
 	go NewServer(srvConn, upstream, cfg).Run(ctx)
 	addr := srvConn.LocalAddr().String()
 
-	rtt, err := Probe(ctx, addr, cfg, "udp", nil)
+	rtt, err := Probe(ctx, addr, cfg)
 	if err != nil {
 		t.Fatalf("probe: %v", err)
 	}
@@ -52,35 +51,8 @@ func TestProbeUDP(t *testing.T) {
 	bad.PSK = crypto.DerivePSK("a completely different wrong pre-shared key here")
 	bctx, bcancel := context.WithTimeout(ctx, 700*time.Millisecond)
 	defer bcancel()
-	if _, err := Probe(bctx, addr, bad, "udp", nil); err == nil {
+	if _, err := Probe(bctx, addr, bad); err == nil {
 		t.Error("probe with the wrong PSK should fail (server is silent to bad auth)")
-	}
-}
-
-func TestProbeTCP(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cfg := probeCfg()
-	upstream := startEcho(ctx, t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	go NewStreamServer(ln, upstream, cfg).Run(ctx)
-
-	rtt, err := Probe(ctx, ln.Addr().String(), cfg, "tcp", nil)
-	if err != nil {
-		t.Fatalf("tcp probe: %v", err)
-	}
-	if rtt < 0 || rtt > probeTimeout {
-		t.Errorf("tcp rtt = %v, out of range", rtt)
-	}
-}
-
-func TestProbeRejectsUnknownTransport(t *testing.T) {
-	if _, err := Probe(context.Background(), "127.0.0.1:1", probeCfg(), "faketcp", nil); err == nil {
-		t.Fatal("unknown probe transport should fail before falling back to UDP")
 	}
 }
 
@@ -136,7 +108,7 @@ func TestProbeSendsAgainWhereAnInitIsLost(t *testing.T) {
 	}()
 	pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
 	defer pcancel()
-	rtt, err := Probe(pctx, shim.LocalAddr().String(), cfg, "udp", nil)
+	rtt, err := Probe(pctx, shim.LocalAddr().String(), cfg)
 	if err != nil {
 		t.Fatalf("a probe whose first init was lost: %v", err)
 	}
@@ -146,62 +118,29 @@ func TestProbeSendsAgainWhereAnInitIsLost(t *testing.T) {
 }
 
 func TestProbeCancellationInterruptsIO(t *testing.T) {
-	for _, transport := range []string{"udp", "tcp", "tls"} {
-		t.Run(transport, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			var addr string
-			received := make(chan struct{})
-			if transport == "udp" {
-				c, err := net.ListenPacket("udp", "127.0.0.1:0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer c.Close()
-				addr = c.LocalAddr().String()
-				go func() { b := make([]byte, 4096); _, _, _ = c.ReadFrom(b); close(received) }()
-			} else {
-				ln, err := net.Listen("tcp", "127.0.0.1:0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer ln.Close()
-				addr = ln.Addr().String()
-				go func() {
-					c, err := ln.Accept()
-					if err != nil {
-						return
-					}
-					defer c.Close()
-					b := make([]byte, 4096)
-					_, _ = c.Read(b)
-					close(received)
-					// Stay silent until the probe closes the connection.
-					_, _ = c.Read(b)
-				}()
-			}
-			var tlsConf *tls.Config
-			tp := transport
-			if tp == "tls" {
-				tp = "tcp"
-				tlsConf = &tls.Config{ServerName: "localhost"}
-			}
-			done := make(chan error, 1)
-			go func() { _, err := Probe(ctx, addr, probeCfg(), tp, tlsConf); done <- err }()
-			select {
-			case <-received:
-			case <-time.After(2 * time.Second):
-				t.Fatal("probe did not reach peer")
-			}
-			cancel()
-			select {
-			case err := <-done:
-				if err == nil {
-					t.Fatal("cancelled probe succeeded")
-				}
-			case <-time.After(time.Second):
-				t.Fatal("probe ignored cancellation while waiting for peer")
-			}
-		})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	received := make(chan struct{})
+	go func() { b := make([]byte, 4096); _, _, _ = c.ReadFrom(b); close(received) }()
+	done := make(chan error, 1)
+	go func() { _, err := Probe(ctx, c.LocalAddr().String(), probeCfg()); done <- err }()
+	select {
+	case <-received:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the probe did not reach the peer")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a cancelled probe succeeded")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the probe ignored its cancellation while it waited for the peer")
 	}
 }
