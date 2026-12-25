@@ -177,6 +177,7 @@ func main() {
 	// The listeners close before main reports a failure: log.Fatalf skips deferred
 	// calls, and closing a fake-TCP listener is what removes its iptables rule.
 	serve := func() error {
+		relay.WarnPackets("tsubasa-middle", "for every client that has this relay for its server", "name the server behind the chain at the client (via= in the link of a yamabiko node), and -carry-listen at that server")
 		run := func(conn wire, cfg relay.Config) error {
 			m := relay.NewMiddleTo(conn, nexts, cfg, upCfg)
 			m.SetKeepalive(*keepalive)

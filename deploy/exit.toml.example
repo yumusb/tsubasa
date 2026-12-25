@@ -8,7 +8,12 @@
 #
 #   tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
 #
-# What the client must have the same as this file: the password, obfs (on at
+# What clients paste into yamabiko's panel (a tsubasa:// link, or one for each
+# client of the peers file) this prints, given the address they reach it at:
+#
+#   sudo TSUBASA_PASSWORD='…' tsubasa-tun -config /etc/tsubasa/exit.toml -link server.example
+#
+# What a client set up by hand must have the same as this file: the password, obfs (on at
 # both ends or at neither) and fec; and in its `exits`, this machine's address
 # with the port below. The yamabiko.toml that goes with this file is at its end.
 

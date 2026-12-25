@@ -631,6 +631,9 @@ func (c *StreamClient) Start(ctx context.Context) error {
 		c.started.Store(false)
 		return err
 	}
+	if c.cfg.OnSession != nil {
+		c.cfg.OnSession(s.conn.RemoteAddr().String(), false)
+	}
 	go c.supervise(ctx, s)
 	return nil
 }

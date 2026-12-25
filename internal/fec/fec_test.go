@@ -353,3 +353,38 @@ func TestEncoderReuseAcrossGenerations(t *testing.T) {
 		checkRecover("retained", g, moreMeta, moreCoded)
 	}
 }
+
+// An encoder's repairs are what the field makes of its sources, with every
+// kernel: of one length, of several, of a length each, some or all of them
+// empty, for every count of repairs around the kernels' groups.
+func TestRepairsAreTheFieldsSums(t *testing.T) {
+	rng := rand.New(rand.NewSource(18))
+	with(t, func(name string) {
+		for _, lens := range [][]int{{1302}, {0}, {1302, 0}, {1302, 1302, 40}, {5, 700, 1302, 1301, 64, 62, 1}} {
+			for _, k := range []int{1, 2, 5, 33} {
+				src := make([][]byte, k)
+				for i := range src {
+					b := make([]byte, 1400)
+					rng.Read(b)
+					src[i] = b[:lens[i%len(lens)]] // others' bytes after it, as in a buffer used again
+				}
+				e := symbolSize(src)
+				for n := 1; n <= 9; n++ {
+					metas, coded := encodeRepairs(7, 3, n, src, e, true)
+					for i, c := range coded {
+						want := make([]byte, e)
+						f := coeffsFor(metas[i].Seed, k, true)
+						for j, sym := range padded(src, e) {
+							for x, v := range sym {
+								want[x] ^= product(f[j], v)
+							}
+						}
+						if !bytes.Equal(c, want) {
+							t.Fatalf("%s, %d sources of %v bytes: repair %d of %d differs", name, k, lens, i, n)
+						}
+					}
+				}
+			}
+		}
+	})
+}

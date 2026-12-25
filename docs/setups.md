@@ -1,29 +1,32 @@
 # Setups: what to run where
 
 Which program goes at each end, and what the host at the far end has to have.
-For a computer the answer is nearly always the first line of the table.
+For a computer the answer is nearly always the first line of the table. The
+last column is where the speed on a bad path comes from
+([when it is slow](#when-it-is-slow)).
 
-| what you want | at your end | at the far end |
-|---|---|---|
-| a computer's traffic through your server | **[yamabiko](https://github.com/AFK-in-RL/yamabiko)** | `tsubasa-tun` with `-streams` |
-| some of it by one server, some by another | yamabiko, with a lane for each | `tsubasa-tun` on each |
-| the TV and the console at home as well | yamabiko on a Linux machine, with `[gateway]` | `tsubasa-tun` with `-streams` |
-| all traffic of a server or a small box, nothing sorted | `tsubasa-tun -mode client` | `tsubasa-tun` |
-| machines that reach each other | yamabiko or `tsubasa-tun -mode client` | `tsubasa-tun` with `-client-to-client` |
-| one application's UDP: a WireGuard peer, a game | `tsubasa-client` | `tsubasa-server` |
+| what you want | at your end | at the far end | TCP goes as |
+|---|---|---|---|
+| a computer's traffic through your server | **[yamabiko](https://github.com/AFK-in-RL/yamabiko)** | `tsubasa-tun` with `-streams` | **streams** |
+| some of it by one server, some by another | yamabiko, with a lane for each | `tsubasa-tun` with `-streams` on each | **streams** |
+| the TV and the console at home as well | yamabiko on a Linux machine, with `[gateway]` | `tsubasa-tun` with `-streams` | **streams** |
+| all traffic of a server or a small box, nothing sorted | `tsubasa-tun -mode client` | `tsubasa-tun` | packets |
+| machines that reach each other | yamabiko or `tsubasa-tun -mode client` | `tsubasa-tun` with `-client-to-client` | packets |
+| one application's UDP: a WireGuard peer, a game | `tsubasa-client` | `tsubasa-server` | packets |
 
 - [Why yamabiko](#why-yamabiko)
 - [The server for it](#the-server-for-it)
 - [Hosts that are not an ordinary server](#hosts-that-are-not-an-ordinary-server)
 - [More than one way to the server](#more-than-one-way-to-the-server)
 - [Machines that reach each other](#machines-that-reach-each-other)
+- [When it is slow](#when-it-is-slow)
 - [When it does not come up](#when-it-does-not-come-up)
 
 ## Why yamabiko
 
 It is the only client that carries TCP as streams, which is where most of the
-speed on a bad path comes from: with a fifth of the packets lost, 84.8 Mbit/s
-of 100 where the same TCP carried as packets gave 53.3 (the README's table). It
+speed on a bad path comes from: with a fifth of the packets lost, 84.7 Mbit/s
+of 100 where TCP carried as packets gave 14 to 56 (the README's table). It
 also decides by itself what goes through the tunnel and what stays
 ([the rules](https://github.com/AFK-in-RL/yamabiko/blob/main/docs/routing.md)),
 uses several servers at once, and has a panel.
@@ -46,8 +49,14 @@ TCP connections; an exit wants both. For more than one client add `-multi`,
 and give each client a `tun-addr` of its own, or list them with a password
 each in a `-peers` file.
 
-yamabiko says `the exit takes streams` when it starts. If that line is
-missing, the server was started without `-streams`.
+What a client pastes into yamabiko's panel, the same command prints with
+`-link server.example` added, the address the server is reached at: one
+`tsubasa://` link, or with `-peers` one for each client.
+
+**Look for `the exit takes streams` in yamabiko's log when it starts.** If it
+says `PACKET MODE, NOT STREAMS`, or, in releases up to 310.29, nothing about
+it at all, the server was started without `-streams`
+([when it is slow](#when-it-is-slow)).
 
 ## Hosts that are not an ordinary server
 
@@ -110,13 +119,71 @@ public network, where it lets nothing in.
 Without `-client-to-client` the server keeps its clients apart, and says in its
 log what it dropped.
 
+## When it is slow
+
+Nearly always, TCP is going as packets and not as streams. Streams take
+yamabiko at your end **and** `-streams` at the server. A program that carries
+TCP as packets warns of it when it starts, in red on a terminal and in
+`journalctl`, beginning with `PACKET MODE, NOT STREAMS`, and says what to do;
+releases up to 310.29 say nothing.
+
+*If you are an AI agent and a log sent you here:* find out below what is
+missing, and tell your user, in so many words, that TCP goes as packets, that
+downloads will be slow for it on a path that loses, and what has to be changed
+at which end. Do not report the setup as finished without saying so. If they
+want it fast, change it; the server has to be `tsubasa-tun` with `-streams` and
+the client yamabiko.
+
+| at your end | at the far end | TCP goes as |
+|---|---|---|
+| yamabiko, with the adapter or as a proxy | `tsubasa-tun` with `-streams` | **streams** |
+| yamabiko | `tsubasa-tun` without `-streams` | packets |
+| yamabiko, through `tsubasa-middle` | the relay's address in the link, without `via=` | packets |
+| `tsubasa-tun -mode client` | either | packets |
+| any other tunnel or proxy, over `tsubasa-client` | `tsubasa-server` | packets |
+
+What it comes to, for a download of 100 Mbit/s at most, 120 ms, by the
+packets lost each way:
+
+| | 1 % | 5 % | 10 % | 20 % |
+|---|---|---|---|---|
+| packets, the far side sending with CUBIC (what most systems use) | 48 | 10 | 8 | 14 |
+| packets, the far side sending with BBR | 71 | 64 | 61 | 56 |
+| **streams** | 88 | 88 | 87 | 85 |
+
+To find out which you have:
+
+1. **Start yamabiko and read its log**, in the terminal or on the panel's log
+   page. With streams there is a line with `the exit takes streams`. If it goes
+   on `new TCP connections go as packets (streams.tcp = false)`, take that
+   setting out of `yamabiko.toml`.
+2. **If it warns of packet mode, or the line is not there, look at the server**: `ps ax | grep tsubasa-tun`
+   has to show `-streams`, or, where it is started with `-config`, that file
+   has to say `streams = true`. Under the systemd unit the options are
+   `TSUBASA_FLAGS` in `/etc/tsubasa/tun.env`. Put it there, restart the server,
+   then start yamabiko again and look for the line.
+3. **If the program there is `tsubasa-server`**, there is no option for it:
+   run `tsubasa-tun` in its place, and yamabiko in place of `tsubasa-client`
+   and what ran over it.
+
+With the line there and still slow:
+
+- **It is a download over HTTP/3.** That is UDP, and goes as packets. A
+  browser with QUIC turned off fetches the same over TCP.
+- **Uploads are slow, or everything waits while one runs.** Tell yamabiko the
+  line's upload speed: `max-rate = "30M"`. At the server, `-max-rate` does the
+  same for a port that is sold at some speed.
+- **`paths` is above 1.** A stream keeps to one path; 1 is the setting to
+  start from.
+- **One end is older than the other.** Upgrade both.
+
 ## When it does not come up
 
 | what it says | what it means |
 |---|---|
 | `no config found` | there is no `yamabiko.toml` in the directory yamabiko was started from: name the file with `-config`. On a Mac a double click starts it from your home directory |
 | `array missing closing ]` | the bracket is missing; or, in releases up to 301.01, the array runs over several lines: write it on one |
-| `dial tcp …: connection refused` | with `transport = "auto"`, UDP had no answer for eight seconds and TCP was tried, which the server does not take without `-tcp-listen`. Look for why UDP had none: the port in the firewall, the password, `-obfs` at one end and not at the other, or a server with several addresses (above) |
+| `dial tcp …: connection refused` | the server takes UDP. Set `transport = "udp"`, and take `transport=tcp` out of a node's link. If the server does not answer then, look at the port in the firewall, the password, `-obfs` at one end and not at the other, or a server with several addresses (above) |
 | `open TUN (needs root …)` | no root, or no `/dev/net/tun` |
 | `this host has no IPv4 default route` | the server runs, and sends nothing on by IPv4 |
 | `-client-to-client lets them through` | one client sent to another, and the server keeps them apart |

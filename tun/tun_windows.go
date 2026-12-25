@@ -70,6 +70,17 @@ type Device struct {
 	mu            sync.Mutex   // serializes packet-ring operations
 }
 
+// Ready says what an adapter needs here and does not have.
+func Ready() error {
+	if wintunPath == "" {
+		return fmt.Errorf("tun: cannot tell where this executable is, so not where wintun.dll should be")
+	}
+	if _, err := os.Stat(wintunPath); err != nil {
+		return fmt.Errorf("tun: wintun.dll is not at %s (download it from https://www.wintun.net; it is loaded from beside the executable and nowhere else)", wintunPath)
+	}
+	return nil
+}
+
 // Open creates a Wintun adapter named name (default "tsubasa0") and starts a
 // session. Requires Administrator and wintun.dll on the search path. The caller
 // configures the address/routes via the netcfg package.
@@ -77,11 +88,8 @@ func Open(name string) (*Device, error) {
 	if name == "" {
 		name = "tsubasa0"
 	}
-	if wintunPath == "" {
-		return nil, fmt.Errorf("tun: cannot tell where this executable is, so not where wintun.dll should be")
-	}
-	if _, err := os.Stat(wintunPath); err != nil {
-		return nil, fmt.Errorf("tun: wintun.dll is not at %s (download it from https://www.wintun.net; it is loaded from beside the executable and nowhere else): %w", wintunPath, err)
+	if err := Ready(); err != nil {
+		return nil, err
 	}
 	if err := wintun.Load(); err != nil {
 		return nil, fmt.Errorf("tun: load %s: %w", wintunPath, err)

@@ -21,10 +21,13 @@ import (
 // gives its process about five before it is killed -- with the routes half gone.
 
 var (
-	iphlpapi                     = windows.NewLazySystemDLL("iphlpapi.dll")
-	procInitializeIpForwardEntry = iphlpapi.NewProc("InitializeIpForwardEntry")
-	procCreateIpForwardEntry2    = iphlpapi.NewProc("CreateIpForwardEntry2")
-	procDeleteIpForwardEntry2    = iphlpapi.NewProc("DeleteIpForwardEntry2")
+	iphlpapi                        = windows.NewLazySystemDLL("iphlpapi.dll")
+	procInitializeIpForwardEntry    = iphlpapi.NewProc("InitializeIpForwardEntry")
+	procCreateIpForwardEntry2       = iphlpapi.NewProc("CreateIpForwardEntry2")
+	procDeleteIpForwardEntry2       = iphlpapi.NewProc("DeleteIpForwardEntry2")
+	procGetBestRoute2               = iphlpapi.NewProc("GetBestRoute2")
+	procConvertInterfaceAliasToLuid = iphlpapi.NewProc("ConvertInterfaceAliasToLuid")
+	procConvertInterfaceLuidToIndex = iphlpapi.NewProc("ConvertInterfaceLuidToIndex")
 )
 
 func sockaddrOf(a netip.Addr) (s windows.RawSockaddrInet) {

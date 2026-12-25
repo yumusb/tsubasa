@@ -82,7 +82,6 @@ var (
 
 const (
 	tryFor  = 40 * time.Second // a trial not judged by then, of time with traffic, is taken for not wanted
-	usedFor = 3 * time.Second  // a flow the peer's traffic came on this long before it last came at all is one the peer uses
 	leftFor = 30 * time.Second // and one it came on within this, one the peer has left and may come back to: not drawn again yet
 )
 
@@ -169,7 +168,7 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 	e.seen = now
 	stats := l.Paths()
 	used := func(st link.PathStat) bool {
-		return st.Active || (st.DataIn >= 0 && st.DataIn < usedFor)
+		return st.Active || st.CarriesIn()
 	}
 	inUse, dead := 0, false
 	back, backOn := 1.0, 0.0 // the least loss on the way back among the flows the server sends on, and the packets it is of
@@ -178,7 +177,7 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 			inUse++
 			dead = dead || st.Dead
 		}
-		if st.DataIn >= 0 && st.DataIn < usedFor && st.InKnown && st.LossIn < back {
+		if st.CarriesIn() && st.InKnown && st.LossIn < back {
 			back, backOn = st.LossIn, st.InOn
 		}
 	}

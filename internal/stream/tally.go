@@ -359,10 +359,7 @@ func (c *Conn) settle(t *tally) {
 	if n == 0 {
 		return
 	}
-	for i, p := range c.unacked[:n] {
-		c.unacked[i] = nil
-		p.release()
-	}
+	clear(c.unacked[:n])
 	c.unacked = c.unacked[n:]
 	c.listed -= sent
 	c.settled += uint64(sent)

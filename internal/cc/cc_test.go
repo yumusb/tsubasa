@@ -470,3 +470,235 @@ func TestLossFromAMarkIsOfWhatWasSentAfterIt(t *testing.T) {
 		t.Errorf("%.0f packets counted since a mark, after Reset", n)
 	}
 }
+
+// A skipped ProbeBW cycle or a probe interrupted by ProbeRTT must not carry a
+// stale qProbe peak into the next real probe cycle, while a real probe that
+// does build a queue above keep still sets queues=true and raises cruise gain.
+func TestProbeQueueIgnoresSkippedAndInterruptedCycles(t *testing.T) {
+	newProbeRate := func(now time.Time) *Rate {
+		b := NewRate(1200)
+		b.minRTT, b.minAt = 100*msec, now
+		b.bw.update(0, 4e6)
+		b.filled, b.pathSampled = true, true
+		b.Gap(2500 * time.Microsecond) // keep = 5ms
+		b.mode, b.cwndGain = bbrProbeBW, 2
+		return b
+	}
+
+	step := func(b *Rate, now time.Time, queue time.Duration) time.Time {
+		now = now.Add(101 * msec)
+		inflight := b.bdpGain(1.25)
+		b.onAck(now, 0, rateSample{rtt: 100 * msec, out: 100*msec + queue, queue: queue}, inflight)
+		return now
+	}
+
+	advanceToProbe := func(t *testing.T, b *Rate, now time.Time) time.Time {
+		t.Helper()
+		for i := 0; i < len(probeBWGains) && b.cycleIdx != 0; i++ {
+			now = step(b, now, 0)
+		}
+		if b.cycleIdx != 0 {
+			t.Fatalf("did not reach cycleIdx 0 within %d steps (at %d)", len(probeBWGains), b.cycleIdx)
+		}
+		return now
+	}
+
+	t.Run("skipped cycle queue does not pollute next real probe", func(t *testing.T) {
+		now := time.Unix(1000, 0)
+		b := newProbeRate(now)
+		b.fruitless = 1
+		b.cycleIdx = 0
+		b.beginCycle(true) // cycle 1: skipped because fruitless=1
+		b.pacingGain = 1
+		b.cycleAt = now
+		if !b.skip {
+			t.Fatal("expected cycle 1 to be skipped")
+		}
+
+		// idx 0 -> 1 with 0 queue, then inject 20ms queue while at idx 1 of the skipped cycle.
+		now = step(b, now, 0)
+		if b.cycleIdx != 1 || !b.skip {
+			t.Fatalf("at skipped drain: cycleIdx=%d skip=%v", b.cycleIdx, b.skip)
+		}
+		now = step(b, now, 20*msec) // sample taken at idx 1, advances to idx 2
+		now = advanceToProbe(t, b, now)
+		if b.skip {
+			t.Fatal("expected cycle 2 to be a real probe")
+		}
+		// Real probe (idx 0) and drain (idx 1) both see zero queue.
+		now = step(b, now, 0) // 0 -> 1
+		now = step(b, now, 0) // 1 -> 2
+		if b.cycleIdx != 2 || b.pacingGain != 1 {
+			t.Fatalf("after real probe: cycleIdx=%d pacingGain=%v", b.cycleIdx, b.pacingGain)
+		}
+		if b.queues {
+			t.Fatal("queues = true after a real probe with 0 queue (polluted by skipped cycle)")
+		}
+		if g := b.gain(); g != 1 {
+			t.Fatalf("cruise gain = %v, want 1", g)
+		}
+	})
+
+	t.Run("ProbeRTT interrupting a probe clears stale qProbe", func(t *testing.T) {
+		now := time.Unix(1000, 0)
+		b := newProbeRate(now)
+		b.cycleIdx = 0
+		b.beginCycle(true) // real probe
+		b.pacingGain = probeBWGains[0]
+		b.cycleAt = now
+
+		// Record a 20ms queue sample during idx 0, then trigger ProbeRTT before idx 2.
+		now = now.Add(minRTTWindow + msec)
+		b.onAck(now, 0, rateSample{rtt: 120 * msec, out: 120 * msec, queue: 20 * msec}, b.bdp())
+		if b.mode != bbrProbeRTT {
+			t.Fatalf("mode = %v, want probe-rtt", b.mode)
+		}
+		// Enter and exit ProbeRTT back into ProbeBW.
+		now = now.Add(msec)
+		b.onAck(now, 1000, rateSample{rtt: 100 * msec, out: 100 * msec}, b.cwnd())
+		now = now.Add(probeRTTTime + msec)
+		b.onAck(now, 2000, rateSample{priorDelivered: 1000, rtt: 100 * msec, out: 100 * msec}, b.cwnd())
+		if b.mode != bbrProbeBW {
+			t.Fatalf("after ProbeRTT: mode = %v, want probe-bw", b.mode)
+		}
+
+		// Advance through the remainder of the partial cycle, then a full real probe with 0 queue.
+		now = advanceToProbe(t, b, now)
+		if b.skip {
+			t.Fatal("expected full cycle after ProbeRTT to probe")
+		}
+		now = step(b, now, 0) // 0 -> 1
+		now = step(b, now, 0) // 1 -> 2
+		if b.queues {
+			t.Fatal("queues = true after a real probe with 0 queue (polluted by ProbeRTT-interrupted probe)")
+		}
+		if g := b.gain(); g != 1 {
+			t.Fatalf("cruise gain = %v, want 1", g)
+		}
+	})
+
+	t.Run("real probe queue sets queues and raises cruise gain", func(t *testing.T) {
+		now := time.Unix(1000, 0)
+		b := newProbeRate(now)
+		b.cycleIdx = 0
+		b.beginCycle(true)
+		b.pacingGain = probeBWGains[0]
+		b.cycleAt = now
+
+		now = step(b, now, 20*msec) // idx 0 sees 20ms (> 5ms keep), advances to idx 1
+		now = step(b, now, 0)       // idx 1 -> 2
+		if !b.queues {
+			t.Fatal("queues = false after a real probe with 20ms queue (> 5ms keep)")
+		}
+		if g := b.gain(); math.Abs(g-1.05) > 1e-9 {
+			t.Fatalf("cruise gain = %v, want 1.05", g)
+		}
+	})
+}
+
+// Careful Resume that jumps but sends no unvalidated data during its round trip
+// (either nothing is sent, or only filler packets) must undo the jump when
+// validation begins instead of staying in crValidating with hold=true forever.
+// A real burst already delivered before the round trip ends is still judged
+// immediately.
+func TestCarefulResumeEmptyValidationRetreatsCleanly(t *testing.T) {
+	setup := func(t *testing.T, loss float64) (*path, uint64) {
+		t.Helper()
+		p := newPath()
+		p.e.Resume(Resume{Bandwidth: 4e6, MinRTT: 100 * msec, Loss: loss})
+		// Establish minRTT = 100 ms with a filler packet.
+		p.e.OnSend(1, 64, p.base, true)
+		p.sentAt[1], p.size[1] = 0, 64
+		p.ack(1, 50*msec, 0, 50*msec)
+		// Offer > initCwnd at t=100ms so Careful Resume jumps (until = 200ms).
+		p.e.Offer(1<<20, p.base.Add(100*msec))
+		v := p.e.View()
+		if v.Resume != "jumped" || !p.e.rate.hold {
+			t.Fatalf("after Offer: Resume=%q hold=%v, want jumped and true", v.Resume, p.e.rate.hold)
+		}
+		return p, 1
+	}
+
+	assertCleanRetreatAndStartupExits := func(t *testing.T, p *path, nextCtr uint64, startAt time.Duration) {
+		t.Helper()
+		v := p.e.View()
+		if v.Resume != "not used: nothing sent" {
+			t.Fatalf("Resume = %q, want %q", v.Resume, "not used: nothing sent")
+		}
+		if p.e.rate.cr.state != crDone || p.e.rate.hold {
+			t.Fatalf("state=%v hold=%v, want crDone and false", p.e.rate.cr.state, p.e.rate.hold)
+		}
+		if v.Bandwidth != 0 {
+			t.Fatalf("Bandwidth = %.0f after empty retreat, want 0", v.Bandwidth)
+		}
+		if v.LossKnown || v.LossFactor != 1 {
+			t.Fatalf("LossKnown=%v LossFactor=%v after empty retreat, want false and 1", v.LossKnown, v.LossFactor)
+		}
+		if p.e.rate.mode != bbrStartup || p.e.rate.pacingGain != bbrHighGain {
+			t.Fatalf("mode=%v pacingGain=%v, want startup and %v", p.e.rate.mode, p.e.rate.pacingGain, bbrHighGain)
+		}
+		// Normal steady flow afterwards must exit Startup (would stay stuck if hold remained true).
+		p.flow(nextCtr+1, 100, 1000, startAt, 10*msec, 50*msec, func(int) time.Duration { return 50 * msec })
+		if !p.e.View().Filled {
+			t.Fatal("Startup did not exit after empty Careful Resume validation")
+		}
+	}
+
+	t.Run("no send during validation", func(t *testing.T) {
+		p, ctr := setup(t, 0.2)
+		p.e.Offer(1<<20, p.base.Add(200*msec))
+		assertCleanRetreatAndStartupExits(t, p, ctr, 200*msec)
+	})
+
+	t.Run("filler only during validation", func(t *testing.T) {
+		p, ctr := setup(t, 0.2)
+		for _, at := range []time.Duration{110 * msec, 120 * msec} {
+			ctr++
+			p.e.OnSend(ctr, 64, p.base.Add(at), true)
+			p.sentAt[ctr], p.size[ctr] = at, 64
+		}
+		p.ack(2, 50*msec, 0, 50*msec)
+		p.ack(3, 50*msec, 0, 50*msec)
+		p.e.Offer(1<<20, p.base.Add(220*msec))
+		assertCleanRetreatAndStartupExits(t, p, ctr, 220*msec)
+	})
+
+	t.Run("small real burst delivered before timeout is judged immediately", func(t *testing.T) {
+		p, ctr := setup(t, 0.05)
+		// Send two non-filler packets at 105ms and 110ms, then ack at 185ms and 190ms (< until=200ms).
+		p.send(ctr+1, 1200, 105*msec)
+		p.send(ctr+2, 1200, 110*msec)
+		p.ack(ctr+1, 40*msec, 0, 40*msec)
+		p.ack(ctr+2, 40*msec, 0, 40*msec)
+		if p.e.rate.cr.state != crUnvalidated {
+			t.Fatalf("before timeout: state = %v, want crUnvalidated", p.e.rate.cr.state)
+		}
+		p.e.Offer(1<<20, p.base.Add(200*msec))
+		v := p.e.View()
+		if v.Resume != "validated" || p.e.rate.cr.state != crDone || p.e.rate.hold {
+			t.Fatalf("after timeout with delivered burst: Resume=%q state=%v hold=%v, want validated/crDone/false",
+				v.Resume, p.e.rate.cr.state, p.e.rate.hold)
+		}
+		if p.e.rate.ceiling != 4e6 {
+			t.Fatalf("ceiling = %.0f, want 4000000", p.e.rate.ceiling)
+		}
+	})
+
+	t.Run("non-empty retreat keeps baseline loss prior", func(t *testing.T) {
+		p, ctr := setup(t, 0.2)
+		// Send two packets during validation; lose the first, deliver only the second (50% loss -> retreat).
+		p.send(ctr+1, 1200, 105*msec)
+		p.send(ctr+2, 1200, 110*msec)
+		p.ack(ctr+2, 40*msec, 0, 40*msec)
+		p.e.Offer(1<<20, p.base.Add(200*msec))
+		v := p.e.View()
+		if v.Resume != "retreated" || p.e.rate.cr.state != crDone || p.e.rate.hold {
+			t.Fatalf("after lossy burst: Resume=%q state=%v hold=%v, want retreated/crDone/false",
+				v.Resume, p.e.rate.cr.state, p.e.rate.hold)
+		}
+		if !v.LossKnown || math.Abs(v.LossBelow-0.2) > 1e-9 || math.Abs(v.LossFactor-1.25) > 1e-9 {
+			t.Fatalf("after non-empty retreat: LossKnown=%v LossBelow=%v LossFactor=%v, want true/0.2/1.25",
+				v.LossKnown, v.LossBelow, v.LossFactor)
+		}
+	})
+}

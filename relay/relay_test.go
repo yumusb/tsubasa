@@ -1225,81 +1225,43 @@ func TestPacketClientOwnsConfiguredObfuscator(t *testing.T) {
 	}
 }
 
-// TestSweepConfigsPicksBest checks the autotuner's selection core: it applies
-// every config and keeps the highest-scoring one, and applies nothing once the
-// context is cancelled.
-func TestSweepConfigsPicksBest(t *testing.T) {
-	configs := []tuneCfg{{obfsMode: obfs.ModePlain}, {obfsMode: obfs.ModeTLS}, {obfsMode: obfs.ModePlain}}
-	scores := []int{70, 92, 60}
-	var applied []int
-	var cur int
-	apply := func(c tuneCfg) { cur = len(applied); applied = append(applied, cur) }
-	score := func() int { return scores[cur] }
-
-	best, s := sweepConfigs(context.Background(), configs, apply, score)
-	if best.obfsMode != obfs.ModeTLS || s != 92 {
-		t.Fatalf("chose %v score=%d, want the second, tls, at 92", best.obfsMode, s)
-	}
-	if len(applied) != 3 {
-		t.Fatalf("applied %d configs, want 3", len(applied))
-	}
-
-	cctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	applied = nil
-	if _, _ = sweepConfigs(cctx, configs, apply, score); len(applied) != 0 {
-		t.Fatalf("cancelled sweep applied %d configs, want 0", len(applied))
+// The tuner keeps the prefix that is set unless the path clearly loses less of
+// what begins as the other: what chance shows, or packets too few to say, is
+// no reason to change.
+func TestTheTunerKeepsWhatClearlyLosesLess(t *testing.T) {
+	for _, c := range []struct {
+		what  string
+		tried []fate
+		want  int
+	}{
+		{"the other loses less", []fate{{2000, 300}, {2000, 40}}, 1},
+		{"the one that is set loses less", []fate{{2000, 40}, {2000, 300}}, 0},
+		{"alike", []fate{{2000, 101}, {2000, 100}}, 0},
+		{"less, on a few packets", []fate{{30, 3}, {30, 1}}, 0},
+		{"nothing sent", []fate{{}, {}}, 0},
+		{"nothing known of the one that is set", []fate{{}, {2000, 0}}, 0},
+	} {
+		if got := bestMode(c.tried); got != c.want {
+			t.Errorf("%s: chose %d of %v", c.what, got, c.tried)
+		}
 	}
 }
 
-// TestTuneSpaceAndApplyObfsMode checks the Tier-1 adaptive obfuscation wiring:
-// the autotuner's config space carries both obfs shaping modes when (and only
-// when) obfuscation is enabled, and applyTune flips the client's owned
-// obfuscator live. Because the obfuscator is shared across re-handshakes and
-// has constant overhead, switching needs no re-negotiation and the choice
-// persists through a reconnect.
-func TestTuneSpaceAndApplyObfsMode(t *testing.T) {
+// It has two prefixes to try where there is obfuscation, the one that is set
+// first, and nothing without.
+func TestWhatTheTunerTries(t *testing.T) {
 	psk := crypto.DerivePSK("obfs autotune dimension test pre-shared key, long")
-
-	// Obfs off: the mode dimension must not expand the space, and applyTune is a
-	// no-op (no owned obfuscator to flip).
-	off := &Client{cfg: Config{PSK: psk}}
-	space := off.tuneSpace()
-	if len(space) != 1 {
-		t.Fatalf("obfs off, no cc/fec: tune space has %d configs, want 1", len(space))
+	if modes := (&Client{cfg: Config{PSK: psk}}).tuneModes(); modes != nil {
+		t.Fatalf("no obfuscation, and %v to try", modes)
 	}
-	if space[0].obfsMode != obfs.ModePlain {
-		t.Fatalf("obfs off: unexpected mode %v", space[0].obfsMode)
-	}
-	off.applyTune(space[0]) // must not panic with a nil obfuscator
-
-	// Obfs on: both modes must appear in the swept space.
-	cfg := Config{PSK: psk, Obfs: true}
-	on := &Client{cfg: cfg, obf: cfg.newObf()}
-	if on.obf == nil {
-		t.Fatal("obfs on: client obfuscator was not created")
-	}
-	var sawPlain, sawTLS bool
-	for _, c := range on.tuneSpace() {
-		switch c.obfsMode {
-		case obfs.ModePlain:
-			sawPlain = true
-		case obfs.ModeTLS:
-			sawTLS = true
+	for prefix, want := range map[string][]obfs.Mode{
+		"none": {obfs.ModePlain, obfs.ModeTLS}, "tls": {obfs.ModeTLS, obfs.ModePlain},
+	} {
+		cfg := Config{PSK: psk, Obfs: true, ObfsPrefix: prefix}
+		c := &Client{cfg: cfg, obf: cfg.newObf()}
+		if got := c.tuneModes(); !slices.Equal(got, want) {
+			t.Errorf("set to %s: %v, want %v", prefix, got, want)
 		}
-	}
-	if !sawPlain || !sawTLS {
-		t.Fatalf("obfs on: tune space missing a mode (plain=%v tls=%v)", sawPlain, sawTLS)
-	}
-
-	// applyTune flips the owned obfuscator live (and back).
-	on.applyTune(tuneCfg{obfsMode: obfs.ModeTLS})
-	if on.obf.Mode() != obfs.ModeTLS {
-		t.Fatalf("applyTune(tls): obfuscator mode = %v, want tls", on.obf.Mode())
-	}
-	on.applyTune(tuneCfg{obfsMode: obfs.ModePlain})
-	if on.obf.Mode() != obfs.ModePlain {
-		t.Fatalf("applyTune(plain): obfuscator mode = %v, want plain", on.obf.Mode())
 	}
 }
 

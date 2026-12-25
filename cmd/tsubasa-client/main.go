@@ -40,7 +40,7 @@ func main() {
 	harq := flag.Bool("harq", true, "FEC HARQ: ask the peer for fresh repairs for generations still undecodable, and answer its requests (with -fec; takes effect only when both ends run it; -harq=false turns it off)")
 	report := flag.Duration("report", 0, "emit a path scorecard every interval (e.g. 1h; 0 disables)")
 	ccOn := flag.Bool("cc", false, "EXPERIMENTAL: pace datagrams at the path's measured rate (see docs/how-it-works.md; set on both ends)")
-	autotune := flag.Duration("autotune", 0, "try both prefixes of the obfuscation on the path, keep the one the scorecard has higher, and again this often (e.g. 30m; 0=off; needs -obfs)")
+	autotune := flag.Duration("autotune", 0, "try both prefixes of the obfuscation on the path, keep the one that loses less, and again this often (e.g. 30m; 0=off; needs -obfs)")
 	mtu := flag.Int("mtu", 1452, "max UDP payload to put on the wire (avoid IP fragmentation)")
 	policy := flag.String("policy", "auto", "reshaping policy: auto|padup|split")
 	obfsOn := flag.Bool("obfs", false, "wrap the wire in PSK-keyed obfuscation (hide the header fingerprint; set on both ends)")
@@ -154,6 +154,7 @@ func main() {
 
 	log.Printf("tsubasa-client: %s -> %v | window %s (wire [%d,%d]) | calibrate=%v | fec=%v | mtu %d | policy %s",
 		conn.LocalAddr(), servers, *window, win.Lo, win.Hi, *calibrate, *fecOn, *mtu, pol)
+	relay.WarnPackets("tsubasa-client", "tsubasa-client and tsubasa-server have none", "use yamabiko here, and tsubasa-tun with -streams at the server")
 	client := relay.NewMultiClient(conn, servers, cfg, *keepalive)
 	if err := client.Start(ctx); err != nil {
 		log.Fatalf("tsubasa-client: %v", err)

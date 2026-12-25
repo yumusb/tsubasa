@@ -77,6 +77,10 @@ func NewBlock(src [][]byte) *Block {
 	return b
 }
 
+// Copied says the block has the sources' bytes in memory of its own: they may
+// change.
+func (b *Block) Copied() bool { return b.syms != nil }
+
 // K is the number of sources.
 func (b *Block) K() int { return b.k }
 
@@ -96,10 +100,16 @@ func (b *Block) Repair(r int) (seed uint32, coded []byte) {
 // into together (Together).
 func (b *Block) Repairs(r0, n int) []Repair {
 	reps := make([]Repair, n)
-	dsts, cs := make([][]byte, n), make([][]byte, n)
+	rows := make([][]byte, 2*n)
+	dsts, cs := rows[:n:n], rows[n:]
+	stride := wide(b.e)
+	buf := wideBuf(n * stride)
+	coeffs := scratch(n * b.k)
+	defer coeffs.release()
 	for i := range reps {
 		seed := repairSeed(0, r0+i)
-		dsts[i], cs[i] = wideBuf(b.e), genCoeffsMixed(seed, b.k)
+		dsts[i], cs[i] = buf[i*stride:][:b.e:stride], coeffs.b[i*b.k:][:b.k]
+		fillCoeffsMixed(cs[i], seed)
 		reps[i] = Repair{Seed: seed, Coded: dsts[i]}
 	}
 	if b.syms != nil {

@@ -12,6 +12,93 @@ What two ends of a tunnel settle in the handshake is still the **wire
 protocol version** and what each can do; `-version` on any command prints
 the release and that version both.
 
+## 310.34 — 2026-12-23
+
+A stream takes half the processor time it did, or less, and goes up to twice
+as fast where the processor was the limit. Nothing on the wire is different:
+either end works with any 310 at the other.
+
+One connection, 20 ms, both ends on one machine, in Mbit/s, 310.30 and 310.34:
+
+| | Xeon 8457C, one core | EPYC, third generation, 8 vCPU | Ryzen 9 9950X, 2 vCPU |
+|---|---|---|---|
+| download | 1200 → 2600 | 1440 → 2790 | 695 → 1645 |
+| 5 % lost | 765 → 1260 | 865 → 1170 | 465 → 675 |
+| upload | 710 → 1205 | 590 → 835 | 335 → 510 |
+
+### Added
+
+- **`-link HOST` on a server prints the link its clients paste into yamabiko**,
+  or one for each client of `-peers`, and ends.
+- **The Windows archive has `wintun.dll`**, which `tsubasa-tun` needs.
+
+### Changed
+
+- **Encryption goes by the wide AES instructions** where the processor has them
+  (Intel from Ice Lake, AMD from Zen 3), 512 bits at a time with AVX-512: a
+  packet takes a third to a half of the time. On a Ryzen 9 9950X3D one of 1300
+  bytes is sealed in 70 ns, from 211, and on a Xeon 8457C in 139, from 365.
+  The AES-256-GCM is this project's own; `THREAT-MODEL.md` says what that
+  means, and `-tags purego` builds without it.
+- **Error correction makes up to four repairs at once** with AVX-512, GFNI or
+  AVX2. With AVX-512 on the same Ryzen the packet layer's 3 repairs of 16
+  packets take 0.66 µs, from 1.18, and 12 of 32 take 2.5, from 7.5; the
+  streams', which had this, take a seventh to a ninth less.
+- **Without AVX2 error correction is seven to nine times as fast** (Celeron and
+  Pentium in small routers and NAS boxes). Both ends on one core of a Xeon of
+  2016, AVX2 set aside, a download losing 8 % went from 34 to 75 Mbit/s.
+- **Where you can choose, take a server with AVX-512, GFNI and VAES all the
+  same**: the README has what six processors need for a gigabyte. One and the
+  same processor is 25 to 43 % faster at a download with them.
+- **A packet's memory is used again**, copied less, and fetched before it is
+  needed; on Linux a client reads the packets that came together in one system
+  call, not one each.
+- **A server that waits for its clients holds 14 MB of memory**, not 79.
+- **Fake-TCP's checksums take a fifth of the time.**
+- **The scorecard's score is of the line, by the rulers paths are chosen with**:
+  from 100 a point goes for every 1 % lost and every 15 ms of round trip.
+- **`-autotune` goes by what is lost on the way out**, the only way its prefix
+  goes, and changes only for a clear difference.
+- **A server with `-peers` starts in half the memory, and reads the file again
+  at once.** With 64 clients that had held everybody up for seven seconds.
+  (With PatchouliTC, pull request 25.)
+
+### Fixed
+
+- **A stream connection does not drop what reaches it while it is busy.** A
+  fast download could fall to a quarter of its rate and stay there.
+- **A chain of relays says in the log what it drops.**
+- **The programs in the archives are marked executable.**
+
+## 310.30 — 2026-12-22
+
+This is 310.29 with a warning and the pages that go with it, and nothing else.
+Nothing on the wire is different, and either end works with a 310.29 at the
+other.
+
+- **A program that carries TCP as packets warns of it when it starts**, in
+  three lines, red on a terminal and in `journalctl`, whatever `-v` is, and
+  says what to do: a `tsubasa-tun` server without `-streams`, `tsubasa-tun` as
+  a client, `tsubasa-client`, `tsubasa-server` and `tsubasa-middle`. Without
+  streams everything works but the speed, and nothing showed it. One of the
+  lines is for an AI agent that sets a server up: it is to read what this
+  means and tell its user.
+- **[docs/setups.md](docs/setups.md#when-it-is-slow) has "When it is slow"**:
+  which program at which end gives streams, how to find out which one runs,
+  and what else it may be. The quick start of the README begins with yamabiko
+  and the server for it, and says of the other ways that they have no streams.
+
+- **The GFNI kernel for processors without AVX-512 (Intel from the 12th
+  generation Core) and the NEON kernels do the bytes past the last whole block
+  themselves**, as AVX2's does since 310.29, and GFNI's does 64 a turn: one
+  packet of 1302 bytes added to a repair takes 11.4 ns with GFNI, from 17.7
+  (one core of the same processor, AVX-512 set aside). NEON's was checked
+  under emulation and not timed.
+- **Random bytes for `-obfs` are drawn for sixty packets at once**, not for
+  each: 60 ns of a packet's time on any processor.
+- **Fake TCP's checksums are added eight bytes at a time**, not two: 37 ns for
+  1300 bytes, from 196.
+
 ## 310.29 — 2026-12-22
 
 Both ends have to be upgraded together. A build numbered 310 or later and an
@@ -103,8 +190,10 @@ describes. This is the first release of the generation: builds 310.01 to
   - The account reads the queue on the way out and the rate the far end
     took the bytes at by the far end's clock, so traffic coming the other
     way, which lengthens the round trip on the way back, slows nothing. An
-    upload made while a download comes the other way went at half the
-    path's rate.
+    upload and a download at once over an emulated path of 60 ms and 100
+    Mbit/s each way carry 178 Mbit/s between them, where 1.0.0-rc.3 carried
+    167 and 300.04 165. (In builds of this generation before the change the
+    upload went at half the path's rate: 49.7, below.)
   - What the rate control needs to know is whether the sender sends all
     the path takes. Streams say what waits behind them; application
     datagrams cannot, and the rate holding one back, or a queue on the way

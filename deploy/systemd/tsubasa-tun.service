@@ -20,9 +20,10 @@ KillSignal=SIGTERM
 TimeoutStopSec=20s
 LimitNOFILE=1048576
 
-# --- capabilities: TUN ioctls + ip/iptables/route management ---
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+# --- capabilities: TUN ioctls + ip/iptables/route management, and a port below
+# 1024 to listen on (443, for the QUIC look) ---
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 DeviceAllow=/dev/net/tun rw
 NoNewPrivileges=yes
 # NOTE: -gateway writes /proc/sys/net/ipv4/ip_forward, so ProtectKernelTunables

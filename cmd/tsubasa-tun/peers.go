@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/tsubasa/crypto"
@@ -35,15 +36,41 @@ func loadPeers(path string) ([]relay.Peer, error) {
 	if err != nil {
 		return nil, err
 	}
-	peers, err := peersFromDoc(d, crypto.DerivePSK)
+	derived.Lock()
+	defer derived.Unlock()
+	keys := map[string][]byte{}
+	var fresh []string
+	peers, err := peersFromDoc(d, func(pw string) []byte {
+		if _, seen := keys[pw]; !seen {
+			if keys[pw] = derived.keys[pw]; keys[pw] == nil {
+				fresh = append(fresh, pw)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
 	if len(peers) > relay.MaxClients {
 		return nil, fmt.Errorf("peers: %d clients, at most %d", len(peers), relay.MaxClients)
 	}
-	return peers, nil
+	for i, k := range derivePSKs(fresh...) {
+		keys[fresh[i]] = k
+	}
+	derived.keys = keys
+	return peersFromDoc(d, func(pw string) []byte { return keys[pw] })
 }
+
+// derived is the key of each password in the file as it was last read: read
+// again, the file costs a derivation for each that is new. Sixty-four of them
+// kept two processors busy for seconds, and everyone the server serves waited
+// behind that.
+var derived struct {
+	sync.Mutex
+	keys map[string][]byte
+}
+
+var derivePSKs = crypto.DerivePSKs // tests count what it is asked for
 
 // peersFromDoc is the file's clients, each under the key derive gives its password.
 func peersFromDoc(d *conf.Doc, derive func(string) []byte) ([]relay.Peer, error) {

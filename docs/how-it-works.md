@@ -153,9 +153,9 @@ generation-based random linear code over GF(256):
 
 The arithmetic, a symbol times a coefficient added to another, goes by the
 processor's vector instructions where it has them (AVX-512 or AVX2 with
-GFNI, AVX2, NEON; a table elsewhere and in builds tagged `purego`); every
-kernel gives the same bytes, and `-version` names the one in use. With
-AVX-512 the sources are read where they lie, once for up to four symbols. What
+GFNI, AVX2, SSSE3, NEON; a table elsewhere and in builds tagged `purego`);
+every kernel gives the same bytes, and `-version` names the one in use. From
+AVX2 up the sources are read where they lie, once for up to four symbols. What
 is lost is rebuilt by solving for it alone, the packets that arrived taken out
 of the repairs first.
 
@@ -362,33 +362,53 @@ losing 20 % each way, 2 of 19 200 datagrams were lost one way and 1 of
 *Option: `-report <interval>` on the client.*
 
 The scorecard reads what the session decides by: each path's account (below)
-and what each way lost, once a second. With `-report 1h` the client prints one
-each interval:
+and what each way lost, once a second. The client prints one each interval;
+this is of a minute on a line of 230 ms:
 
 ```
-═══ tsubasa scorecard · ran 1h0m0s ═══
-  path 0*    own 60ms · this end's queue 0s · varies ±8ms · way out at least 0.3 Mbit/s (never full)
-             came 19.2 Mbit/s at most in a second (18.3 on average) · went 0.3 (0.2)
-             lost before repair: 5.11% of what was sent, 0.92% of what came
-  datagrams  none received: streams resend what they lose
-  available  all of 1h0m0s
+═══ tsubasa scorecard · ran 1m6s ═══
+  path 0*    own 232ms · this end's queue 0s · varies ±1ms · way out at least 0.6 Mbit/s (never full)
+             came 0.7 Mbit/s at most in a second (0.5 on average) · went 0.5 (0.3)
+             lost before repair: 1.29% of what was sent, 15.22% of what came
+  datagrams  2971 received · 506 rebuilt by repair · 0.00% lost after it (17.03% before)
+  available  all of 1m6s
   window     none detected
-  SCORE      83 / 100  (B — good)
+  SCORE      67 / 100
 ```
 
 Each end's account measures its own sending, so a path's line says what this
 end's way out carries -- with the path full, or only "at least" what it was
 seen to carry when the sender held back -- and, beside it, what came and went
 on the path. Each way's loss is its own: what this end sent, by the peer's
-reports, and what came, by this end's count. Repair is counted against the
-datagrams that came; streams resend what they lose. "Available" is the time
-something got through: the time the session's every way was asked and did
-not answer counts as all of it lost.
+reports, and what came, by this end's count. What repair left lost is counted
+against the datagrams the peer sent, which it numbers; streams resend what
+they lose. "Available" is the seconds in which something got through: not
+those in which the session's every way was asked and did not answer.
 
-The score is a transparent heuristic weighted toward what the application
-still loses after repair, that time included, and the round trip's excess
-over the path's own while traffic moves -- it scores *experience*, not raw
-throughput.
+The score is of the line, out of a hundred, by the rulers the session chooses
+its paths with. A point goes for every 15 ms an answer takes, counted as a
+sender counts it, the round trip and four times its variation (RFC 6298); and
+a point for every hundredth of what is sent there and back that the line
+loses, before repair. Those are the least differences a session goes from one
+path to another for. A second in which nothing got through is worth nothing.
+
+| the line | its score |
+|---|---|
+| 30 ms | 98 |
+| 50 ms | 97 |
+| 50 ms, but of an evening 120, 20 more or less, and 15 % lost | 72 |
+| 150 ms | 90 |
+| 180 ms, 8 % lost | 80 |
+| 230 ms | 85 |
+| 230 ms, 24 % lost | 61 |
+
+How long the way is counts, and lightly, whether the server is far or the way
+to it a roundabout one: a tunnel sees the time and not the reason. What the
+line carries at most is not in the score: it is known only while the line is
+full, and is shown beside it.
+
+The client keeps the score of the last two minutes whether or not it prints
+cards, and yamabiko's panel shows it on each server's timetable.
 
 ### One account of each path
 
@@ -598,17 +618,17 @@ does (above).
 
 Which of the obfuscation's two prefixes a path treats better is hard to guess
 ahead of time, and costs nothing to try: both are the same length and the peer
-reads either. `-autotune <interval>` has the client try each for a short
-window, score it with the same scorecard `-report` prints (what is still lost
-after repair, and jitter), and keep the better.
+reads either. `-autotune <interval>` has the client send with each for a few
+seconds, count what of it arrived, and keep the one it is set to unless the
+other clearly loses less, by the rule a session chooses among its paths by.
 
-It then holds the choice until the interval elapses — or until the live score
-drops materially below the chosen baseline, which triggers an early re-tune.
+It then holds the choice until the interval elapses — or until what it sends
+is lost clearly more than when it chose, which it looks at every half minute.
 
 Nothing else is tried this way. The repairs asked of the peer follow the loss
 that is counted, all the time. (The tuner once tried a floor of three repairs
-to a generation beside the usual one; the scorecard has no rate in it, and
-with that floor a download was a few per cent slower and no response quicker.)
+to a generation beside the usual one: with it a download was a few per cent
+slower and no response quicker.)
 
 ## Obfuscation
 
@@ -632,8 +652,8 @@ regardless of mode, and the receiver decodes *mode-agnostically* — it always
 strips the same header whether the prefix was random or TLS-shaped. So the sender
 can switch shaping at runtime with no re-negotiation, no auto-detection, and no
 change to the window-dodging size budget. Under `-autotune` the client treats the
-prefix as a tuning dimension and lets the path decide: a path that throttles one
-shaping scores it lower, and the tuner switches to the other.
+prefix as a tuning dimension and lets the path decide: where one shaping loses
+more, the tuner switches to the other.
 
 Because decode is mode-agnostic, **only `-obfs` (on/off) and the password need to
 match across ends** — each end's `-obfs-prefix` just shapes its own egress.
@@ -667,7 +687,9 @@ and those carry tsubasa's handshake: the post-quantum key share holds the
 client's X25519 and ML-KEM-768 keys, and the placeholder a browser sends for
 Encrypted Client Hello holds the part sealed under the password. The server
 answers with a ServerHello carrying its keys and one more packet carrying its
-sealed part.
+sealed part, among packets of the number, the kinds and the sizes that the site
+given to it (`-look-site`) was seen to answer with, and the client ends the
+handshake as a browser does.
 
 Because the ML-KEM key crosses in the first flight, the session has its
 post-quantum keys **after one round trip**. Without the look they take a
@@ -715,7 +737,7 @@ What the look does not do is listed under [Limitations](#limitations).
 
 ## The VPN
 
-*Program: `tsubasa-tun`, with `-mode`, `-tun-addr`, `-gateway`, `-routes`, `-multi`, `-peers`, `-client-to-client`, `-tcp-listen`.*
+*Program: `tsubasa-tun`, with `-mode`, `-tun-addr`, `-gateway`, `-routes`, `-multi`, `-peers`, `-client-to-client`.*
 
 The relays above carry UDP between two ports. `tsubasa-tun` instead attaches a
 TUN device at each end and carries **whole IP packets** — TCP, UDP, ICMP — over
@@ -798,6 +820,7 @@ the clients:
   unanswered as a wrong password's do. The answer names the clients added,
   changed and removed, the sessions closed, and the counts of those removed.
   A file that does not parse changes nothing, and the answer says where.
+  Only a password the file did not have before costs a derivation (below).
 - `GET /v1/users`: each client's sessions and connections open now, and the
   bytes of the tunnel its sessions received from it and sent to it since it
   was added -- what crossed the network, but for a few bytes of wrapping a
@@ -835,10 +858,6 @@ IPv6 then ends at it.
 
 All the transport features compose: the VPN still dodges the window, calibrates,
 recovers loss with FEC, paces with `-cc`, and (with `-obfs`) obfuscates.
-
-`-tcp-listen :443` on the server (with
-`-tcp-cert`/`-tcp-key` for TLS) additionally accepts the TCP stream transport on
-the same TUN, which is the fallback for a path that blocks UDP outright.
 
 ## Streams
 
@@ -1075,15 +1094,19 @@ them with times to live from 34 to 225. Taken as they came, one ended the
 flow at the end that got it, and the client went on sending into it,
 hearing nothing, until it gave the path up and made a new flow.
 
-`yamabiko` additionally has `transport = "tcp"` and `"auto"` for the real
-TCP/TLS stream fallback; use `faketcp-auto` when you mean UDP first, then
-fake-TCP.
+In `yamabiko` the client's `-transport auto` is `transport = "faketcp-auto"`.
 
 ## Encryption
 
 Built **only from audited primitives** — X25519 (`crypto/ecdh`), HKDF-SHA256
 (`crypto/hkdf`) and AES-256-GCM (`crypto/cipher`) from the Go standard library,
-and Argon2id from `golang.org/x/crypto`. No cipher, MAC or KDF is reimplemented.
+and Argon2id from `golang.org/x/crypto`. One is implemented here as well:
+on processors with wide AES and carry-less multiply instructions (VAES and
+VPCLMULQDQ, in 512-bit registers with AVX-512 and in 256-bit ones without),
+which the standard library does not use, a session's packets are sealed and
+opened by `internal/vaes`; the handshake stays with the standard library. It takes no branch and looks nothing up by a secret, and
+its tests hold it to the standard library's output at every length. A build
+tagged `purego` has none of it.
 The shape is deliberately WireGuard-like: an ephemeral X25519 exchange gives
 forward secrecy, a pre-shared key (from your password) is mixed into the KDF
 for authentication and to resist a weak ephemeral RNG, and the data plane uses
@@ -1094,8 +1117,8 @@ replay window.
 recommended parameters: three passes over 64 MiB, four lanes). The key
 authenticates the handshake, so anyone who records one handshake can test
 password guesses offline; the derivation is what each guess costs: 20 ms and
-64 MiB on a desktop core, 195 ms on a one-core VPS, paid once at start. A
-long random password is still the right choice.
+64 MiB on a desktop core, 195 ms on a one-core VPS, paid once for each
+password. A long random password is still the right choice.
 
 **The handshake carries a protocol version.** Each end says which versions it
 speaks and the two settle on the highest in common, along with the optional
@@ -1204,7 +1227,7 @@ none|tls` (the obfuscation prefix), `-look quic` (the QUIC look in its place,
 both ends; `-look-name` on a client, `-look-site` on a server), `-v` (verbose). Client/middle: `-calibrate`
 (default on), `-pmtu` (path-MTU discovery, default on). Client: `-server a,b,...`
 (multi-route), `-report <dur>` (scorecard), `-autotune <dur>`
-(tries the obfuscation's prefixes and keeps the better; needs `-obfs`), `-keepalive`, `-paths N`
+(tries the obfuscation's prefixes and keeps the one that loses less; needs `-obfs`), `-keepalive`, `-paths N`
 (several flows of one session), `-hop <dur>` (a new session from fresh ports
 every so often). Client and server: `-transport udp|faketcp|auto`; a server
 may listen on a range of ports (`-listen :15300-15307`). Middle: `-next a,b,...`,
@@ -1212,7 +1235,7 @@ may listen on a range of ports (`-listen :15300-15307`). Middle: `-next a,b,...`
 `-paths`, `-keepalive`, `-hop` toward `-next`. Server/middle: `-idle`, `-workers N` (Linux multi-core
 receive via SO_REUSEPORT). `tsubasa-tun` (VPN mode): `-mode
 client|server`, `-tun`/`-tun-addr`, `-gateway`, `-multi`, `-peers FILE` (server),
-`-routes` (client); `-streams`, `-tail-repair`, `-max-rate`, `-conn-window` and `-tcp-listen`
+`-routes` (client); `-streams`, `-tail-repair`, `-max-rate` and `-conn-window`
 on a server; `-via` on a client and `-carry-listen` on a server for a
 session carried by a chain of relays.
 
@@ -1265,7 +1288,6 @@ UDP. Internally:
 | `internal/reorder`| resequences the received inner stream so a reordering path doesn't trip the inner TCP |
 | `internal/faketcp`| the raw fake-TCP wire: fake handshake, BPF filter, scoped RST suppression; WinDivert on Windows |
 | `internal/sitestack`| the userspace TCP stack that answers a fake-TCP server's strangers and carries them to the look's site |
-| `streamconn`| length-framed TCP/TLS stream transport (the UDP-blocked fallback) |
 | `tun`   | the TUN device for full-IP VPN mode (Linux `/dev/net/tun`, Windows Wintun, FreeBSD `tun`, macOS `utun`) |
 | `relay` | the Server / Client / Middle relays, control plane, paths and flows, sessions carried by a chain, multi-route failover, and `-autotune` |
 | `conf`    | the TOML config: parse, validate, reject unknown keys, write back |
@@ -1286,9 +1308,9 @@ UDP. Internally:
   difference. Treat `-obfs` as a step up from a stateless length filter, not as
   a protocol imitation.
 - **The QUIC look imitates the opening of a connection and the form of its
-  packets, not a browser's behaviour.** After the first flight a browser sends
-  Handshake packets of its own and a site sends its certificate in several;
-  under the look the client sends none and the server one. The sizes and
+  packets, not a browser's behaviour.** The handshake is followed to its end,
+  both ways, where the server is given a site (`-look-site`); without one its
+  answer is shorter than a site's. The sizes and
   timing of what follows are the tunnel's, not a page load's. The flight is a
   capture of one browser version and ages with it. It needs a path that
   carries datagrams of 1250 bytes: one whose size-dependent drops cover that
@@ -1302,8 +1324,7 @@ UDP. Internally:
   each client's, and streams stop at the first relay (yamabiko through one
   keeps TCP in packets). A client that names the chain (`-via` on
   `tsubasa-tun`, `via=` in a node's link in yamabiko) keeps a session with
-  its server that the chain only carries, and none of that holds for it. A
-  relay has no TLS-over-TCP transport either way.
+  its server that the chain only carries, and none of that holds for it.
 - **One contiguous window.** The sizing engine and the calibrator model a single
   `[lo,hi]` window. Multiple disjoint windows or a dynamic/stateful filter are out
   of scope (and against a stateful filter your legitimate traffic should pass

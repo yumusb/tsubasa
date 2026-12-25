@@ -94,6 +94,11 @@ func winInterfaceMetrics(family uint16) map[uint32]uint32 {
 // InterfaceOutside is the index of the interface that address (an IP, or
 // IP:port) leaves this host by when the routes of the adapter tunName are left
 // out of the table, or 0 when that cannot be told. See wayOutside.
+//
+// The system is asked for its best route by each interface. The table itself,
+// and Go's list of the interfaces, take tens of milliseconds with a country's
+// networks in it, and this is asked at every socket opened and once a second
+// for each session.
 func InterfaceOutside(tunName, address string) int {
 	host := address
 	if h, _, err := net.SplitHostPort(address); err == nil {
@@ -108,32 +113,36 @@ func InterfaceOutside(tunName, address string) int {
 	if dst.Is6() {
 		family = windows.AF_INET6
 	}
-	table, err := winForwardRows(family)
-	if err != nil {
-		return 0
-	}
-	var skip uint32
-	if ifc, err := net.InterfaceByName(tunName); err == nil {
-		skip = uint32(ifc.Index)
-	}
-	_, up := winInterfaceStates()
-	metric := winInterfaceMetrics(family)
-	rows := make([]routeRow, 0, len(table))
-	for i := range table {
-		r := &table[i]
-		a, ok := addrOf(&r.DestinationPrefix.Prefix)
-		if !ok {
-			continue
+	skip, to := winInterfaceIndex(tunName), sockaddrOf(dst)
+	var rows []routeRow
+	for ifc, metric := range winInterfaceMetrics(family) {
+		var row windows.MibIpForwardRow2
+		var from windows.RawSockaddrInet
+		if code, _, _ := procGetBestRoute2.Call(0, uintptr(ifc), 0, uintptr(unsafe.Pointer(&to)), 0,
+			uintptr(unsafe.Pointer(&row)), uintptr(unsafe.Pointer(&from))); code != 0 {
+			continue // no route by it, or it is not connected
 		}
-		p, err := a.Prefix(int(r.DestinationPrefix.PrefixLength))
-		if err != nil {
-			continue
+		if a, ok := addrOf(&row.DestinationPrefix.Prefix); ok {
+			rows = append(rows, routeRow{netip.PrefixFrom(a, int(row.DestinationPrefix.PrefixLength)), ifc, uint64(row.Metric) + uint64(metric), true})
 		}
-		rows = append(rows, routeRow{p, r.InterfaceIndex, uint64(r.Metric) + uint64(metric[r.InterfaceIndex]), up[r.InterfaceIndex]})
 	}
 	idx, ok := wayOutside(rows, dst, skip)
 	if !ok {
 		return 0
 	}
 	return int(idx)
+}
+
+// winInterfaceIndex is the index of the interface name, 0 if there is none.
+func winInterfaceIndex(name string) (index uint32) {
+	alias, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return 0
+	}
+	var luid uint64
+	if code, _, _ := procConvertInterfaceAliasToLuid.Call(uintptr(unsafe.Pointer(alias)), uintptr(unsafe.Pointer(&luid))); code != 0 {
+		return 0
+	}
+	_, _, _ = procConvertInterfaceLuidToIndex.Call(uintptr(unsafe.Pointer(&luid)), uintptr(unsafe.Pointer(&index)))
+	return index
 }

@@ -25,6 +25,7 @@ package frame
 import (
 	"encoding/binary"
 	"errors"
+	"slices"
 )
 
 type Type byte
@@ -126,6 +127,14 @@ func ParseAck(v []byte) (Ack, bool) {
 		RecvAt:  binary.BigEndian.Uint64(v[25:33]),
 		Hold:    binary.BigEndian.Uint32(v[33:37]),
 	}, true
+}
+
+// TypeOf is the type of the frame a datagram's plaintext begins with.
+func TypeOf(plain []byte) Type {
+	if len(plain) == 0 {
+		return 0
+	}
+	return Type(plain[0] & typeBits)
 }
 
 // Split takes a datagram's plaintext apart where it lies: the frame with its
@@ -447,16 +456,11 @@ type Ack struct {
 // BuildStream encodes one STREAM frame of plaintext length
 // max(padTo, StreamHdr+len(data)).
 func BuildStream(token uint32, data []byte, padTo int) ([]byte, error) {
-	need := StreamHdr + len(data)
-	if padTo < need {
-		padTo = need
-	}
-	return BuildStreamTo(make([]byte, 0, padTo), token, data, padTo)
+	return AppendStream(nil, token, data, padTo)
 }
 
-// BuildStreamTo appends a stream frame onto dst[:0] and returns it, avoiding
-// per-packet allocations when callers pass a pooled buffer.
-func BuildStreamTo(dst []byte, token uint32, data []byte, padTo int) ([]byte, error) {
+// AppendStream is BuildStream onto dst.
+func AppendStream(dst []byte, token uint32, data []byte, padTo int) ([]byte, error) {
 	need := StreamHdr + len(data)
 	if padTo < need {
 		padTo = need
@@ -464,17 +468,11 @@ func BuildStreamTo(dst []byte, token uint32, data []byte, padTo int) ([]byte, er
 	if len(data) > 0xFFFF {
 		return nil, ErrBounds
 	}
-	b := dst[:0]
-	if cap(b) < padTo {
-		b = make([]byte, StreamHdr, padTo)
-	} else {
-		b = b[:StreamHdr]
-	}
-	b[0] = byte(TypeStream)
-	binary.BigEndian.PutUint16(b[1:3], uint16(len(data)))
-	binary.BigEndian.PutUint32(b[3:7], token)
+	b := append(slices.Grow(dst, padTo), byte(TypeStream))
+	b = binary.BigEndian.AppendUint16(b, uint16(len(data)))
+	b = binary.BigEndian.AppendUint32(b, token)
 	b = append(b, data...)
-	return zeroPad(b, padTo), nil
+	return zeroPad(b, len(dst)+padTo), nil
 }
 
 // BuildKEM builds a KEM frame: see the KEM kinds for what n, idx and seed mean

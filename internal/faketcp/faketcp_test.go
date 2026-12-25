@@ -4,6 +4,7 @@ package faketcp
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/binary"
 	"testing"
 )
@@ -357,5 +358,35 @@ func TestAnotherStacksPacketsGoOutAsLinuxs(t *testing.T) {
 	}
 	if ids[40000][0] == ids[40001][0] {
 		t.Fatalf("two connections' identifications began at the same %d", ids[40000][0])
+	}
+}
+
+// The checksum is RFC 1071's, two bytes at a time, for every length to past
+// two turns of the loop, of random bytes and of those that carry the most;
+// and a segment's covers its three parts as one.
+func TestChecksumIsTheSumOfPairs(t *testing.T) {
+	pairs := func(b []byte) uint16 {
+		var s uint32
+		for i, v := range b {
+			s += uint32(v) << (8 * (1 - i%2))
+			s = s&0xffff + s>>16
+		}
+		return ^uint16(s)
+	}
+	for n := 0; n <= 200; n++ {
+		b := make([]byte, n)
+		rand.Read(b)
+		full := bytes.Repeat([]byte{0xff}, n)
+		for _, b := range [][]byte{b, full} {
+			if got, want := checksum(b), pairs(b); got != want {
+				t.Fatalf("%d bytes %x: %#04x, want %#04x", n, b, got, want)
+			}
+		}
+		tcp, src, dst := make([]byte, 20), [4]byte{192, 0, 2, 1}, [4]byte{198, 51, 100, 2}
+		rand.Read(tcp)
+		all := append(append(append(append([]byte{}, src[:]...), dst[:]...), 0, 6, 0, byte(20+n)), tcp...)
+		if got, want := tcpChecksum(src, dst, tcp, b), pairs(append(all, b...)); got != want {
+			t.Fatalf("a segment with %d bytes: %#04x, want %#04x", n, got, want)
+		}
 	}
 }

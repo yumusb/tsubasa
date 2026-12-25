@@ -586,14 +586,15 @@ type Tally struct {
 	have               bool
 }
 
-// Add takes the totals as they are now.
+// Add takes the totals as they are now. What was counted before is aged in
+// steps of a thousandth of lossTau, not at every packet.
 func (t *Tally) Add(sent, recv uint64, now time.Time) {
-	if !t.at.IsZero() {
-		decay := math.Exp(-now.Sub(t.at).Seconds() / lossTau.Seconds())
+	if d := now.Sub(t.at); d > lossTau/1000 {
+		decay := math.Exp(-d.Seconds() / lossTau.Seconds())
 		t.sent *= decay
 		t.recv *= decay
+		t.at = now
 	}
-	t.at = now
 	if t.have && sent >= t.lastSent && recv >= t.lastRecv {
 		t.sent += float64(sent - t.lastSent)
 		t.recv += float64(recv - t.lastRecv)

@@ -85,7 +85,7 @@ func amxKernels() []kernel {
 	if cpu.ARM64.HasSHA3 {
 		mulAdd = mulAddEOR3
 	}
-	return []kernel{{name: "amx", block: 16, usable: withIllCaught(amxTry), why: "no AMX",
+	return []kernel{{name: "amx", block: 16, tail: true, usable: withIllCaught(amxTry), why: "no AMX",
 		mulAdd: func(dst, src []byte, c byte) {
 			mulAdd(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 		},

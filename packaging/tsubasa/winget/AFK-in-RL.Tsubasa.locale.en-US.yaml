@@ -16,7 +16,7 @@ Description: |-
   retransmission of what correction cannot cover, several paths at once,
   outer obfuscation, and a post-quantum hybrid handshake. tsubasa-client and
   tsubasa-server carry one application's UDP; tsubasa-tun is the VPN (it needs
-  Administrator and wintun.dll beside it); tsubasa-middle relays.
+  Administrator); tsubasa-middle relays.
 Moniker: tsubasa
 Tags:
 - tunnel
@@ -24,6 +24,6 @@ Tags:
 - vpn
 - fec
 ReleaseNotesUrl: https://github.com/AFK-in-RL/tsubasa/releases/tag/v{{VERSION}}
-InstallationNotes: tsubasa-tun, the VPN, needs Administrator and wintun.dll from https://www.wintun.net in its own folder. The other programs need neither.
+InstallationNotes: tsubasa-tun, the VPN, needs Administrator. The other programs do not.
 ManifestType: defaultLocale
 ManifestVersion: 1.28.0

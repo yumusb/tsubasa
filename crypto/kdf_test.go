@@ -3,7 +3,10 @@
 package crypto
 
 import (
+	"bytes"
 	"encoding/hex"
+	"runtime/debug"
+	"sync"
 	"testing"
 )
 
@@ -22,6 +25,26 @@ func TestDerivePSKMatchesAnotherArgon2id(t *testing.T) {
 	}
 	if len(DerivePSK("x")) != PSKSize {
 		t.Fatalf("key is %d bytes, want %d", len(DerivePSK("x")), PSKSize)
+	}
+}
+
+// Several passwords have each their own key, and the process its memory limit
+// back, however many derive at once.
+func TestDerivePSKsLeavesTheLimit(t *testing.T) {
+	const own = 1 << 40
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(own))
+	want := DerivePSK("x")
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if k := DerivePSKs("another", "x"); !bytes.Equal(k[1], want) || bytes.Equal(k[0], want) {
+				t.Errorf("keys %x and %x, want the second to be %x", k[0], k[1], want)
+			}
+		})
+	}
+	wg.Wait()
+	if l := debug.SetMemoryLimit(-1); l != own {
+		t.Fatalf("the limit is %d, and was %d", l, own)
 	}
 }
 

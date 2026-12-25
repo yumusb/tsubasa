@@ -86,8 +86,14 @@ func TestEveryKernelMultipliesAsTheFieldDoes(t *testing.T) {
 		if k.block == 1 { // takes any length: around its own steps as well
 			lengths = append(lengths, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 191, 1200, 1337)
 		}
+		both := len(lengths)
+		if k.tail { // mulAdd alone takes the bytes past the last block as well
+			for _, n := range []int{1, 7, k.block - 1} {
+				lengths = append(lengths, k.block+n, 2*k.block+n, 5*k.block+n)
+			}
+		}
 		for c := 0; c < 256; c++ {
-			for _, n := range lengths {
+			for i, n := range lengths {
 				for _, off := range []int{0, 1, 7} {
 					src := everyByte(rng, guard+off+n+guard)
 					before := everyByte(rng, len(src))
@@ -104,6 +110,9 @@ func TestEveryKernelMultipliesAsTheFieldDoes(t *testing.T) {
 						if dst[i] != want {
 							t.Fatalf("%s mulAdd, coefficient %d, %d bytes at offset %d: byte %d is %#02x, want %#02x", k.name, c, n, off, i-lo, dst[i], want)
 						}
+					}
+					if i >= both {
+						continue
 					}
 					// dst = c*src
 					dst = bytes.Clone(before)

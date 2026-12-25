@@ -5,6 +5,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"slices"
 	"sort"
 )
 
@@ -15,7 +16,11 @@ import (
 // peer measures by) are not here, so they draw no warning.
 var (
 	clientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}
-	serverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client"}
+	serverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "link"}
+
+	// Flags that work and are left out of the help and the documentation: the
+	// TCP stream transport, which is retired.
+	retiredFlags = []string{"tcp-listen", "tcp-cert", "tcp-key"}
 )
 
 // wrongModeFlags lists a warning for each flag set (on the command line or by
@@ -66,7 +71,11 @@ func usageByMode(fs *flag.FlagSet) func() {
 		lists[i] = flag.NewFlagSet("", flag.ContinueOnError)
 		lists[i].SetOutput(fs.Output())
 	}
-	fs.VisitAll(func(f *flag.Flag) { lists[which[f.Name]].Var(f.Value, f.Name, f.Usage) })
+	fs.VisitAll(func(f *flag.Flag) {
+		if !slices.Contains(retiredFlags, f.Name) {
+			lists[which[f.Name]].Var(f.Value, f.Name, f.Usage)
+		}
+	})
 	return func() {
 		w := fs.Output()
 		fmt.Fprintln(w, "Usage: tsubasa-tun -mode client|server [options]")

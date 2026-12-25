@@ -25,14 +25,14 @@ func mulNEON(tab *[32]byte, dst, src *byte, n int)
 // what was there takes NEON two. Apple's add many sources at once with AMX
 // (amx_arm64.go), on macOS.
 var kernels = append(amxKernels(), []kernel{
-	{name: "neon-eor3", block: 16, usable: cpu.ARM64.HasSHA3, why: "no SHA-3 instructions",
+	{name: "neon-eor3", block: 16, tail: true, usable: cpu.ARM64.HasSHA3, why: "no SHA-3 instructions",
 		mulAdd: func(dst, src []byte, c byte) {
 			mulAddEOR3(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 		},
 		mul: func(dst, src []byte, c byte) {
 			mulNEON(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 		}},
-	{name: "neon", block: 16, usable: true,
+	{name: "neon", block: 16, tail: true, usable: true,
 		mulAdd: func(dst, src []byte, c byte) {
 			mulAddNEON(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 		},
@@ -40,3 +40,6 @@ var kernels = append(amxKernels(), []kernel{
 			mulNEON(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 		}},
 }...)
+
+// coeffsWide is not called: no kernel here has coeffs.
+func coeffsWide(dst []byte, x uint64) { panic("fec: no kernel makes coefficients") }

@@ -42,7 +42,7 @@ func taken(t *testing.T, by *Link, wire []byte) (typ frame.Type, want bool, fiel
 		}
 		fields[tag], rest = v, more
 	}
-	evs, _, err = by.opened(pl, packet, wire)
+	evs, _, err = by.opened(nil, pl, packet, wire, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

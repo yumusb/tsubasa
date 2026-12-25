@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"log"
 	"net"
 	"os"
 	"sync"
@@ -134,11 +135,18 @@ func asDatagram(c classed, err error) ([]byte, error) {
 	return c.b, nil
 }
 
-// offer puts v in q, or sheds it when q is full, as a full socket buffer does.
-func offer[T any](q chan<- T, v T) {
+// shed counts what the queues below had no room for.
+var shed eventLog
+
+// offer puts v in q, or sheds it when q is full, as a full socket buffer
+// does, and says so now and then: to the ends it is loss, and of no path.
+func offer[T any](q chan<- T, v T, way string) {
 	select {
 	case q <- v:
 	default:
+		if n, due := shed.count(time.Now()); due {
+			log.Printf("relay: dropped %d carried packet(s), the latest %s: %d were waiting already", n, way, cap(q))
+		}
 	}
 }
 
@@ -183,7 +191,7 @@ func (p *CarryPort) WritePacket(pkt []byte) error {
 
 func (p *CarryPort) bareIn(channel uint32, pkt []byte) {
 	p.cameBare.Add(1)
-	p.deliver(channel, pkt)
+	p.deliver(channel, append([]byte(nil), pkt...)) // pkt is in the reader's buffer
 }
 
 func (p *CarryPort) deliver(channel uint32, pkt []byte) {
@@ -194,7 +202,7 @@ func (p *CarryPort) deliver(channel uint32, pkt []byte) {
 	c := p.chans[uint16(channel)]
 	p.mu.Unlock()
 	if c != nil {
-		offer(c.in, pkt)
+		offer(c.in, pkt, "for a session here")
 	}
 }
 
@@ -332,6 +340,7 @@ func NewCarriedClient(app PacketIO, port *CarryPort, cfg Config, keepalive time.
 func NewCarriedClientVia(app PacketIO, relays []*net.UDPAddr, hop, cfg Config, keepalive time.Duration) *Client {
 	port := NewCarryPort()
 	c := NewCarriedClient(app, port, cfg, keepalive)
+	hop.OnSession = nil // the session with the relay is not the one streams are of
 	c.chain = NewPacketClient(port, relays, hop, keepalive)
 	return c
 }
@@ -501,7 +510,7 @@ func (w *carriedWire) send(b []byte, addr *net.UDPAddr, bare bool) (int, error) 
 		c := w.carriers[id]
 		w.mu.Unlock()
 		if c != nil {
-			offer(c.back, carriedPacket(b, uint32(channel), bare))
+			offer(c.back, carriedPacket(b, uint32(channel), bare), "on its way back into the chain")
 		}
 	}
 	return len(b), nil
@@ -548,7 +557,7 @@ func (c *carrier) deliver(channel uint32, pkt []byte) {
 	if channel == 0 || channel > 0xffff {
 		return
 	}
-	offer(c.w.in, carriedDatagram{append([]byte(nil), pkt...), carriedPeer(c.id, uint16(channel))})
+	offer(c.w.in, carriedDatagram{append([]byte(nil), pkt...), carriedPeer(c.id, uint16(channel))}, "come out of the chain")
 }
 
 func (c *carrier) ReadApp() ([]byte, error) { return asDatagram(c.nextBack()) }

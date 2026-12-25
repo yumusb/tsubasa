@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -80,6 +81,67 @@ func TestProbeTCP(t *testing.T) {
 func TestProbeRejectsUnknownTransport(t *testing.T) {
 	if _, err := Probe(context.Background(), "127.0.0.1:1", probeCfg(), "faketcp", nil); err == nil {
 		t.Fatal("unknown probe transport should fail before falling back to UDP")
+	}
+}
+
+// A probe goes as the client's handshake: an init lost on the way is
+// followed by another, and the probe answers, with the round trip of the
+// init that was answered.
+func TestProbeSendsAgainWhereAnInitIsLost(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := probeCfg()
+	srvConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvConn.Close()
+	go NewServer(srvConn, startEcho(ctx, t), cfg).Run(ctx)
+	// Between the two, a path that loses the first datagram it is given.
+	shim, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shim.Close()
+	toServer, err := net.DialUDP("udp", nil, srvConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer toServer.Close()
+	var client atomic.Pointer[net.UDPAddr]
+	go func() {
+		b := make([]byte, 2048)
+		for first := true; ; first = false {
+			n, from, err := shim.ReadFromUDP(b)
+			if err != nil {
+				return
+			}
+			client.Store(from)
+			if !first {
+				_, _ = toServer.Write(b[:n])
+			}
+		}
+	}()
+	go func() {
+		b := make([]byte, 2048)
+		for {
+			n, err := toServer.Read(b)
+			if err != nil {
+				return
+			}
+			if c := client.Load(); c != nil {
+				_, _ = shim.WriteToUDP(b[:n], c)
+			}
+		}
+	}()
+	pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+	defer pcancel()
+	rtt, err := Probe(pctx, shim.LocalAddr().String(), cfg, "udp", nil)
+	if err != nil {
+		t.Fatalf("a probe whose first init was lost: %v", err)
+	}
+	if rtt >= handshakeRetry {
+		t.Errorf("rtt = %v: the wait for the lost init is counted", rtt)
 	}
 }
 

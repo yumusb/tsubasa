@@ -15,7 +15,7 @@ func pmf(n, k int, q float64) float64 {
 func TestBinomRowIsTheDistribution(t *testing.T) {
 	for _, q := range []float64{0.0005, 0.01, 0.2, 0.5, 0.7, 0.9, 0.997, 0.99995} {
 		for _, n := range []int{0, 1, 2, 7, 64, 200, 600} {
-			row := BinomRow(n, q)
+			row := BinomRow(nil, n, q)
 			sum := 0.0
 			for k, got := range row {
 				sum += got
@@ -56,7 +56,7 @@ func TestMoreThanIsFishersExactTest(t *testing.T) {
 func TestTooManyAndTooFewAreTheRowsTails(t *testing.T) {
 	for _, n := range []int{1, 2, 7, 64, 333, 4000} {
 		for _, q := range []float64{1.0 / 512, 0.01, 0.05, 0.2, 0.5, 0.6, 0.9, 1 - 1.0/512} {
-			row := BinomRow(n, q)
+			row := BinomRow(nil, n, q)
 			above := make([]float64, n+2) // above[k]: the chance of k or more
 			for k := n; k >= 0; k-- {
 				above[k] = above[k+1] + row[k]
@@ -99,7 +99,7 @@ func BenchmarkLossShareQuestionByRow(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		k := i % 8
 		var below, above float64
-		for j, p := range BinomRow(64, 0.05) {
+		for j, p := range BinomRow(nil, 64, 0.05) {
 			if j <= k {
 				below += p
 			}

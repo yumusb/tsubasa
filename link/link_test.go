@@ -433,3 +433,26 @@ func TestFECLinkRecovery(t *testing.T) {
 		}
 	}
 }
+
+// How many datagrams the peer has sent is told by the highest number of one
+// that came, in whatever order they do, and past the numbers' going round.
+func TestHowManyThePeerHasSent(t *testing.T) {
+	var l Link
+	for i, c := range []struct {
+		seq  uint32
+		want uint64
+	}{{0, 1}, {1, 2}, {3, 4}, {2, 4}, {4, 5}} {
+		if l.came(c.seq); l.PeerSent() != c.want {
+			t.Fatalf("step %d, number %d: %d sent, want %d", i, c.seq, l.PeerSent(), c.want)
+		}
+	}
+	l.nSent.Store(1<<32 - 2)
+	for _, c := range []struct {
+		seq  uint32
+		want uint64
+	}{{1<<32 - 2, 1<<32 - 1}, {0, 1<<32 + 1}, {1<<32 - 1, 1<<32 + 1}, {5, 1<<32 + 6}} {
+		if l.came(c.seq); l.PeerSent() != c.want {
+			t.Fatalf("number %d: %d sent, want %d", c.seq, l.PeerSent(), c.want)
+		}
+	}
+}

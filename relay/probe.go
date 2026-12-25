@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/internal/mimic"
-	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
 )
 
@@ -105,31 +104,34 @@ func Probe(ctx context.Context, addr string, cfg Config, transport string, tlsCo
 		return time.Since(start), nil
 	}
 
-	var ob *obfs.Obfuscator
-	if cfg.Obfs {
-		ob = obfs.New(cfg.PSK, cfg.obfsMode())
-	}
-	out := hello
-	if ob != nil {
-		out = ob.Wrap(hello)
-	}
-	start := time.Now()
-	if _, err := raw.Write(out); err != nil {
+	// As the client makes its session: an init that goes unanswered is
+	// followed by another, and the time is the answered one's round trip.
+	_, rtt, err := handshakeOver(wrapWire(raw, cfg, nil), cfg)
+	return rtt, err
+}
+
+// ProbeVia is Probe for a server reached through a chain of relays, whose
+// first is at addr: the chain's session is made under hop, as a client's
+// would be, and the server's handshake through it is timed, as Probe times a
+// direct one: the client's handshake, an init sent again where none is
+// answered. Nothing is sent on the server's session after its answer.
+func ProbeVia(ctx context.Context, addr *net.UDPAddr, hop, cfg Config) (time.Duration, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	port := NewCarryPort()
+	defer port.Close()
+	chain := NewPacketClient(port, []*net.UDPAddr{addr}, hop, 0)
+	if err := chain.Start(ctx); err != nil {
 		return 0, err
 	}
-	buf := make([]byte, maxDatagram)
-	n, err := raw.Read(buf)
+	defer func() { cancel(); chain.Wait() }()
+	inner := carriedConfig(cfg)
+	inner.MaxWire, _ = CarriedSizes(hop.MaxWire)
+	wire, err := port.dial()
 	if err != nil {
 		return 0, err
 	}
-	resp := buf[:n]
-	if ob != nil {
-		if resp, err = ob.Unwrap(resp); err != nil {
-			return 0, err
-		}
-	}
-	if _, err := init.Finish(resp); err != nil {
-		return 0, err
-	}
-	return time.Since(start), nil
+	defer wire.Close()
+	_, rtt, err := handshakeOver(wire, inner)
+	return rtt, err
 }

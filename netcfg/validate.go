@@ -152,7 +152,7 @@ func serverPrefixes(servers []*net.UDPAddr) (v4, v6 []string, err error) {
 		}
 		a = a.Unmap()
 		p := netip.PrefixFrom(a, a.BitLen()).String()
-		if seen[p] {
+		if seen[p] || a.IsLoopback() { // on this machine: no gateway leads there
 			continue
 		}
 		seen[p] = true

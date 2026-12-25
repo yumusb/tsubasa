@@ -40,18 +40,15 @@ that they matter.
 | Being recognised as a tunnel by protocol, or by what the server answers a prober | the QUIC look (`-look quic`): a session opens with a captured browser ClientHello in QUIC Initial packets that carries the handshake, data packets have the form of QUIC short-header packets, and a flight that is not a handshake under one of the server's passwords is carried to a real HTTP/3 site, whose certificate the prober is shown. Over fake-TCP the flow opens as a browser's TLS handshake, the server answers only SYNs whose sequence number is a token under one of its passwords, and a stranger's connection is answered by a userspace TCP stack, with a Linux server's marks on its packets, and carried to the site's TCP port | ✓ + tests; fetched through with an HTTP/3 client on a real path; the fake-TCP site between network namespaces |
 | Length/timing "drop window" | self-calibrated pad-up/split keeps wire datagrams out of a path's known drop range | ✓ implemented |
 | Untrusted-input parsing | the de-obfs, handshake, frame, IP, NAT, stream-framing and subscription parsers are fuzzed (no panic/OOB) | ✓ `*_fuzz_test.go` |
-| UDP blocked/throttled | TCP/TLS(:443) fallback to the same exit, plus optional fake-TCP header rewrite for UDP-scrubbing paths | TCP/TLS: implemented + live-tested; fake-TCP: implemented + live-tested on a real international path (see below) |
+| UDP blocked/throttled | fake-TCP: the same packets under TCP headers, for UDP-scrubbing paths | implemented + live-tested on a real international path (see below) |
 
 ## What is NOT defended (gaps)
 
 - **Traffic-analysis correlation** (packet timing/volume, flow start/stop). The
   AEAD hides content, not the shape. A global observer correlating client and
   exit flows is out of scope. No cover traffic / constant-rate padding.
-- **The TLS fallback is plain TLS.** `ModeTLS` (UDP) only gives each datagram a
-  record *header*; the TCP fallback does a real TLS handshake but with a
-  self-signed/own cert by default — a prober that completes the TLS handshake
-  sees a cert that isn't a real site. **Recommendation:** use a valid cert for a
-  plausible domain before relying on the TCP path where TLS is inspected.
+- **`ModeTLS` is a record header and no more.** It gives each datagram the
+  *header* of a TLS record; there is no TLS handshake behind it.
 - **fake-TCP is a header-rewrite transport, not kernel TCP.** It is meant to get
   legitimate tsubasa datagrams through passive UDP scrubbing. It does not provide
   TCP reliability and does not borrow a real website handshake, so a middlebox
@@ -70,6 +67,13 @@ that they matter.
   reviewed construction (Noise). It has PFS (ephemeral keys) and the replay/
   timestamp defenses above, but **it has not had a cryptographic review** —
   recommended before trusting it widely. (`crypto`.)
+- **AES-256-GCM of the project's own, on some processors.** With wide AES
+  and carry-less multiply instructions (VAES and VPCLMULQDQ: Intel from Ice
+  Lake, 2019, and AMD from Zen 3, 2020), packets are sealed and opened by
+  assembly written here (`internal/vaes`), not by the Go standard library,
+  which has no code for them. It is tested against the standard library's, byte for byte, and has
+  had no outside review. Build with `-tags purego` to have the standard
+  library's everywhere; the two speak to each other.
 - **DNS leaks (mode-dependent).** yamabiko's TUN mode hands the TUN adapter
   the resolvers given in `dns`, reached through the tunnel. That is not
   airtight: on Linux it needs systemd-resolved (otherwise the system's
@@ -92,11 +96,13 @@ that they matter.
   with four zero bytes and every data packet with its session id and counter —
   fingerprintable on the wire if obfs is off. **Run a public server with obfs
   enabled**; an end that runs without it warns at start.
-- **The QUIC look is a look.** It imitates how a browser's connection opens
-  and the form of its packets. After the first flight a browser sends
-  Handshake packets and a site sends its certificate in several; under the
-  look the client sends none and the server one, which an observer that
-  follows QUIC handshakes packet by packet can count. What follows has the
+- **The QUIC look is a look.** It imitates how a browser's connection opens,
+  to the end of the handshake, and the form of its packets. The client ends
+  the handshake with the packets a browser sends. A server that is given a
+  site (`-look-site`) asks it for its first flight, when it starts and every
+  six hours, and answers in as many datagrams, of the same sizes and kinds of
+  packets; without one it answers in two, which is fewer than a site sends,
+  and an observer can count them. What follows has the
   tunnel's sizes and timing, not a page load's, and one connection that stays
   up for hours carrying megabytes is not what a browser does either. The
   ClientHello is a capture of one browser version and must be renewed as
@@ -136,7 +142,6 @@ that they matter.
   QUIC look and a real HTTP/3 site (`-look quic -look-site HOST:443`) on UDP
   port 443, where that is what a path expects to see; choose a site whose
   name a client could plausibly ask the server's address for.
-- TCP fallback on `:443`: front it with a valid certificate.
 - fake-TCP requires Linux raw sockets and a temporary tagged iptables OUTPUT
   RST-drop rule; run it only where you control the host firewall. A Windows
   client sends it through WinDivert, a third-party kernel driver loaded as

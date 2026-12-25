@@ -396,9 +396,9 @@ func member(frames []sentFrame) (is, must bool) {
 	return is, must
 }
 
-// stripeAdd puts a packet just built, b, in the stripe stripeFor gave for
-// it, opening one if there was none.
-func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, must bool) {
+// stripeAdd puts a packet just built, b from own on, in the stripe stripeFor
+// gave for it, opening one if there was none.
+func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, own int, must bool) {
 	if s == nil {
 		s = &stripe{first: p.pn}
 		c.stripes = append(c.stripes, s)
@@ -406,11 +406,11 @@ func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, must bool) {
 		c.live++
 	}
 	c.lastMember = p.pn
-	p.st, p.b, p.must = s, b, must
+	p.st, p.b, p.own, p.must = s, b, own, must
 	s.members = append(s.members, p)
 	s.k = len(s.members)
 	s.span = p.pn - s.first
-	s.size += len(b)
+	s.size += len(b) - own
 	s.fly++
 	if must {
 		s.must++
@@ -535,7 +535,7 @@ func (c *Conn) stripeGrants(s *stripe, poke, fly int) bool {
 			// drops once in each cycle of probing, 1.3 % of the rate.
 			p = min(p, c.pv.LossBelow)
 		}
-		if covered(p, s.need(), srcs, fly) < s.aim {
+		if c.odds.covered(p, s.need(), srcs, fly) < s.aim {
 			return true
 		}
 	}
@@ -600,7 +600,7 @@ func (c *Conn) stripeReview(s *stripe, now time.Time) {
 		}
 		return
 	}
-	if conf := s.sure(); s.aim < conf && covered(c.sizing().sized(false), need, 0, s.repFly) < 1-conf {
+	if conf := s.sure(); s.aim < conf && c.odds.covered(c.sizing().sized(false), need, 0, s.repFly) < 1-conf {
 		c.stripeAim(s, conf, false)
 	}
 }
@@ -624,16 +624,19 @@ func (c *Conn) stripeDone(s *stripe) {
 	s.done = true
 	c.live--
 	s.aim, s.poke = 0, 0
-	for i, p := range s.members {
-		p.b = nil
-		s.members[i] = nil
-		p.release()
-	}
-	for i, p := range s.reps {
-		s.reps[i] = nil
-		p.release()
-	}
+	c.stripeFree(s)
 	s.members, s.reps, s.block, s.ready = nil, nil, nil, nil
+}
+
+// stripeFree lets go of a stripe's packets: it is done with, or its block has
+// their bytes. The last of them may still wait for the turn's batch.
+func (c *Conn) stripeFree(s *stripe) {
+	for _, p := range s.members {
+		if p.b != nil {
+			c.freed = append(c.freed, p.b)
+			p.b = nil
+		}
+	}
 }
 
 // stripeOwing is the oldest stripe to be sent a repair now, if any.
@@ -673,7 +676,7 @@ func (c *Conn) stripeProbe(now time.Time) *stripe {
 		}
 		if s.poke == 0 {
 			s.poke = 4
-			for p := c.sizing().sized(true); s.poke < 16 && covered(p, 2, 0, s.poke) < s.sure(); {
+			for p := c.sizing().sized(true); s.poke < 16 && c.odds.covered(p, 2, 0, s.poke) < s.sure(); {
 				s.poke++
 			}
 		}
@@ -688,12 +691,13 @@ func (c *Conn) stripeRepair(s *stripe) (seed uint32, sym []byte) {
 	if s.block == nil {
 		src := make([][]byte, 0, 2*len(s.members))
 		for _, p := range s.members {
-			h := (len(p.b) + 1) / 2
-			src = append(src, p.b[:h], p.b[h:])
+			b := p.b[p.own:]
+			h := (len(b) + 1) / 2
+			src = append(src, b[:h], b[h:])
 		}
 		s.block = fec.NewBlock(src)
-		for _, p := range s.members {
-			p.b = nil // the block holds them now
+		if s.block.Copied() {
+			c.stripeFree(s)
 		}
 		c.repaired++
 	}
@@ -760,11 +764,15 @@ func (c *Conn) quietTimer(now time.Time) {
 
 // ---- how many repairs ----
 
+// odds is room for the rows covered works with, once a packet on a path that
+// loses.
+type odds struct{ reps, srcs []float64 }
+
 // covered is the chance that a stripe short of need symbols gets them from
 // what is on its way: reps repairs, a symbol each, and srcs of its own
 // packets, each of which leaves it two symbols shorter if it is lost. Each is
 // lost with chance p.
-func covered(p float64, need, srcs, reps int) float64 {
+func (o *odds) covered(p float64, need, srcs, reps int) float64 {
 	if need <= 0 && srcs == 0 {
 		return 1
 	}
@@ -778,7 +786,8 @@ func covered(p float64, need, srcs, reps int) float64 {
 		return 0
 	}
 	// atLeast[m]: the chance that m or more of the repairs arrive.
-	atLeast := cc.BinomRow(reps, 1-p)
+	o.reps = cc.BinomRow(o.reps, reps, 1-p)
+	atLeast := o.reps
 	sum := 0.0
 	for m := reps; m >= 0; m-- {
 		sum += atLeast[m]
@@ -797,10 +806,12 @@ func covered(p float64, need, srcs, reps int) float64 {
 		return at(need)
 	}
 	chance := 0.0
-	for y, py := range cc.BinomRow(srcs, p) { // y of the packets on their way lost
-		if py > 0 {
-			chance += py * at(need+2*y)
+	o.srcs = cc.BinomRow(o.srcs, srcs, p)
+	for y, py := range o.srcs { // y of the packets on their way lost
+		if need+2*y > reps {
+			break // more than the repairs can make up
 		}
+		chance += py * at(need+2*y)
 	}
 	return chance
 }
@@ -818,27 +829,33 @@ type recvStore struct {
 
 type recvSlot struct {
 	got   bool
-	b     []byte
-	buf   *RecvBuf
+	b     []byte // the packet as it came, while its stripe may want it
 	first uint64 // the first packet of the stripe it is of, if it is of one (packets are numbered from 1)
 	index int    // and its index there
 }
 
-// advance moves the watermark to w and forgets what is below it.
-func (r *recvStore) advance(w uint64) {
+// advance moves the watermark to w and forgets what is below it: the packets
+// kept there go to spare.
+func (r *recvStore) advance(w uint64, spare *buffers) {
 	if w <= r.base {
 		return
 	}
 	n := min(w-r.base, uint64(len(r.slots)))
 	for i := range r.slots[:n] {
-		r.held -= len(r.slots[i].b)
-		if r.slots[i].buf != nil {
-			PutRecvBuf(r.slots[i].buf)
-		}
+		r.free(&r.slots[i], spare)
 		r.slots[i] = recvSlot{}
 	}
 	r.slots = r.slots[n:]
 	r.base = w
+}
+
+// free lets go of the packet a slot keeps.
+func (r *recvStore) free(sl *recvSlot, spare *buffers) {
+	if sl.b != nil {
+		r.held -= len(sl.b)
+		spare.put(sl.b)
+		sl.b = nil
+	}
 }
 
 // got says whether packet pn has reached the receiver, arrived or rebuilt.
@@ -850,7 +867,7 @@ func (r *recvStore) got(pn uint64) bool {
 // put records packet pn: with first not zero, as packet index of the stripe
 // beginning at first, and with its bytes if they are to be kept. It refuses
 // one too far above the watermark to keep track of.
-func (r *recvStore) put(pn uint64, b []byte, buf *RecvBuf, first uint64, index int) bool {
+func (r *recvStore) put(pn uint64, b []byte, first uint64, index int) bool {
 	if pn < r.base {
 		return true
 	}
@@ -862,7 +879,7 @@ func (r *recvStore) put(pn uint64, b []byte, buf *RecvBuf, first uint64, index i
 		r.slots = append(r.slots, recvSlot{})
 	}
 	if !r.slots[i].got {
-		r.slots[i] = recvSlot{true, b, buf, first, index}
+		r.slots[i] = recvSlot{true, b, first, index}
 		r.held += len(b)
 	}
 	return true
@@ -900,7 +917,7 @@ func (c *Conn) recvAdvance(w uint64) {
 	if w <= c.store.base {
 		return
 	}
-	c.store.advance(w)
+	c.store.advance(w, &c.spare)
 	i := 0
 	for i < len(c.sets) && c.sets[i].first < w {
 		c.sets[i] = nil
@@ -992,7 +1009,7 @@ func (c *Conn) gather(set *recvSet) (have [][]byte, missing int) {
 			if sl.b == nil {
 				return nil, -1 // here, and not kept: nothing can be rebuilt with it
 			}
-			have[sl.index] = sl.b
+			have[sl.index] = ownPart(sl.b) // as its stripe has it
 			missing--
 		}
 	}
@@ -1016,6 +1033,9 @@ func (c *Conn) setsOnData(first uint64, now time.Time) {
 func (c *Conn) setTry(set *recvSet, now time.Time) {
 	if set.k == 0 || set.whole {
 		return // no repair of it has come, or none is needed
+	}
+	if missing := set.k - set.got; missing > 0 && len(set.repairs) < 2*missing {
+		return // wait for more
 	}
 	have, missing := c.gather(set)
 	if missing < 0 {
@@ -1061,12 +1081,7 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 func (c *Conn) setWhole(set *recvSet) {
 	for pn := set.first; pn <= set.first+set.span; pn++ {
 		if sl := c.store.slot(pn); sl != nil && sl.first == set.first {
-			c.store.held -= len(sl.b)
-			if sl.buf != nil {
-				PutRecvBuf(sl.buf)
-				sl.buf = nil
-			}
-			sl.b = nil
+			c.store.free(sl, &c.spare)
 		}
 	}
 	set.whole, set.repairs = true, nil

@@ -13,6 +13,7 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/internal/mimic"
+	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 )
 
 // The QUIC look (Config.Look "quic").
@@ -37,6 +38,14 @@ type wireShaper interface {
 	Wrap(pkt []byte) []byte
 	Unwrap(pkt []byte) ([]byte, error)
 	PeekSID(pkt []byte) (sid uint32, ok bool)
+}
+
+// unwrapIn is w.Unwrap, where the packet lies if w does that: pkt is spent.
+func unwrapIn(w wireShaper, pkt []byte) ([]byte, error) {
+	if o, ok := w.(*obfs.Obfuscator); ok {
+		return o.UnwrapIn(pkt)
+	}
+	return w.Unwrap(pkt)
 }
 
 // lookQUIC reports whether datagrams of this configuration go under the QUIC
@@ -77,8 +86,8 @@ type bufWrapper interface {
 }
 
 func (w *shapedWire) Read(p []byte) (int, error) {
-	bp := obfsReadPool.Get().(*[]byte)
-	defer obfsReadPool.Put(bp)
+	bp := obfsPool.Get().(*[]byte)
+	defer obfsPool.Put(bp)
 	buf := *bp
 	ip, hasInPlace := w.s.(inPlaceUnwrapper)
 	for {
@@ -102,10 +111,10 @@ func (w *shapedWire) Read(p []byte) (int, error) {
 
 func (w *shapedWire) Write(p []byte) (int, error) {
 	if bw, ok := w.s.(bufWrapper); ok {
-		bp := obfsReadPool.Get().(*[]byte)
+		bp := obfsPool.Get().(*[]byte)
 		wire := bw.WrapTo((*bp)[:0], p)
 		_, err := w.c.Write(wire)
-		obfsReadPool.Put(bp)
+		obfsPool.Put(bp)
 		if err != nil {
 			return 0, err
 		}
@@ -136,13 +145,13 @@ func (w *shapedWire) WriteBatch(pkts [][]byte) error {
 		out := make([][]byte, len(pkts))
 		bps := make([]*[]byte, len(pkts))
 		for i, p := range pkts {
-			bp := obfsReadPool.Get().(*[]byte)
+			bp := obfsPool.Get().(*[]byte)
 			bps[i] = bp
 			out[i] = wrapTo.WrapTo((*bp)[:0], p)
 		}
 		err := bw.WriteBatch(out)
 		for _, bp := range bps {
-			obfsReadPool.Put(bp)
+			obfsPool.Put(bp)
 		}
 		return err
 	}

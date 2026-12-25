@@ -4,6 +4,7 @@ package obfs
 
 import (
 	"bytes"
+	"sync"
 	"testing"
 )
 
@@ -129,7 +130,68 @@ func TestPeekSIDMatchesUnwrap(t *testing.T) {
 	if sid, ok := other.PeekSID(wrapped); ok && sid == 0xdeadbeef {
 		t.Fatal("another key read the same session id")
 	}
+	if _, err := mine.UnwrapIn(wrapped[:overhead-1]); err == nil {
+		t.Fatal("unwrapped a datagram shorter than what is put around one")
+	}
 	if _, ok := mine.PeekSID(wrapped[:overhead+3]); ok {
 		t.Fatal("peeked into a datagram with no room for a session id")
+	}
+}
+
+// Random bytes are drawn for many packets at once: no two packets get the
+// same, on however many goroutines.
+func TestNoNonceTwice(t *testing.T) {
+	o := New(make([]byte, 32), ModePlain)
+	const each = 5000
+	got := make(chan string, 8*each)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range each {
+				got <- string(o.Wrap([]byte("x"))[:prefixLen+nonceLen])
+			}
+		})
+	}
+	wg.Wait()
+	close(got)
+	seen := make(map[string]bool)
+	for n := range got {
+		if seen[n] {
+			t.Fatalf("the prefix and nonce %x came twice", n)
+		}
+		seen[n] = true
+	}
+}
+
+// Wrapped where it lies or into room given, and unwrapped into the reader's
+// own buffer or where it lies, a packet is what it was; a buffer too short gets
+// what it holds.
+func TestInPlace(t *testing.T) {
+	for _, mode := range []Mode{ModePlain, ModeTLS} {
+		o := New(make([]byte, 32), mode)
+		for n := range 300 {
+			want := bytes.Repeat([]byte{byte(n)}, n)
+			b := append(make([]byte, o.Overhead()), want...)
+			o.WrapIn(b)
+			if n >= 16 && bytes.Contains(b, want) {
+				t.Fatalf("%d bytes: not hidden", n)
+			}
+			if got, err := o.Unwrap(b); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("%d bytes: %x, %v", n, got, err)
+			}
+			for _, size := range []int{n / 2, n, n + 50} {
+				dst := bytes.Repeat([]byte{0xa5}, size)
+				got, err := o.UnwrapTo(dst, b)
+				if err != nil || !bytes.Equal(got, want[:min(size, n)]) || !bytes.Equal(dst[len(got):], bytes.Repeat([]byte{0xa5}, size-len(got))) {
+					t.Fatalf("%d bytes into %d: %x, %v", n, size, dst, err)
+				}
+			}
+			w := o.WrapTo(bytes.Repeat([]byte{0xa5}, 400), want)
+			for _, b := range [][]byte{b, w} {
+				if got, err := o.UnwrapIn(b); err != nil || len(b) != o.Overhead()+n || !bytes.Equal(got, want) || !bytes.Equal(b[o.Overhead():], want) {
+					t.Fatalf("%d bytes where they lie: %x, %v", n, got, err)
+				}
+			}
+		}
 	}
 }

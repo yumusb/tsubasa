@@ -164,6 +164,7 @@ func main() {
 		defer conn.Close()
 		log.Printf("tsubasa-server [%s]: %s -> %s | window IPtot %s (wire [%d,%d]) | fec=%v | mtu %d | policy %s",
 			*transport, conn.LocalAddr(), upAddr, *window, win.Lo, win.Hi, *fecOn, *mtu, pol)
+		relay.WarnPackets("tsubasa-server", "tsubasa-client and tsubasa-server have none", "use tsubasa-tun here, with -streams, and yamabiko at the other end")
 		return relay.NewServer(conn, upAddr, cfg).Run(ctx)
 	}
 	if err := serve(); err != nil && !errors.Is(err, context.Canceled) {

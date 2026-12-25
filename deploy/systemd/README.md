@@ -61,8 +61,9 @@ To use it, set `TSUBASA_FLAGS=-config /etc/tsubasa/server.toml` in the env file
 
 ## Notes
 
-- **Low ports (<1024):** `DynamicUser` can't bind them. To listen on e.g. `:443`,
-  add `AmbientCapabilities=CAP_NET_BIND_SERVICE` (+ the same in
+- **Low ports (<1024):** the `tsubasa-tun` unit may listen on them. The relays'
+  run under `DynamicUser`, which can't: for e.g. `:443`, add
+  `AmbientCapabilities=CAP_NET_BIND_SERVICE` (+ the same in
   `CapabilityBoundingSet`) to the unit. The defaults use high ports.
 - **`-workers N`** (SO_REUSEPORT multi-core) works fine under `DynamicUser`.
 - **Production safety:** these are for *your own* boxes. Pick ports that don't

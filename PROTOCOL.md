@@ -34,7 +34,7 @@ In the obfuscation's place a tunnel may wear the QUIC look (section 8): its
 session then opens with a handshake in the form of a browser's, and its data
 packets take the form of QUIC's.
 
-Two other carriers exist for paths that do not pass UDP. They carry the same
+Another carrier exists for paths that do not pass UDP. It carries the same
 handshake datagrams and data packets unchanged (section 9).
 
 One end, the **initiator**, opens a session; the other, the **responder**,
@@ -536,8 +536,6 @@ symbols of the ciphertext. When the initiator has the ciphertext it sends a
 packet under the new keys at once; at the first such packet the responder may
 forget the ciphertext.
 
-Over a carrier that loses nothing (section 9), the repairs are omitted.
-
 ### What this exchange is for
 
 The handshake's keys already mix in the pre-shared key, so a recorded session
@@ -725,21 +723,7 @@ packet to a connection ID of at least 8 bytes that the site chose, and that
 the sender had not used before the site sent it. The site sent that ID to
 the sender's address and nowhere else.
 
-## 9. Other carriers
-
-**A stream.** Over TCP, or TLS over TCP, each handshake datagram and each
-data packet is sent as `length u16 | bytes`. Nothing else differs, except
-that sizes need no shaping and the post-quantum exchange omits its repairs.
-A stream that has stopped carrying looks no different from an idle one.
-Each end asks for reports of its packets (5.3), and asks when one is late,
-as over UDP. A client that has sent nothing for about five seconds sends a
-KEEPALIVE that asks; a server answers it with a question of its own, and
-asks a client it has heard nothing from for longer. A stream loses nothing
-but sends again what the path lost, waiting twice as long each time, so a
-question over a stream is asked again after twice the last wait, up to those
-five seconds; the other end is taken for gone after as many unanswered as
-chance would explain less than once in a million, by how often its answers
-have come late.
+## 9. Another carrier
 
 **TCP-shaped datagrams.** For paths that pass TCP and not UDP without
 terminating it, each datagram travels as the payload of a segment that has a
@@ -752,7 +736,9 @@ UDP protocol under another header.
 - Confidentiality of the fact that two hosts are talking, or of how much.
 - That the handshake's construction has been reviewed by cryptographers
   outside the project. It has not. It is built only from the primitives named
-  above, as implemented in the Go standard library and `golang.org/x/crypto`.
+  above, as implemented in the Go standard library and `golang.org/x/crypto`,
+  and, for AES-256-GCM on processors with wide AES instructions, in
+  `internal/vaes`, which has had no outside review either.
 - Forward secrecy of the password itself: someone who records a handshake can
   test guesses of the password against it offline. Argon2id makes each guess
   cost 64 MiB and three passes; a long random password is still the defence.

@@ -65,7 +65,7 @@ func main() {
 	fecTarget := flag.Float64("fec-target", 0.001, "FEC residual-loss budget: the fraction of datagrams the redundancy asked of the peer may still leave unrecovered (0.001 = 99.9% delivered). Repairs are sized for the tail of the measured loss, not its mean; like -fec-min, this governs what you receive")
 	harq := flag.Bool("harq", true, "FEC HARQ: ask the peer for fresh repairs for generations still undecodable, and answer its requests (with -fec; takes effect only when both ends run it; -harq=false turns it off)")
 	ccOn := flag.Bool("cc", false, "EXPERIMENTAL: pace datagrams at the path's measured rate (see docs/how-it-works.md; set on both ends). A server of several clients (-multi) does not pace what it sends them")
-	autotune := flag.Duration("autotune", 0, "try both prefixes of the obfuscation on the path, keep the one the scorecard has higher, and again this often (e.g. 30m; 0=off; needs -obfs). The client tries; on a server this only turns on the reports the client measures by")
+	autotune := flag.Duration("autotune", 0, "try both prefixes of the obfuscation on the path, keep the one that loses less, and again this often (e.g. 30m; 0=off; needs -obfs). The client tries; on a server this only turns on the reports the client measures by")
 	report := flag.Duration("report", 0, "emit a path scorecard every interval (0 disables). The client emits it; on a server this only turns on the reports the client measures by")
 	mtu := flag.Int("mtu", 1452, "max UDP payload to put on the wire")
 	policy := flag.String("policy", "auto", "reshaping policy: auto|padup|split")
@@ -78,7 +78,7 @@ func main() {
 	reorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn't make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")
 	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver waits for a missing datagram before giving it up and passing on what is held behind it (0 = the default, 40ms)")
 	reorderDepth := flag.Int("reorder-depth", 0, "how many datagrams ahead of a missing one the receiver holds before giving it up without waiting longer (0 = the default, 256; made a power of two)")
-	transport := flag.String("transport", "udp", "wire transport: udp | faketcp | auto. faketcp carries the wire under TCP headers, for paths that discard UDP (Linux as root, or Windows as administrator with WinDivert.dll and WinDivert64.sys beside the executable). auto, on a client, is UDP, and faketcp where it is counted to deliver more (a UDP that loses is tried against it now and then, and one that answers nothing is left at once); on a server it listens on both, which such a client needs. faketcp is incompatible with -tcp-listen.")
+	transport := flag.String("transport", "udp", "wire transport: udp | faketcp | auto. faketcp carries the wire under TCP headers, for paths that discard UDP (Linux as root, or Windows as administrator with WinDivert.dll and WinDivert64.sys beside the executable). auto, on a client, is UDP, and faketcp where it is counted to deliver more (a UDP that loses is tried against it now and then, and one that answers nothing is left at once); on a server it listens on both, which such a client needs.")
 	keepalive := flag.Duration("keepalive", 15*time.Second, "client: keepalive interval (0 disables)")
 	hop := flag.Duration("hop", 0, "client: after about this long (give or take a third) a session that has carried something is left for a new one, from fresh source ports and with a handshake of its own; the new one serves before the old is let go, and streams go on across it. A session is then a flow of minutes to one port, not of days (0: never)")
 	metricsAddr := flag.String("metrics", "", "client: serve metrics at this address (JSON at /, Prometheus at /metrics)")
@@ -100,6 +100,7 @@ func main() {
 	tcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")
 	tcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")
 	routes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; '0.0.0.0/0' = full tunnel, pins the server IPs via the old gateway first; IPv6 ones too, '::/0' for all of it)")
+	linkFor := flag.String("link", "", "server: print what the clients of a server with these settings paste into yamabiko, and exit: a tsubasa:// link with its address, password and disguise and the client's address in the tunnel, or one for each client of -peers. The value is where clients reach the server, HOST, or HOST:PORT where that is another port than -listen has")
 	password := flag.String("password", "", "PSK password (prefer TSUBASA_PASSWORD env)")
 	verbose := flag.Bool("v", false, "verbose logging")
 	showVersion := flag.Bool("version", false, "print the version and the wire protocol it speaks, and exit")
@@ -134,6 +135,27 @@ func main() {
 	}
 	if *tunAddr == "" {
 		log.Fatal("tsubasa-tun: -tun-addr is required (e.g. 10.9.0.1/24)")
+	}
+	if *linkFor != "" {
+		if *mode != "server" {
+			log.Fatal("tsubasa-tun: -link is for -mode server")
+		}
+		s := served{listen: *listen, transport: *transport, obfs: *obfsOn, look: *look, lookSite: *lookSite,
+			tunAddr: *tunAddr, multi: *multi || *clientToClient}
+		s.password, _ = relay.Password(*password) // without one, links says so
+		if *peersPath != "" {
+			d, err := conf.ParseFile(*peersPath)
+			if err != nil {
+				log.Fatalf("tsubasa-tun: %v", err)
+			}
+			s.peers = d
+		}
+		links, err := s.links(*linkFor)
+		if err != nil {
+			log.Fatalf("tsubasa-tun: -link: %v", err)
+		}
+		fmt.Println(strings.Join(links, "\n"))
+		return
 	}
 	var peers []relay.Peer
 	if *peersPath != "" {
@@ -304,6 +326,9 @@ func main() {
 			cfg.Carried = &relay.Carried{Conn: last, PSK: chainKey}
 			log.Printf("tsubasa-tun server: the last hop of chains that carry sessions comes to %s", last.LocalAddr())
 		}
+		if !*streams {
+			relay.WarnPackets("tsubasa-tun", "this server was started without -streams", "add -streams (streams = true in a config file), and use yamabiko at the other end")
+		}
 		err := runTunServer(ctx, dev, cfg, tunServerOptions{
 			listen: *listen, transport: *transport, idle: *idle, gateway: *gateway,
 			tunSubnet: tunSubnet, multi: *multi, tcpListen: *tcpListen,
@@ -319,6 +344,7 @@ func main() {
 	if *server == "" && relays == nil {
 		log.Fatal("tsubasa-tun: -server is required in client mode (or -via, through a chain of relays)")
 	}
+	relay.WarnPackets("tsubasa-tun", "tsubasa-tun has none as a client, whatever the server takes", "use yamabiko here, and -streams at the server")
 	cfg.Calibrate = *calibrate
 	cfg.Calib.DiscoverMTU = *pmtu
 	if *report > 0 {
@@ -461,9 +487,11 @@ func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts t
 		return fmt.Errorf("listen (%s): %w", opts.transport, err)
 	}
 	defer conn.Close()
-	srv := relay.NewTunServer(conn, dev, cfg)
+	var srv *relay.Server
 	if opts.multi {
 		srv = relay.NewMultiTunServer(conn, dev, cfg)
+	} else {
+		srv = relay.NewTunServer(conn, dev, cfg)
 	}
 	log.Printf("tsubasa-tun server [%s]: %s <- wire | %s -> kernel | gateway=%v multi=%v", opts.transport, conn.LocalAddr(), dev.Name(), opts.gateway, opts.multi)
 	return srv.Run(ctx)

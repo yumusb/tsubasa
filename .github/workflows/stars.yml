@@ -1,0 +1,33 @@
+# The chart of stars and forks in the README, drawn anew each day. It is kept on a branch
+# of its own, stats, that only ever has the latest: nothing is added to main's history.
+name: stars
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: stars
+
+jobs:
+  draw:
+    if: github.repository_owner == 'AFK-in-RL'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 .github/stars/draw.py out
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: put it on the stats branch, in place of the last
+        working-directory: out
+        run: |
+          git init -q -b stats
+          git add .
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "stars and forks"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" stats
+        env:
+          GH_TOKEN: ${{ github.token }}

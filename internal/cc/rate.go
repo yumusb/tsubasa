@@ -478,6 +478,7 @@ func (b *Rate) beginCycle(full bool) {
 	// second, fourth, then eighth cycle: each sends a quarter of a round's
 	// worth to be lost.
 	b.skip = !full || (b.fruitless > 0 && b.cycles%(1<<min(b.fruitless, 3)) != 0)
+	b.qProbe = 0
 	b.cyc[b.cycles%4] = cycleFate{n: b.cycles, id: uint8(1 + b.cycles%255), full: !b.skip}
 }
 

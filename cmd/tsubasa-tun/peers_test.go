@@ -3,10 +3,15 @@
 package main
 
 import (
+	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
+	"github.com/AFK-in-RL/tsubasa/crypto"
 )
 
 func TestPeersFile(t *testing.T) {
@@ -98,5 +103,49 @@ func TestPeersFileRefusedClient(t *testing.T) {
 	}
 	if peers[1].Refuse != "" {
 		t.Fatalf("a client without the key is refused: %+v", peers[1])
+	}
+}
+
+// The file read again derives the keys of the passwords that are new, and of
+// no other; one with a fault in it derives none.
+func TestPeersFileReadAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "peers.toml")
+	var asked []string
+	derivePSKs = func(pws ...string) [][]byte {
+		asked = append(asked, pws...)
+		keys := make([][]byte, len(pws))
+		for i, pw := range pws {
+			keys[i] = []byte("key:" + pw)
+		}
+		return keys
+	}
+	defer func() { derivePSKs, derived.keys = crypto.DerivePSKs, nil }()
+	client := func(name, pw, ip string) string {
+		return fmt.Sprintf("[%s]\npassword = %q\nips = [%q]\n", name, pw, ip)
+	}
+	alice, bob := client("alice", "a", "10.9.0.2"), client("bob", "b", "10.9.0.3")
+	for _, step := range []struct{ body, want string }{
+		{alice + bob, "a b"},
+		{alice + bob, ""},
+		{alice + client("bob", "b2", "10.9.0.3") + client("carol", "a", "10.9.0.4"), "b2"},
+		{client("dave", "d", "10.9.0.5") + "[eve]\npassword = \"e\"\n", ""}, // no ips
+		{alice + bob, "b"}, // forgotten when the file no longer had it
+	} {
+		if err := os.WriteFile(path, []byte(step.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		asked = nil
+		peers, err := loadPeers(path)
+		if bad := strings.Contains(step.body, "eve"); bad != (err != nil) {
+			t.Fatalf("%q: %v", step.body, err)
+		}
+		if got := strings.Join(asked, " "); got != step.want {
+			t.Fatalf("%q: derived the keys of %q, want %q", step.body, got, step.want)
+		}
+		for _, p := range peers {
+			if !strings.Contains(step.body, fmt.Sprintf("[%s]\npassword = %q\n", p.Name, strings.TrimPrefix(string(p.PSK), "key:"))) {
+				t.Fatalf("%q: %s has %q", step.body, p.Name, p.PSK)
+			}
+		}
 	}
 }

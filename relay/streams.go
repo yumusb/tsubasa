@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
 	"github.com/AFK-in-RL/tsubasa/link"
 
@@ -67,29 +68,15 @@ type serverStreams struct {
 	path streamPath
 
 	// Used by the connection's goroutine alone, for SendBatch.
-	batch    *batchWriter
-	wires    [][]byte
-	addrs    []*net.UDPAddr
-	sealBufs [][]byte
-	wrapBufs [][]byte
-}
-
-func (st *serverStreams) ensureBatchBufs(n int) {
-	for len(st.sealBufs) < n {
-		st.sealBufs = append(st.sealBufs, make([]byte, 0, maxDatagram))
-		st.wrapBufs = append(st.wrapBufs, make([]byte, 0, maxDatagram))
-	}
+	batch *batchWriter
+	wires [][]byte
+	addrs []*net.UDPAddr
 }
 
 // onStream hands a stream packet to its client's stream connection, starting
 // one for a token not seen before.
 func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event) {
-	s.onStreamPooled(ctx, ss, ev, nil)
-}
-
-func (s *Server) onStreamPooled(ctx context.Context, ss *serverSession, ev link.Event, buf *rstream.RecvBuf) {
 	if !s.cfg.Streams {
-		rstream.PutRecvBuf(buf)
 		if up, ok := ss.upstream().(bareUpstream); ok {
 			up.bareUp(ev.Token, ev.Data) // not a stream of this server's: payload it carries, sent bare
 		}
@@ -109,7 +96,7 @@ func (s *Server) onStreamPooled(ctx context.Context, ss *serverSession, ev link.
 		st = s.newServerStreams(ctx, k, ss, ev.Token)
 	}
 	st.cur.Store(ss)
-	st.conn.ReceivePooled(ev.Data, buf)
+	st.conn.Receive(ev.Data)
 }
 
 // newServerStreams starts the stream connection for a token not seen before
@@ -161,14 +148,13 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 
 func (s *Server) sendStream(st *serverStreams, token uint32, p []byte, filler bool) error {
 	ss := st.cur.Load()
-	st.ensureBatchBufs(1)
-	w, err := ss.link.EncodeStreamTo(st.sealBufs[0], token, p, filler)
+	w, err := ss.link.EncodeStream(token, p, filler)
 	if err != nil {
 		return err
 	}
 	ss.sent.Add(1)
 	peer, _ := ss.snapshot()
-	w, peer = s.outboundTo(ss, w, peer, st.wrapBufs[0])
+	w, peer = s.outbound(ss, w, peer)
 	if bw, ok := s.conn.(bareWriter); ok {
 		_, err = bw.writeBareToUDP(w, peer) // the wire is a chain's: its hops repair no stream packet
 		return err
@@ -177,25 +163,50 @@ func (s *Server) sendStream(st *serverStreams, token uint32, p []byte, filler bo
 	return err
 }
 
+// batchRoom is where a batch's datagrams are built, each in its place from
+// the first byte on the wire to the last: sent, it is another batch's.
+var batchRoom = sync.Pool{New: func() any { return new([64][2048]byte) }}
+
 // sendStreamBatch seals stream packets and sends them in one system call.
 func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte, filler []bool) error {
 	ss := st.cur.Load()
 	ss.sent.Add(1)
 	peer, _ := ss.snapshot()
 	st.wires, st.addrs = st.wires[:0], st.addrs[:0]
-	st.ensureBatchBufs(len(pkts))
+	room := batchRoom.Get().(*[64][2048]byte)
+	defer batchRoom.Put(room)
+	var shape wireShaper
+	if ss.key != nil {
+		shape = ss.key.obf
+	}
+	front := 0 // what goes ahead of the sealed packet, in its place
+	in, inPlace := shape.(*obfs.Obfuscator)
+	if inPlace {
+		front = in.Overhead()
+	}
 	var firstErr error
+	now := time.Now()
 	for i, p := range pkts {
-		w, err := ss.link.EncodeStreamTo(st.sealBufs[i], token, p, filler[i])
+		var b []byte
+		if i < len(room) {
+			b = room[i][:front]
+		} else {
+			b = make([]byte, front)
+		}
+		w, err := ss.link.AppendStream(b, token, p, filler[i], now)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		w, a := s.outboundTo(ss, w, peer, st.wrapBufs[i])
+		st.addrs = append(st.addrs, ss.leaving(w[front:], peer))
+		if inPlace {
+			in.WrapIn(w)
+		} else if shape != nil {
+			w = shape.Wrap(w)
+		}
 		st.wires = append(st.wires, w)
-		st.addrs = append(st.addrs, a)
 	}
 	// Segmented runs go only while the connection loses few packets: a run
 	// is lost whole where a queueing discipline drops it or a burst takes
@@ -441,16 +452,8 @@ type clientStreams struct {
 	token  uint32
 	server string
 	path streamPath
-
-	// Used by the connection's send goroutine alone for zero-alloc Send/SendBatch.
-	sealBufs [][]byte
-	wires    [][]byte
-}
-
-func (cs *clientStreams) ensureSealBufs(n int) {
-	for len(cs.sealBufs) < n {
-		cs.sealBufs = append(cs.sealBufs, make([]byte, 0, maxDatagram))
-	}
+	room []byte // sendStream's
+	wires [][]byte
 }
 
 // streamPath is the account of the path a stream connection's packets go
@@ -634,18 +637,19 @@ func (c *Client) maxStreamPacket() int {
 }
 
 func (c *Client) sendStream(cs *clientStreams, p []byte, filler bool) error {
+	now := time.Now()
 	c.mu.Lock()
 	l, tun := c.link, c.tun
-	c.lastTX = time.Now()
+	c.lastTX = now
 	c.mu.Unlock()
 	if l == nil {
 		return ErrNoStreams
 	}
-	cs.ensureSealBufs(1)
-	w, err := l.EncodeStreamTo(cs.sealBufs[0], cs.token, p, filler)
+	w, err := l.AppendStream(cs.room[:0], cs.token, p, filler, now)
 	if err != nil {
 		return err
 	}
+	cs.room = w
 	c.up.Add(uint64(len(p)))
 	if bw, ok := tun.(bareWire); ok {
 		_, err = bw.writeBare(w) // the wire is a chain's: its hops repair no stream packet
@@ -669,12 +673,18 @@ func (c *Client) sendStreamBatch(cs *clientStreams, pkts [][]byte, filler []bool
 	if l == nil {
 		return ErrNoStreams
 	}
-	cs.ensureSealBufs(len(pkts))
+	room := batchRoom.Get().(*[64][2048]byte)
+	defer batchRoom.Put(room)
 	cs.wires = cs.wires[:0]
 	var totalBytes uint64
 	var firstErr error
+	now := time.Now()
 	for i, p := range pkts {
-		w, err := l.EncodeStreamTo(cs.sealBufs[i], cs.token, p, filler[i])
+		var b []byte
+		if i < len(room) {
+			b = room[i][:0]
+		}
+		w, err := l.AppendStream(b, cs.token, p, filler[i], now)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -715,12 +725,7 @@ func (c *Client) sendStreamBatch(cs *clientStreams, pkts [][]byte, filler []bool
 
 // onStream hands a stream packet from the server to the stream connection.
 func (c *Client) onStream(ev link.Event) {
-	c.onStreamPooled(ev, nil)
-}
-
-func (c *Client) onStreamPooled(ev link.Event, buf *rstream.RecvBuf) {
 	if bare, ok := c.app.(barePort); ok {
-		rstream.PutRecvBuf(buf)
 		bare.bareIn(ev.Token, ev.Data) // not a stream of this client's: payload its application carries, sent bare
 		return
 	}
@@ -729,10 +734,8 @@ func (c *Client) onStreamPooled(ev link.Event, buf *rstream.RecvBuf) {
 	c.streamMu.Unlock()
 	if cs != nil && cs.token == ev.Token {
 		c.down.Add(uint64(len(ev.Data)))
-		cs.conn.ReceivePooled(ev.Data, buf)
-		return
+		cs.conn.Receive(ev.Data)
 	}
-	rstream.PutRecvBuf(buf)
 }
 
 // streamsAfterHandshake keeps the stream connection on the new session: a ping

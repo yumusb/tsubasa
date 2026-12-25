@@ -18,6 +18,7 @@ package faketcp
 import (
 	"encoding/binary"
 	"errors"
+	"math/bits"
 )
 
 // TCP flag bits.
@@ -140,18 +141,39 @@ func parsePacket(b []byte) (segment, error) {
 }
 
 // checksum is the one's-complement Internet checksum over b.
-func checksum(b []byte) uint16 {
-	var sum uint32
-	for i := 0; i+1 < len(b); i += 2 {
-		sum += uint32(binary.BigEndian.Uint16(b[i : i+2]))
+func checksum(b []byte) uint16 { return finish(sum(0, b)) }
+
+// sum adds b to a one's-complement sum, eight bytes at a time and little end
+// first, which only turns the result's two bytes round: finish turns them
+// back. All but the last b of a sum are of even length.
+func sum(s uint64, b []byte) uint64 {
+	var c uint64
+	for ; len(b) >= 64; b = b[64:] {
+		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b), 0)
+		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[8:]), c)
+		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[16:]), c)
+		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[24:]), c)
+		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[32:]), c)
+		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[40:]), c)
+		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[48:]), c)
+		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[56:]), c)
+		s += c
 	}
-	if len(b)%2 == 1 {
-		sum += uint32(b[len(b)-1]) << 8
+	for len(b) > 0 {
+		var last [8]byte
+		n := copy(last[:], b)
+		s, c = bits.Add64(s, binary.LittleEndian.Uint64(last[:]), 0)
+		s += c
+		b = b[n:]
 	}
-	for sum>>16 != 0 {
-		sum = (sum & 0xFFFF) + (sum >> 16)
+	return s
+}
+
+func finish(s uint64) uint16 {
+	for s>>16 != 0 {
+		s = s&0xffff + s>>16
 	}
-	return ^uint16(sum)
+	return ^bits.ReverseBytes16(uint16(s))
 }
 
 // tcpChecksum computes the TCP checksum over the pseudo-header + tcp header+payload.
@@ -159,15 +181,6 @@ func checksum(b []byte) uint16 {
 // (so parse can verify by passing the segment with its checksum in place and nil
 // payload-append — the payload is contiguous in tcp here).
 func tcpChecksum(src, dst [4]byte, tcp, payload []byte) uint16 {
-	var sum uint32
-	add := func(b []byte) {
-		for i := 0; i+1 < len(b); i += 2 {
-			sum += uint32(binary.BigEndian.Uint16(b[i : i+2]))
-		}
-		if len(b)%2 == 1 {
-			sum += uint32(b[len(b)-1]) << 8
-		}
-	}
 	tcpLen := len(tcp)
 	if len(payload) > 0 { // building: tcp is header only, payload separate
 		tcpLen = len(tcp) + len(payload)
@@ -177,16 +190,6 @@ func tcpChecksum(src, dst [4]byte, tcp, payload []byte) uint16 {
 	copy(pseudo[4:8], dst[:])
 	pseudo[9] = 6
 	binary.BigEndian.PutUint16(pseudo[10:12], uint16(tcpLen))
-	add(pseudo[:])
-	if len(payload) > 0 {
-		// building: checksum field in tcp[16:18] is currently 0
-		add(tcp)
-		add(payload)
-	} else {
-		add(tcp) // verifying: tcp includes header+payload with checksum in place
-	}
-	for sum>>16 != 0 {
-		sum = (sum & 0xFFFF) + (sum >> 16)
-	}
-	return ^uint16(sum)
+	// building: tcp's checksum field is still 0; verifying: it is in place
+	return finish(sum(sum(sum(0, pseudo[:]), tcp), payload))
 }

@@ -60,6 +60,7 @@ type careful struct {
 	maxRTT   time.Duration
 	outcome  string // for Stats: "jumped", "retreated", "not used: ..."
 	jumpedAt time.Time
+	seeded   bool // jump assumed hint.Loss before any path sample arrived
 }
 
 const (
@@ -120,7 +121,18 @@ func (b *Rate) crFate(delivered, lost float64) {
 
 func (b *Rate) crJudge() {
 	cr := &b.cr
-	if cr.state != crValidating || cr.fate.lost+cr.fate.delivered < cr.sent-0.5 || cr.fate.lost+cr.fate.delivered == 0 {
+	if cr.state != crValidating {
+		return
+	}
+	if cr.sent == 0 {
+		if cr.seeded && b.fateRuns == 1 {
+			b.lossDown, b.fateRuns, cr.seeded = 0, 0, false
+		}
+		b.retreat(0)
+		cr.state, cr.outcome = crDone, "not used: nothing sent"
+		return
+	}
+	if cr.fate.lost+cr.fate.delivered < cr.sent-0.5 {
 		return
 	}
 	loss := cr.fate.lost / (cr.fate.lost + cr.fate.delivered)
@@ -150,7 +162,7 @@ func (b *Rate) jump(r Resume, rtt time.Duration) {
 		b.minRTT = rtt
 	}
 	if r.Loss > 0 && b.fateRuns == 0 {
-		b.lossDown, b.fateRuns = r.Loss, 1
+		b.lossDown, b.fateRuns, b.cr.seeded = r.Loss, 1, true
 	}
 	b.mode, b.pacingGain, b.cwndGain = bbrStartup, 1, 2
 	b.hold = true

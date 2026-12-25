@@ -129,8 +129,20 @@ TEXT ·mulAddGFNI(SB), NOSPLIT, $0-32
 	MOVQ dst+8(FP), DI
 	MOVQ src+16(FP), SI
 	MOVQ n+24(FP), CX
+	MOVQ CX, BX
+	ANDQ $31, BX
+	JZ   gaddwhole
+	VMOVDQU        -32(SI)(CX*1), Y1
+	VGF2P8AFFINEQB $0, Y0, Y1, Y1
+	LEAQ           last<>(SB), DX
+	VPAND          (DX)(BX*1), Y1, Y1
+	VPXOR          -32(DI)(CX*1), Y1, Y1
+	VMOVDQU        Y1, -32(DI)(CX*1)
+	SUBQ           BX, CX
 
-gaddloop:
+gaddwhole:
+	TESTQ $32, CX
+	JZ    gaddloop
 	VMOVDQU        (SI), Y1
 	VGF2P8AFFINEQB $0, Y0, Y1, Y1
 	VPXOR          (DI), Y1, Y1
@@ -138,7 +150,23 @@ gaddloop:
 	ADDQ           $32, SI
 	ADDQ           $32, DI
 	SUBQ           $32, CX
+	JZ             gadddone
+
+gaddloop:
+	VMOVDQU        (SI), Y1
+	VMOVDQU        32(SI), Y2
+	VGF2P8AFFINEQB $0, Y0, Y1, Y1
+	VGF2P8AFFINEQB $0, Y0, Y2, Y2
+	VPXOR          (DI), Y1, Y1
+	VPXOR          32(DI), Y2, Y2
+	VMOVDQU        Y1, (DI)
+	VMOVDQU        Y2, 32(DI)
+	ADDQ           $64, SI
+	ADDQ           $64, DI
+	SUBQ           $64, CX
 	JNZ            gaddloop
+
+gadddone:
 	VZEROUPPER
 	RET
 
@@ -232,3 +260,57 @@ wmultail:
 wmuldone:
 	VZEROUPPER
 	RET
+
+// func coeffs512(dst *byte, n int, x uint64)
+// fillCoeffsMixed eight words at a time: n bytes, not none, of splitmix64's
+// words after x, and 1 for each that is 0.
+TEXT ·coeffs512(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ n+8(FP), CX
+	MOVQ $0x9e3779b97f4a7c15, AX
+	VPBROADCASTQ AX, Z0
+	VPMULLQ steps<>(SB), Z0, Z1
+	VPADDQ.BCST x+16(FP), Z1, Z1
+	VPSLLQ $3, Z0, Z0
+	MOVQ $0xbf58476d1ce4e5b9, AX
+	VPBROADCASTQ AX, Z2
+	MOVQ $0x94d049bb133111eb, AX
+	VPBROADCASTQ AX, Z3
+	MOVL $1, AX
+	VPBROADCASTB AX, Z4
+	MOVQ $-1, R8
+	KMOVQ R8, K1
+
+loop:
+	CMPQ CX, $64
+	JAE  whole
+	BZHIQ CX, R8, R8
+	KMOVQ R8, K1
+
+whole:
+	VPSRLQ $30, Z1, Z5
+	VPXORQ Z1, Z5, Z5
+	VPMULLQ Z2, Z5, Z5
+	VPSRLQ $27, Z5, Z6
+	VPXORQ Z6, Z5, Z5
+	VPMULLQ Z3, Z5, Z5
+	VPSRLQ $31, Z5, Z6
+	VPXORQ Z6, Z5, Z5
+	VPMAXUB Z4, Z5, Z5
+	VMOVDQU8 Z5, K1, (DI)
+	VPADDQ Z0, Z1, Z1
+	ADDQ $64, DI
+	SUBQ $64, CX
+	JA   loop
+	VZEROUPPER
+	RET
+
+DATA steps<>+0(SB)/8, $1
+DATA steps<>+8(SB)/8, $2
+DATA steps<>+16(SB)/8, $3
+DATA steps<>+24(SB)/8, $4
+DATA steps<>+32(SB)/8, $5
+DATA steps<>+40(SB)/8, $6
+DATA steps<>+48(SB)/8, $7
+DATA steps<>+56(SB)/8, $8
+GLOBL steps<>(SB), RODATA|NOPTR, $64

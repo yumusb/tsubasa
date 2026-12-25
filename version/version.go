@@ -29,7 +29,7 @@ var Version = "310-dev"
 
 // String is the line a command prints for -version. Its last item is what does
 // the error correction's arithmetic on this processor (gfni512, gfni, avx2,
-// neon-eor3, neon, or table when none of them is there).
+// ssse3, neon-eor3, neon, or table when none of them is there).
 func String(command string) string {
 	return fmt.Sprintf("%s %s (wire protocol %d; %s %s/%s; fec %s)", command, Version, crypto.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH, fec.Kernel())
 }

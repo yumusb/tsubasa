@@ -694,10 +694,17 @@ func TestBatchedSending(t *testing.T) {
 	var calls, pkts atomic.Int64
 	batched := func(c *Config) {
 		send := c.Send
+		last := uint64(0)
 		c.SendBatch = func(ps [][]byte, filler []bool) error {
 			calls.Add(1)
 			pkts.Add(int64(len(ps)))
 			for i, p := range ps {
+				// Every one is still what was built, after all of them were.
+				pn, _, _, err := parsePacketInto(p, nil)
+				if err != nil || pn != 0 && pn <= last {
+					t.Errorf("packet %d of %d is number %d, after %d: %v", i+1, len(ps), pn, last, err)
+				}
+				last = max(last, pn)
 				_ = send(p, filler[i])
 			}
 			return nil
@@ -1638,6 +1645,131 @@ func TestThePathIsToldHowLongThePacingHeldTheSenderBack(t *testing.T) {
 	c.sendAll(t0.Add(12 * time.Millisecond))
 	if k := w.est.View().Keep; k < 12*time.Millisecond {
 		t.Fatalf("held back 12 ms with data and room, and the path keeps %v for it", k)
+	}
+}
+
+// Trailing data that arrives after a stream is closed locally triggers a reset,
+// and must still be credited as received and consumed so the peer's connection
+// window is not permanently short by that segment.
+func TestTrailingDataAfterCloseCreditsConnectionWindow(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	c := newConn(Config{})
+	s := c.peerStream(1)
+	if s == nil {
+		t.Fatal("peerStream(1) returned nil")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	seg := make([]byte, 1200)
+	c.onStreamData(s, 0, seg, true)
+	c.queueWindowUpdates(now)
+
+	check := func(stage string) {
+		t.Helper()
+		s.mu.Lock()
+		recvHigh, consumed, readLen, resetSent := s.recvHigh, s.consumed, s.readQ.len(), s.resetSent
+		s.mu.Unlock()
+		if recvHigh != 1200 || c.connRecvd != 1200 || consumed != 1200 || c.connConsumed != 1200 {
+			t.Fatalf("%s: recvHigh=%d connRecvd=%d consumed=%d connConsumed=%d, want all 1200",
+				stage, recvHigh, c.connRecvd, consumed, c.connConsumed)
+		}
+		if readLen != 0 {
+			t.Fatalf("%s: readQ len = %d, want 0", stage, readLen)
+		}
+		if !resetSent {
+			t.Fatalf("%s: resetSent = false, want true", stage)
+		}
+		resets := 0
+		for _, f := range c.ctrl {
+			if f.typ == fReset && f.id == 1 && f.code == resetStopped {
+				resets++
+			}
+		}
+		if resets != 1 {
+			t.Fatalf("%s: queued resets = %d, want 1", stage, resets)
+		}
+	}
+	check("after trailing segment")
+
+	// A duplicate copy of the same segment must not double-count or emit another reset.
+	c.onStreamData(s, 0, seg, true)
+	c.queueWindowUpdates(now)
+	check("after duplicate trailing segment")
+}
+
+// When a stream is blocked at its flow-control window, sendAll still offers its
+// backlog to the path estimator, which can start Careful Resume while zero
+// packets go out. Once MAX_DATA unblocks the stream after minRTT, Careful
+// Resume must retreat cleanly rather than staying stuck in "jumped".
+func TestCarefulResumeUnblocksAfterWindowStall(t *testing.T) {
+	w := newWay()
+	var dataSent int
+	var sendNow time.Time
+	cfg := Config{
+		Client: true,
+		Send: func(p []byte, filler bool) error {
+			ctr := w.sent(len(p), sendNow, filler)
+			w.arrived(ctr, len(p), sendNow.Add(50*time.Millisecond))
+			if !filler {
+				dataSent++
+			}
+			return nil
+		},
+		MaxPacket: func() int { return 1200 },
+		Resume:    &cc.Resume{Bandwidth: 4e6, MinRTT: 100 * time.Millisecond, Loss: 0.1},
+	}
+	w.config(&cfg, newWay())
+	c := newConn(cfg)
+
+	t0 := time.Now().Add(-500 * time.Millisecond)
+
+	// Establish minRTT = 100 ms via a filler packet.
+	ctr := w.sent(64, t0, true)
+	w.arrived(ctr, 64, t0.Add(50*time.Millisecond))
+	w.owe(false)
+	w.est.OnAck(*w.report(t0.Add(50 * time.Millisecond)), t0.Add(100*time.Millisecond))
+
+	// Put a stream at its 8 MiB peer window with 64 KiB queued.
+	s, _ := c.Open("x:1")
+	s.mu.Lock()
+	s.openSent = true
+	s.sendNext = defaultStreamWindow
+	s.peerMax = defaultStreamWindow
+	s.heardAt = defaultStreamWindow
+	s.sendQ.push(make([]byte, 64<<10))
+	s.mu.Unlock()
+	c.connSent = defaultStreamWindow
+
+	sendNow = t0.Add(100 * time.Millisecond)
+	c.look()
+	c.sendAll(sendNow)
+	if dataSent != 0 {
+		t.Fatalf("sent %d data packets while blocked at stream window, want 0", dataSent)
+	}
+	if got := w.est.View().Resume; got != "jumped" {
+		t.Fatalf("after blocked Offer: Resume = %q, want jumped", got)
+	}
+
+	// More than minRTT later, MAX_DATA opens the stream window and data flows.
+	unblockAt := time.Now()
+	c.onFrames([]frame{{typ: fMaxData, id: s.id, max: 2 * defaultStreamWindow}}, unblockAt)
+	sendNow = unblockAt
+	c.look()
+	c.sendAll(unblockAt)
+	if dataSent == 0 {
+		t.Fatal("no data packets sent after MAX_DATA opened stream window")
+	}
+	w.owe(false)
+	w.est.OnAck(*w.report(unblockAt.Add(50 * time.Millisecond)), unblockAt.Add(100*time.Millisecond))
+
+	v := w.est.View()
+	if v.Resume != "not used: nothing sent" {
+		t.Fatalf("after unblocking and acking: Resume = %q, want %q", v.Resume, "not used: nothing sent")
+	}
+	if v.LossKnown || v.LossFactor != 1 {
+		t.Fatalf("after empty validation retreat: LossKnown=%v LossFactor=%v, want false and 1", v.LossKnown, v.LossFactor)
 	}
 }
 

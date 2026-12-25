@@ -289,6 +289,7 @@ func (s *Stream) sendLimit(left uint64) uint64 {
 func (s *Stream) takeBytes(b []byte, n uint64) []byte {
 	b = s.sendQ.appendAt(b, 0, int(n))
 	s.sendQ.discard(int(n))
+	s.sendQ.ahead(int(n)) // the next packet takes as much
 	s.sendNext += n
 	s.unacked += n
 	if !s.fed {
@@ -378,17 +379,28 @@ type segment struct {
 
 // keepSegment keeps a copy of data at off, in order of offset: the longest
 // copy of what starts at an offset.
-func (s *Stream) keepSegment(off uint64, data []byte) {
+func (s *Stream) keepSegment(off uint64, data []byte, spare *buffers) {
 	i := sort.Search(len(s.segs), func(i int) bool { return s.segs[i].off >= off })
 	if i < len(s.segs) && s.segs[i].off == off {
 		if len(s.segs[i].b) < len(data) {
-			s.segs[i].b = append([]byte(nil), data...)
+			s.segs[i].b = append(segmentRoom(len(data), spare), data...)
 		}
 		return
 	}
 	s.segs = append(s.segs, segment{})
 	copy(s.segs[i+1:], s.segs[i:])
-	s.segs[i] = segment{off, append([]byte(nil), data...)}
+	s.segs[i] = segment{off, append(segmentRoom(len(data), spare), data...)}
+}
+
+// wholeBuffer is how long a segment is to be given a packet's buffer: many
+// shorter ones would hold many times their length.
+const wholeBuffer = 1024
+
+func segmentRoom(n int, spare *buffers) []byte {
+	if n < wholeBuffer {
+		return nil
+	}
+	return spare.get(n)
 }
 
 // deliverLocked appends bytes that continue the stream in order.
