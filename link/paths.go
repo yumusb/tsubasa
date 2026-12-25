@@ -212,6 +212,14 @@ type pathSet struct {
 	lastEval time.Time
 	lastData atomic.Int64 // unix nanoseconds of the last application datagram
 
+	// Steady-path stability state (all under mu): prevents a loaded stream
+	// path (carrying BBR traffic) from being evicted by idle keepalive-only
+	// paths before load-induced loss is measured, and carries the learned rate
+	// over via Careful Resume when steady does switch. (From yamabiko-slugger 51a1034)
+	steadyAt       time.Time
+	steadyOnTrust  bool
+	steadyPromised float64
+
 	// What carrying the session's traffic costs a path, as it was last seen
 	// to: of what a path taken up had delivered with nothing on it, the
 	// share it lost with the traffic on it. Behind a limiter every path
@@ -279,11 +287,77 @@ func (ps *pathSet) pickSteady() uint8 {
 }
 
 // steadyLocked chooses the steady path again from the candidates and the new
-// active set: the one in use while it is still active, else the active one
-// that loses least, then has the shortest round trip.
-func (ps *pathSet) steadyLocked(cands []candidate, active []uint8) {
-	if isActive(active, uint8(ps.steady.Load())) {
+// active set: the one in use while it is still active (or while carrying stream
+// traffic and not dead / not clearly beaten after load-loss compensation), else
+// the best active candidate, carrying its learned rate over via Careful Resume.
+// Caller holds l.ps.mu.
+func (l *Link) steadyLocked(cands []candidate, active []uint8, now time.Time) {
+	ps := &l.ps
+	cur := uint8(ps.steady.Load())
+	var curCand candidate
+	haveCur := false
+	for _, c := range cands {
+		if c.id == cur {
+			curCand = c
+			haveCur = true
+			break
+		}
+	}
+	curEst := l.paths[cur].est
+	curView := curEst.View()
+	carryingStream := curView.Told && (curView.Bandwidth > 0 || curView.Delivered > 0)
+	if carryingStream && ps.steadyAt.IsZero() {
+		ps.steadyAt = now
+	}
+	if ps.steadyOnTrust {
+		if with, n := curEst.LossSince(int(cur)); n >= ps.judge() {
+			ps.load, ps.loadRate = max(1-(1-with)/max(1-ps.steadyPromised, 1e-9), 0), ps.rate
+			ps.steadyOnTrust = false
+		}
+	}
+	if isActive(active, cur) {
 		return
+	}
+	if haveCur && !curCand.dead && carryingStream {
+		const (
+			steadyStartupGrace = 8 * time.Second
+			steadyDwellMin     = 4 * time.Second
+			steadyCatastrophic = 0.35
+		)
+		age := now.Sub(ps.steadyAt)
+		catastrophic := curCand.known && curCand.loss >= steadyCatastrophic
+		if !catastrophic {
+			if (!curView.Filled && age < steadyStartupGrace) || ps.steadyOnTrust || age < steadyDwellMin {
+				return
+			}
+			load := ps.loadNow()
+			if curView.LossKnown && curCand.known && curCand.loss > curView.LossBelow {
+				inferred := max(1-(1-curCand.loss)/max(1-curView.LossBelow, 1e-9), 0)
+				if inferred > load {
+					load = inferred
+				}
+			}
+			var bestChallenger candidate
+			haveChallenger := false
+			for _, c := range cands {
+				if c.id == cur || !isActive(active, c.id) || !c.known || c.dead {
+					continue
+				}
+				adj := c
+				if load > 0 && l.paths[c.id].est.View().Bandwidth < curView.Bandwidth*0.25 {
+					adj = c.loaded(load)
+				}
+				if clearlyBetter(adj, curCand) && (!haveChallenger || adj.loss < bestChallenger.loss || (adj.loss == bestChallenger.loss && adj.rtt < bestChallenger.rtt)) {
+					bestChallenger = c
+					haveChallenger = true
+				}
+			}
+			if !haveChallenger {
+				return
+			}
+			l.switchSteadyLocked(cur, bestChallenger, curView, now)
+			return
+		}
 	}
 	best, found := active[0], false
 	var bc candidate
@@ -295,7 +369,37 @@ func (ps *pathSet) steadyLocked(cands []candidate, active []uint8) {
 			best, bc, found = c.id, c, true
 		}
 	}
-	ps.steady.Store(uint32(best))
+	if !found {
+		bc = candidate{id: best}
+	}
+	l.switchSteadyLocked(cur, bc, curView, now)
+}
+
+func (l *Link) switchSteadyLocked(old uint8, next candidate, oldView cc.View, now time.Time) {
+	ps := &l.ps
+	if next.id == old {
+		return
+	}
+	ps.steady.Store(uint32(next.id))
+	ps.steadyAt = now
+	if next.known && l.paths[next.id].est.View().Bandwidth < oldView.Bandwidth*0.25 {
+		ps.steadyOnTrust = true
+		ps.steadyPromised = next.loss
+		l.paths[next.id].est.Mark(int(next.id))
+	} else {
+		ps.steadyOnTrust = false
+	}
+	if oldView.Bandwidth > 0 && oldView.MinRTT > 0 && l.paths[next.id].est.View().Bandwidth < oldView.Bandwidth*0.5 {
+		r, ok := l.paths[old].est.Retained()
+		if !ok {
+			seen, _ := l.paths[old].est.Loss()
+			r = cc.Resume{Bandwidth: oldView.Bandwidth, MinRTT: oldView.MinRTT, Seen: seen}
+			if oldView.LossKnown {
+				r.Loss = oldView.LossBelow
+			}
+		}
+		l.paths[next.id].est.Resume(r)
+	}
 }
 
 func isActive(active []uint8, id uint8) bool {
@@ -438,13 +542,29 @@ func choose(cands []candidate, current []uint8, carry int, load float64) []uint8
 		}
 		return chooseFew(measured, held, isCurrent, margin, carry, load)
 	}
+	// When an idle path looks cleaner than active paths, compare active paths
+	// against the idle path's expected loss under load (and keep onTrust paths
+	// while their loaded loss is still being measured).
+	baseLoss := best.loss
+	if !isCurrent(best.id) && load > 0 {
+		baseLoss = best.loaded(load).loss
+		if m := lossMarginRel * baseLoss; m > margin {
+			margin = m
+		}
+	}
 	out := []uint8{best.id}
 	for _, c := range measured[1:] {
 		lossLimit, rttLimit := margin, LeastDelay
+		refLoss := best.loss
 		if isCurrent(c.id) {
 			lossLimit, rttLimit = 2*margin, rttStay
+			refLoss = baseLoss
+			if c.onTrust {
+				out = append(out, c.id)
+				continue
+			}
 		}
-		if c.atBest() <= best.loss+lossLimit && c.rtt <= best.rtt+rttLimit {
+		if c.atBest() <= refLoss+lossLimit && c.rtt <= best.rtt+rttLimit {
 			out = append(out, c.id)
 		}
 	}
@@ -657,7 +777,12 @@ func (l *Link) evaluatePaths(now time.Time) {
 		}
 	}
 	ps.active.Store(&next)
-	ps.steadyLocked(cands, next)
+	l.steadyLocked(cands, next, now)
+	if curSteady := uint8(ps.steady.Load()); !isActive(next, curSteady) {
+		kept := append(append([]uint8(nil), next...), curSteady)
+		sort.Slice(kept, func(i, j int) bool { return kept[i] < kept[j] })
+		ps.active.Store(&kept)
+	}
 }
 
 // loadNow is what carrying the session's traffic costs a path at the rate
@@ -1125,6 +1250,8 @@ func (l *Link) resetPathLocked(path uint8) {
 		ps.active.Store(&next)
 		if uint8(ps.steady.Load()) == path {
 			ps.steady.Store(uint32(next[0]))
+			ps.steadyOnTrust = false
+			ps.steadyAt = time.Time{}
 		}
 	}
 }

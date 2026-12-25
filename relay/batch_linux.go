@@ -196,30 +196,32 @@ const (
 
 // enableUDPGRO turns on Linux UDP_GRO (coalescing consecutive datagrams in the
 // kernel into a single sk_buff up to 64 KiB) when the kernel supports it.
-func enableUDPGRO(uc *net.UDPConn) {
+func enableUDPGRO(uc *net.UDPConn) bool {
 	rc, err := uc.SyscallConn()
 	if err != nil {
-		return
+		return false
 	}
-	_ = rc.Control(func(fd uintptr) {
-		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1)
-	})
+	var refused error
+	if err := rc.Control(func(fd uintptr) {
+		refused = unix.SetsockoptInt(int(fd), unix.SOL_UDP, unix.UDP_GRO, 1)
+	}); err != nil || refused != nil {
+		return false
+	}
+	return true
 }
 
 // parseGROSize extracts the UDP_GRO segment size (bytes) from a received
-// message's control data, or 0 if the datagram was not coalesced.
+// message's control data without allocating, or 0 if not coalesced.
 func parseGROSize(oob []byte) int {
-	if len(oob) == 0 {
-		return 0
-	}
-	scms, err := unix.ParseSocketControlMessage(oob)
-	if err != nil {
-		return 0
-	}
-	for _, scm := range scms {
-		if scm.Header.Level == unix.SOL_UDP && scm.Header.Type == unix.UDP_GRO && len(scm.Data) >= 2 {
-			return int(binary.NativeEndian.Uint16(scm.Data[:2]))
+	for len(oob) >= unix.SizeofCmsghdr {
+		h, data, rest, err := unix.ParseOneSocketControlMessage(oob)
+		if err != nil {
+			return 0
 		}
+		if h.Level == unix.SOL_UDP && h.Type == unix.UDP_GRO && len(data) >= 2 {
+			return int(binary.NativeEndian.Uint16(data))
+		}
+		oob = rest
 	}
 	return 0
 }
