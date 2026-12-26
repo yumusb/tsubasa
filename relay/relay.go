@@ -3057,7 +3057,10 @@ func (c *Client) install(d dialed) {
 		// this makes the switch genuinely lossless.
 		go c.drainOld(old, oldLink)
 	}
-	if haveCalib || shorter { // restore shaping immediately on the fresh session
+	// A watched UDP path can skip active calibration. Tell the server about
+	// a smaller configured payload limit before it sends the first stream.
+	smallUDP := !d.underTCP && l.Has(crypto.Cap312) && c.cfg.MaxWire > 0 && c.cfg.MaxWire < 1452
+	if haveCalib || shorter || smallUDP {
 		c.size(l, tun, d.underTCP)
 	}
 	if !haveCalib && c.cal != nil && !l.Has(crypto.Cap312) {

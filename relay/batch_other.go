@@ -6,6 +6,8 @@ package relay
 
 import "net"
 
+func routePayload(*net.UDPAddr) int { return 0 }
+
 // batchWriter is Linux's sendmmsg; elsewhere there is none and datagrams go
 // one at a time.
 type batchWriter struct{}

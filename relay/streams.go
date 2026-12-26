@@ -79,6 +79,7 @@ type serverStreams struct {
 
 	// Used by the connection's goroutine alone, for SendBatch.
 	batch *batchWriter
+	wire  streamWire
 	wires [][]byte
 	addrs []*net.UDPAddr
 }
@@ -143,7 +144,7 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 			Client:       false,
 			Send:         func(path uint8, p []byte, filler bool) error { return s.sendStream(st, path, token, p, filler) },
 			SendBatch:    sendBatch,
-			MaxPacket:    func() int { return st.cur.Load().link.MaxStreamPayload(token) },
+			MaxPacket:    func() int { return st.cur.Load().link.MaxStreamPayloadAt(token, int(st.wire.limit.Load())) },
 			Overhead:     overhead,
 			Paths:        func(room []rstream.Path) ([]rstream.Path, int) { return st.path.of(st.cur.Load().link, room) },
 			Reporting:    func(path uint8, again bool) { st.cur.Load().link.ReportNow(path, again) },
@@ -259,11 +260,24 @@ func (s *Server) sendStreamBatch(st *serverStreams, path uint8, token uint32, pk
 		w = ss.shaper(s.underTCP(to)).WrapIn(w, wrapRoom)
 		st.wires, st.addrs = append(st.wires, w), append(st.addrs, to)
 	}
+	if len(st.addrs) == 0 {
+		return firstErr
+	}
+	to := st.addrs[0]
+	if !s.underTCP(to) {
+		st.wire.observe(now, to, ss.link, path, len(st.wires))
+	}
 	if err := st.batch.write(st.wires, st.addrs, ss.link.PeerAnnounced(crypto.Cap312)); err != nil {
+		if errors.Is(err, syscall.EMSGSIZE) && !s.underTCP(to) {
+			st.wire.tooLarge(now, to, st.wires)
+		}
 		return err
 	}
 	if err := st.batch.takeRefusal(); err != nil {
-		s.cfg.logf("UDP segmentation offload refused (%v): sending stream packets one message each", err)
+		if errors.Is(err, syscall.EMSGSIZE) {
+			st.wire.tooLarge(now, to, st.wires)
+		}
+		s.cfg.logf("UDP segmentation refused (%v), stream wire limit %d", err, st.wire.limit.Load())
 	}
 	clear(st.wires)
 	clear(st.addrs)

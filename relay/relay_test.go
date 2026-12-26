@@ -654,6 +654,39 @@ func TestSelfCalibrationDiscoversWindow(t *testing.T) {
 		win.Lo, win.Hi, tap.droppedCount())
 }
 
+// A fresh IPv4 session may skip calibration, but the return path must
+// already respect the smaller payload ceiling requested by the client.
+func TestConfiguredMaxWireOnFirstSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cfg := Config{PSK: crypto.DerivePSK("first session wire size test key"), MaxWire: 1452}
+	socket := udpListen(t)
+	defer socket.Close()
+	server := NewServer(socket, startEcho(ctx, t), cfg)
+	go server.Run(ctx)
+
+	local := udpListen(t)
+	defer local.Close()
+	cfg.MaxWire = 1360
+	client := NewClient(local, socket.LocalAddr().(*net.UDPAddr), cfg, 0)
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var got int
+	for ctx.Err() == nil {
+		server.mu.Lock()
+		for _, session := range server.sessions {
+			got = session.link.Params().MaxWire
+		}
+		server.mu.Unlock()
+		if got == cfg.MaxWire {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("server MaxWire = %d, want %d", got, cfg.MaxWire)
+}
+
 // TestPMTUDiscovery runs calibration through a path that drops a [340,540] window
 // AND any datagram larger than 1100 bytes (a stand-in for a path that would have
 // to fragment, which the length filters then drop). The client should discover

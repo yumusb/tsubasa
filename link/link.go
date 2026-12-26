@@ -940,15 +940,26 @@ func (l *Link) StreamOverhead() (sealed, wire int) {
 	return l.sess.Overhead() + hdr, l.around() + hdr
 }
 
+// StreamWireLimit excludes the extra reservation made for non-stream FEC.
+func (l *Link) StreamWireLimit() int {
+	l.pmu.RLock()
+	defer l.pmu.RUnlock()
+	return l.baseMaxWire
+}
+
 // MaxStreamPayload is the largest stream-layer packet of the connection token names that
 // one datagram carries.
-func (l *Link) MaxStreamPayload(token uint32) int { return l.mostIn(l.streamHdr(token)) }
+func (l *Link) MaxStreamPayload(token uint32) int { return l.MaxStreamPayloadAt(token, 0) }
 
-// mostIn is the most that a frame with a header of hdr bytes carries in one datagram: up to
-// the path's MTU, or below the forbidden window when the window reaches it.
-func (l *Link) mostIn(hdr int) int {
+// MaxStreamPayloadAt also respects a locally measured UDP payload ceiling.
+// Keep the peer's own limit intact so a later route change can raise ours.
+func (l *Link) MaxStreamPayloadAt(token uint32, ceiling int) int {
+	hdr := l.streamHdr(token)
 	p := l.wholeParams(hdr)
 	top := p.MaxWire
+	if ceiling > 0 && ceiling < top && (ceiling > p.Win.Hi || p.Win.Lo > p.Overhead+hdr+256) {
+		top = ceiling
+	}
 	if p.Win.Hi >= p.Win.Lo && p.Win.Hi > 0 && p.Win.Hi >= top {
 		top = p.Win.Lo - 1
 	}
