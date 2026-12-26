@@ -36,7 +36,7 @@ type batchWriter struct {
 	noGSO bool   // the socket refused segmentation: plain messages from now on
 	// refused is why, until the caller has logged it (takeRefusal).
 	refused  error
-	retryGSO time.Time
+	gsoRetry gsoBackoff
 
 	// A server on several ports (PortSet): a writer for each socket, and a
 	// datagram goes by the one its flow came to.
@@ -110,12 +110,12 @@ func (b *batchWriter) write(bufs [][]byte, addrs []*net.UDPAddr, joined bool) er
 		}
 		return nil
 	}
+	now := time.Now()
 	if b.noGSO {
-		if b.retryGSO.IsZero() || time.Now().Before(b.retryGSO) {
+		if !b.gsoRetry.ready(now) {
 			return b.send(bufs, addrs, 0)
 		}
 		b.noGSO = false
-		b.retryGSO = time.Time{}
 	}
 	err := b.send(bufs, addrs, gsoMaxSegments)
 	if err != nil && !b.noGSO && gsoRefused(err) {
@@ -124,12 +124,12 @@ func (b *batchWriter) write(bufs [][]byte, addrs []*net.UDPAddr, joined bool) er
 		err2 := b.send(bufs, addrs, 0)
 		if err2 == nil {
 			b.noGSO, b.refused = true, err
-			// A size refusal belongs to the current route, not the socket.
-			if errors.Is(err, unix.EMSGSIZE) {
-				b.retryGSO = time.Now().Add(time.Second)
-			}
+			b.gsoRetry.failed(now)
 		}
 		return err2
+	}
+	if err == nil {
+		b.gsoRetry.succeeded()
 	}
 	return err
 }
@@ -263,10 +263,11 @@ type batchReadUDP struct {
 
 	lastDeadline atomic.Int64 // unix nanos of the last deadline applied to uc
 
-	wmu   sync.Mutex
-	wmsgs []ipv4.Message
-	woob  []byte
-	noGSO bool
+	wmu      sync.Mutex
+	wmsgs    []ipv4.Message
+	woob     []byte
+	noGSO    bool
+	gsoRetry gsoBackoff
 }
 
 func wrapBatchRead(c wireConn) wireConn {
@@ -361,16 +362,35 @@ func (b *batchReadUDP) WriteBatch(pkts [][]byte) error {
 	}
 	b.wmu.Lock()
 	defer b.wmu.Unlock()
+	now := time.Now()
 	if !b.noGSO {
 		err := b.sendBatchLocked(pkts, true)
 		if err != nil && gsoRefused(err) {
 			err2 := b.sendBatchLocked(pkts, false)
 			if err2 == nil {
 				b.noGSO = true
+				b.gsoRetry.failed(now)
 			}
 			return err2
 		}
+		if err == nil {
+			b.gsoRetry.succeeded()
+		}
 		return err
+	}
+	if b.gsoRetry.ready(now) {
+		b.noGSO = false
+		err := b.sendBatchLocked(pkts, true)
+		if err == nil {
+			b.gsoRetry.succeeded()
+			return nil
+		}
+		if !gsoRefused(err) {
+			b.noGSO = true
+			return err
+		}
+		b.noGSO = true
+		b.gsoRetry.failed(now)
 	}
 	return b.sendBatchLocked(pkts, false)
 }
