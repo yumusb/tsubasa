@@ -4,8 +4,6 @@ package netcfg
 
 import (
 	"encoding/json"
-	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 )
@@ -77,60 +75,12 @@ func (j *routeJournal) save(routes []routeSpec) error {
 
 func (j *routeJournal) clear() { _ = os.Remove(j.Path) }
 
-// installRoutesJournaled is installRoutes for a process that may die before it
-// reverts: it first removes what a journal says an earlier run left behind, then
-// journals what it is about to add. j == nil is installRoutes.
-func installRoutesJournaled(j *routeJournal, wanted []routeSpec, snapshot routeSnapshot, write routeWriter) (func(), error) {
-	if j == nil {
-		return installRoutes(wanted, snapshot, write)
+// journal is the journal of one kind of the tunnel's routes, nil where there can be none.
+func (t *routeTable) journal(kind string) *routeJournal {
+	if t.dir == "" {
+		return nil
 	}
-	now, err := snapshot()
-	if err != nil {
-		return nil, fmt.Errorf("read routes before install: %w", err)
-	}
-	if left, ok := j.load(); ok {
-		var stale []routeSpec
-		for _, r := range left {
-			if now[r] {
-				stale = append(stale, r)
-			}
-		}
-		if len(stale) > 0 {
-			if err := write(stale, true); err != nil {
-				return nil, fmt.Errorf("remove %d routes left by a run that did not exit cleanly: %w", len(stale), err)
-			}
-			log.Printf("netcfg: removed %d routes left by a run that did not exit cleanly", len(stale))
-			for _, r := range stale {
-				delete(now, r)
-			}
-		}
-	}
-	j.clear() // also one from another boot, or one that does not parse
-
-	seen := make(map[routeSpec]bool)
-	var mine []routeSpec
-	for _, r := range wanted {
-		if !now[r] && !seen[r] { // what is there already is not this run's, and never goes in the journal
-			mine = append(mine, r)
-			seen[r] = true
-		}
-	}
-	if len(mine) > 0 {
-		if err := j.save(mine); err != nil {
-			// Without a journal the routes are still installed and still reverted
-			// on a clean exit; only the recovery after a kill is lost. Say so.
-			log.Printf("netcfg: cannot record the routes being added in %s (%v); if this run is killed they will be left behind", j.Path, err)
-		}
-	}
-	revert, err := installRoutes(wanted, snapshot, write)
-	if err != nil {
-		j.clear() // installRoutes has taken out what it put in
-		return nil, err
-	}
-	return func() {
-		revert()
-		j.clear()
-	}, nil
+	return &routeJournal{Path: filepath.Join(t.dir, kind+"-"+journalName(t.name)+".json"), Boot: t.boot}
 }
 
 // journalName is tun as a file name: the characters an interface name may hold

@@ -46,10 +46,15 @@ const (
 	// session goes from one to the other for (clearlyBetter).
 	LeastLoss  = lossMarginAbs / 2
 	LeastDelay = 15 * time.Millisecond
-	// The delay that a packet lost is set against. Flows to one server are of one
-	// length but for some milliseconds, and the one that loses less has more of a
-	// download: a hundredth more lost is worth fifteen.
-	lossCost = 1500 * time.Millisecond
+	// The delay that a packet lost is set against (lossCost). Flows to one server are
+	// of one length but for some milliseconds, and the one that loses less has more of
+	// a download: a hundredth more lost is worth fifteen. A way by another node may be
+	// hundreds longer, and there it is worth one, which is what it costs: a small
+	// request over 60 ms took 0.2 ms longer with a tenth of the packets lost at random,
+	// and 2 with six tenths; with them lost in runs of five 2 and 8, and 18 where that
+	// was most, at two tenths. What is lost is made good by what is sent with it.
+	flowLossCost = 1500 * time.Millisecond
+	WayLossCost  = 100 * time.Millisecond
 
 	// A path much slower than the best one would put its share of the packets
 	// behind everyone else's. It joins if its shortest round trip is within
@@ -202,6 +207,7 @@ type pathSend struct {
 	need    int
 	wait    time.Duration
 	dead    bool // found so, until a report comes
+	mute    bool // its flow is another than when it was found so, and no report has come by that either
 	// A path taken up for what it lost while it carried nothing is held to
 	// that until it has carried enough to say what it loses with the
 	// traffic on it (pathSet.load).
@@ -239,7 +245,11 @@ type pathSet struct {
 	alone    atomic.Bool   // and the traffic is on it
 	doubt    atomic.Uint32 // the paths by which the peer may not be reached (doubtPaths), a bit each
 	held     atomic.Uint32 // and the one it was last heard by
+	via      atomic.Uint32 // the paths that go by way of another node (ByWay), a bit each
+	toTime   atomic.Uint32 // and between nodes those that are to be asked something at once, for how long they are to be known
 	heard    [crypto.MaxPaths]atomic.Bool
+	gone     atomic.Bool  // the peer has let the session go (Over)
+	anew     atomic.Bool  // and begins anew
 	every    atomic.Int64 // the interval this end asked reports at, nanoseconds (WantReports)
 	lastEval time.Time
 	lastData atomic.Int64  // unix nanoseconds of the last application datagram
@@ -427,6 +437,7 @@ type candidate struct {
 	// filling: this end is finding the path's rate, and what waits on it is
 	// its own doing.
 	filling bool
+	via     bool // by way of another node
 	dead    bool
 	judged  bool // measured well enough, once, to take another's place (judgeSamples)
 	// onTrust: taken up for what it lost carrying nothing, and not yet
@@ -452,8 +463,15 @@ var _ [cc.Marks - crypto.MaxPaths]struct{}
 // better of those seconds is not the better flow.
 func clearlyBetter(a, b candidate) bool {
 	la, na, lb, nb := lossOver(a, b)
-	return na >= joinSamples && nb >= joinSamples && LessLoss(la, na, lb, nb) && a.rtt-b.rtt < time.Duration((lb-la)*float64(lossCost)) ||
+	return na >= joinSamples && nb >= joinSamples && LessLoss(la, na, lb, nb) && a.rtt-b.rtt < time.Duration((lb-la)*lossCost(a, b)) ||
 		quicker(a, b, LeastDelay)
+}
+
+func lossCost(a, b candidate) float64 {
+	if a.via || b.via {
+		return float64(WayLossCost)
+	}
+	return float64(flowLossCost)
 }
 
 // lossOver is what the two lose over the same time, and the packets each rests
@@ -468,11 +486,15 @@ func lossOver(a, b candidate) (la, na, lb, nb float64) {
 // quicker says that a is quicker than b by more than by, a's slowest packet of
 // late than b's quickest, and loses no more than that is worth: others have a queue
 // on b, or it is a longer way. A queue that comes and goes on both is no ground to
-// move.
+// move. A path straight to the peer has only to be no slower than one by way of
+// another node, which it spares what it hands on.
 func quicker(a, b candidate, by time.Duration) bool {
 	gain := b.rtt - max(a.rtt, a.most) - by
+	if b.via && !a.via {
+		gain = b.rtt - a.rtt
+	}
 	la, na, lb, nb := lossOver(a, b)
-	return na >= joinSamples && nb >= joinSamples && !b.filling && gain > 0 && la <= lb+max(LeastLoss, float64(gain)/float64(lossCost))
+	return na >= joinSamples && nb >= joinSamples && !b.filling && gain > 0 && la <= lb+max(LeastLoss, float64(gain)/lossCost(a, b))
 }
 
 // LessLoss says that a loss of la measured on na packets is less than lb on
@@ -603,8 +625,8 @@ func chooseFew(measured []candidate, held []uint8, isCurrent func(uint8) bool, m
 		}
 		out := -1 // the worst of those this path is clearly better than
 		for i := range kept {
-			if !c.judged {
-				continue
+			if !c.judged && (c.via || !kept[i].via) {
+				continue // a way by another node is left for a straight one as soon as that is known
 			}
 			better := quicker(c, kept[i], LeastDelay) || !kept[i].onTrust && clearlyBetter(c.loaded(load), kept[i])
 			if better && (out < 0 || kept[i].loss > kept[out].loss ||
@@ -686,6 +708,9 @@ func (l *Link) pathHeard(path uint8) {
 	if l.responder {
 		l.greet.Or(1 << path)
 	}
+	if l.viaRoom > 0 {
+		l.ps.toTime.Or(1 << path)
+	}
 	l.ps.heard[path].Store(true)
 	l.ps.news.Tell()
 	l.WantReports(ReportEvery) // this end chooses among its paths by the other's reports
@@ -712,7 +737,7 @@ func (l *Link) pathAcked(path uint8, now time.Time) {
 	if s.dead {
 		ps.news.Tell()
 	}
-	s.asked, s.dead = 0, false
+	s.asked, s.dead, s.mute = 0, false, false
 	ps.mu.Unlock()
 	s.unackedSince.Store(0)
 	s.bytesThen.Store(s.bytes.Load())
@@ -749,7 +774,7 @@ func (l *Link) evaluatePaths(now time.Time) {
 		if !ps.send[i].open {
 			continue
 		}
-		c := candidate{id: uint8(i), dead: ps.deadLocked(i, now)}
+		c := candidate{id: uint8(i), dead: ps.deadLocked(i, now), via: ps.via.Load()&(1<<i) != 0}
 		var timed bool
 		c.loss, c.n = l.paths[i].est.OwnLoss()
 		c.rtt, c.most, timed = l.paths[i].est.Out()
@@ -843,6 +868,53 @@ func (l *Link) ApartPath() (path uint8, ok bool) {
 
 func (l *Link) IsApart(path uint8) bool { return l.ps.apart.Load() == int32(path)+1 }
 
+// ByWay says whether a path goes by way of another node. Among the others it is
+// a path like them; what goes on by way of the peer does not go by it
+// (EncodeVia).
+func (l *Link) ByWay(path uint8, is bool) {
+	if bit := uint32(1) << path; is != (l.ps.via.Load()&bit != 0) {
+		if is {
+			l.ps.via.Or(bit)
+		} else {
+			l.ps.via.And(^bit)
+		}
+	}
+}
+
+// Direct is the account of the path that ends at the peer itself, and whether one
+// answers.
+func (l *Link) Direct() (*cc.Estimator, bool) {
+	path, ok := l.ps.pickDirect()
+	return l.paths[path].est, ok
+}
+
+// pickDirect is the path for what goes on by way of the peer.
+func (ps *pathSet) pickDirect() (uint8, bool) {
+	via := ps.via.Load()
+	if via == 0 {
+		return ps.pickSteady(), true
+	}
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ok := func(id uint8) bool {
+		return via&(1<<id) == 0 && ps.send[id].open && (id == 0 || ps.heard[id].Load()) && !ps.deadLocked(int(id), time.Now())
+	}
+	if id := ps.pickSteady(); ok(id) {
+		return id, true
+	}
+	for _, id := range *ps.active.Load() {
+		if ok(id) {
+			return id, true
+		}
+	}
+	for id := range ps.send {
+		if ok(uint8(id)) {
+			return uint8(id), true
+		}
+	}
+	return 0, false
+}
+
 // side is the candidates on one side: the path apart, or the rest.
 func (ps *pathSet) side(cands []candidate) []candidate {
 	a := slices.IndexFunc(cands, func(c candidate) bool { return int32(c.id)+1 == ps.apart.Load() })
@@ -913,6 +985,10 @@ func (l *Link) asked(path uint8, now time.Time) {
 // answer comes in a round trip, as the path's account has it, with four
 // times its variation (RFC 6298); before any round trip, the handshake's,
 // doubled, and no more than unmeasured.
+//
+// Where nothing has been heard for longer than anybody who is there says
+// nothing, by the clock on the wall, for that goes on while a machine sleeps,
+// chance has less to explain: two are enough.
 func (l *Link) questionTerms(i int) (need int, wait time.Duration) {
 	var open [crypto.MaxPaths]bool
 	l.ps.mu.Lock()
@@ -935,6 +1011,10 @@ func (l *Link) questionTerms(i int) (need int, wait time.Duration) {
 	if !l.timed.Load() {
 		out = back // a way never counted loses as the way back does
 	}
+	need = questionsToDeath(out, back)
+	if at := l.HeardAt(); !at.IsZero() && time.Now().Round(0).Sub(at.Round(0)) > longSilence {
+		need = min(need, 2)
+	}
 	wait = max(l.retell(1), 20*time.Millisecond)
 	if v := l.paths[i].est.View(); v.SRTT > 0 {
 		wait = answerTime(v)
@@ -942,8 +1022,10 @@ func (l *Link) questionTerms(i int) (need int, wait time.Duration) {
 	if l.paths[i].est.MinRTT() == 0 {
 		wait = min(wait, unmeasured)
 	}
-	return questionsToDeath(out, back), wait
+	return need, wait
 }
+
+const longSilence = time.Minute
 
 // answerTime is how long an answer takes on a path, as its account has it:
 // a round trip and four times its variation (RFC 6298), at least 20 ms.
@@ -983,28 +1065,57 @@ func questionsToDeath(out, back way) int {
 }
 
 // Silent reports whether every path of the session is dead: the peer has
-// answered nothing put to it, by any way this end has to it.
+// answered nothing put to it, by any way this end has to it. A path opened since,
+// and never yet heard on, says nothing against that, nor does another flow that a
+// dead one has been given (PathAnew) before that is answered.
 func (l *Link) Silent() bool {
 	ps := &l.ps
+	if ps.gone.Load() {
+		return true
+	}
 	now := time.Now()
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	silent := false
 	for i := range ps.send {
-		if !ps.send[i].open {
-			continue
-		}
-		if !ps.deadLocked(i, now) {
+		switch {
+		case !ps.send[i].open:
+		case ps.deadLocked(i, now), ps.send[i].mute:
+			silent = true
+		case i == 0 || ps.heard[i].Load():
 			return false
 		}
-		silent = true
 	}
 	return silent
 }
 
+// Over says that the peer has let the session go: it is Silent from now on, whatever is
+// still on its way from there. Gone reports that it has.
+func (l *Link) Over() {
+	l.ps.gone.Store(true)
+	l.ps.news.Tell()
+	l.By(time.Now())
+}
+
+func (l *Link) Gone() bool { return l.ps.gone.Load() }
+
+// Anew says that the peer has let the session go to begin anew, and will be there again in
+// a moment.
+func (l *Link) Anew() bool { return l.ps.gone.Load() && l.ps.anew.Load() }
+
+// Farewell is what tells the peer that this end lets the session go, a datagram for each
+// open path; anew: to begin anew.
+func (l *Link) Farewell(anew bool) [][]byte {
+	return l.onEach(func(p uint8) []byte {
+		return l.sealWith(p, frame.BuildKeepOver(anew, rand.IntN(8)), 0, false)
+	})
+}
+
 // Ask returns a question for each open path, answered at once where the
 // peer hears it.
-func (l *Link) Ask() [][]byte {
+func (l *Link) Ask() [][]byte { return l.onEach(l.KeepaliveOn) }
+
+func (l *Link) onEach(datagram func(path uint8) []byte) [][]byte {
 	var open []uint8
 	l.ps.mu.Lock()
 	for i := range l.ps.send {
@@ -1015,7 +1126,7 @@ func (l *Link) Ask() [][]byte {
 	l.ps.mu.Unlock()
 	out := make([][]byte, 0, len(open))
 	for _, p := range open {
-		out = append(out, l.KeepaliveOn(p))
+		out = append(out, datagram(p))
 	}
 	return out
 }
@@ -1191,6 +1302,9 @@ func (l *Link) probes(now time.Time, d *due) [][]byte {
 		switch {
 		case !open, dead && (!timed || rest), ps.over != nil && ps.over(uint8(i)):
 			continue
+		case ps.toTime.Load()&(1<<i) != 0:
+			ps.toTime.And(^(uint32(1) << i))
+			at = now
 		case dead, asked > 0:
 		case timed && owed != 0:
 			// What is owed may wait at the peer as long as this end
@@ -1394,8 +1508,9 @@ func (l *Link) OpenPath(path uint8) {
 
 // PathMoved says that a path's flow has been exchanged for another -- other
 // ports, so another way through the network -- and what was measured of the
-// old one is not the new one's. An end that exchanges a flow calls it; the
-// other calls it when the path's packets come from elsewhere than they did.
+// old one is not the new one's. An end that exchanges a flow says so with
+// PathAnew; the other calls this when the path's packets come from elsewhere
+// than they did.
 func (l *Link) PathMoved(path uint8) {
 	if path >= crypto.MaxPaths {
 		return
@@ -1406,11 +1521,26 @@ func (l *Link) PathMoved(path uint8) {
 	l.By(time.Now())
 }
 
+// PathAnew is PathMoved at the end that exchanges the flow.
+func (l *Link) PathAnew(path uint8) {
+	if path >= crypto.MaxPaths {
+		return
+	}
+	s := &l.ps.send[path]
+	l.ps.mu.Lock()
+	mute := s.dead || s.mute
+	l.resetPathLocked(path)
+	s.mute = mute
+	l.ps.mu.Unlock()
+	l.By(time.Now())
+}
+
 // PathElsewhere is PathMoved for a path that goes on from another network: it starts from the rate
 // it had, carefully (cc.Estimator.Resume), as a session made in another's place does.
 func (l *Link) PathElsewhere(path uint8) {
 	r, ok := l.paths[path].est.Retained()
 	l.PathMoved(path)
+	l.reachAnew(path)
 	if ok {
 		l.paths[path].est.Resume(r)
 	}
@@ -1462,7 +1592,7 @@ func (l *Link) PathBack(path uint8) { l.greet.Or(1 << path) }
 func (l *Link) resetPathLocked(path uint8) {
 	ps := &l.ps
 	s := &ps.send[path]
-	s.judged, s.asked, s.dead, s.onTrust = false, 0, false, false
+	s.judged, s.asked, s.dead, s.mute, s.onTrust = false, 0, false, false, false
 	l.greet.Or(1 << path)
 	ps.heard[path].Store(false)
 	s.unackedSince.Store(0)
@@ -1470,6 +1600,7 @@ func (l *Link) resetPathLocked(path uint8) {
 	s.bytesThen.Store(s.bytes.Load())
 	s.dueFrom.Store(0)
 	l.paths[path].est.Reset()
+	l.paths[path].est.Seed(l.HandshakeRTT())
 	for j := range l.paths {
 		if j != int(path) {
 			l.paths[j].est.Mark(int(path)) // the others are compared with this flow from here

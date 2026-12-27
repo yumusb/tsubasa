@@ -39,14 +39,16 @@ type multiWire struct {
 
 	deadline deadline.Deadline // of a read of in
 
-	mu  sync.Mutex
-	all []*pathWire // every wire not yet closed, those exchanged away and still read among them
+	mu    sync.Mutex
+	all   []*pathWire // every wire not yet closed, those exchanged away and still read among them
+	asked []askedFlow // what the handshake went out on beside the first, for further paths (openFurther)
 }
 
 // pathWire is one wire of a multiWire.
 type pathWire struct {
 	w    wireConn
-	gone atomic.Bool // closed on purpose: its reader ends without a word
+	to   *net.UDPAddr // where it goes, of one that the handshake went out on
+	gone atomic.Bool  // closed on purpose: its reader ends without a word
 }
 
 var multiReadPool = sync.Pool{New: func() any { b := make([]byte, maxDatagram); return &b }}
@@ -68,16 +70,33 @@ func newMultiWire(first wireConn, more []wireConn) *multiWire {
 	m.all = append(m.all, pw)
 	m.noteLooks()
 	for i, w := range more {
-		m.set(uint8(i+1), w)
+		m.set(uint8(i+1), w, nil)
 	}
 	return m
 }
 
+// takes is the flows in asked, which are the caller's from here on.
+func (m *multiWire) takes() []askedFlow {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	asked := m.asked
+	m.asked = nil
+	return asked
+}
+
+// asks is where the path goes, if the handshake went out on it beside the first; else nil.
+func (m *multiWire) asks(path uint8) *net.UDPAddr {
+	if pw := m.paths[path].Load(); pw != nil {
+		return pw.to
+	}
+	return nil
+}
+
 // set makes w the wire of a path: of one more path, or in place of the wire
 // the path had, which is read for retiredFor more and then closed. It reports
-// false, and closes w, when the multiWire is closed.
-func (m *multiWire) set(path uint8, w wireConn) bool {
-	pw := &pathWire{w: w}
+// false, and closes w, when the multiWire is closed. asked: see pathWire.to.
+func (m *multiWire) set(path uint8, w wireConn, asked *net.UDPAddr) bool {
+	pw := &pathWire{w: w, to: asked}
 	m.mu.Lock()
 	select {
 	case <-m.closed:
@@ -267,7 +286,10 @@ func (m *multiWire) Close() error {
 		m.mu.Lock()
 		close(m.closed)
 		all := m.all
-		m.all = nil
+		for _, f := range m.asked {
+			_ = f.Close()
+		}
+		m.all, m.asked = nil, nil
 		m.mu.Unlock()
 		for _, pw := range all {
 			pw.gone.Store(true)

@@ -26,8 +26,9 @@ type lengths struct {
 	gone  [64]struct{ n, reports, others, othersLost int }
 	above [64]struct{ n, came, reports, others, othersLost int } // came: of the n, at the most
 
-	passes int // View.Passes
-	drops  int // View.Drops
+	passes  int // View.Passes
+	drops   int // View.Drops
+	suspect int // Sample.Suspect
 }
 
 // alike is so many packets of lengths between two, and their bytes.
@@ -50,6 +51,7 @@ const (
 	// same.
 	lengthDoubt   = 1e-9
 	lengthReports = 3
+	lengthFew     = 4 // of the longest, for a report by itself to have them suspected
 )
 
 // add enters a packet of the span. One the last report would have spoken of had it come in
@@ -116,6 +118,33 @@ func (l *lengths) judge(lost, lostBytes int) (vanished int) {
 	}
 	l.some, l.someE, l.n = 0, 0, 0
 	return vanished
+}
+
+// doubt notes whether there are a few packets of the longest step that has any, and not one came though others did, nor has any
+// so long before. (A limiter that is out of tokens passes the short ones too.) That is cheap to be wrong about, and so counts
+// those as well that the last report was too early for.
+func (l *lengths) doubt(lost, lostBytes int) {
+	l.suspect = 0
+	k := bits.Len64(l.some|l.someE) - 1
+	if k < 0 || lost < lengthFew || lost >= l.n {
+		return
+	}
+	var own, others alike
+	for i := range k {
+		others.add(l.tells[i])
+		others.add(l.early[i])
+	}
+	own.add(l.tells[k])
+	own.add(l.early[k])
+	if own.n < lengthFew || lost < own.n || own.least <= l.passes {
+		return
+	}
+	for j := own.n - 1; j >= 0 && lost-j <= others.n; j-- { // may one have come, by the bytes?
+		if rest := lostBytes - j*own.least; rest >= (lost-j)*others.least && lostBytes-j*own.most <= (lost-j)*others.most {
+			return
+		}
+	}
+	l.suspect = max(k*lengthStep, 1)
 }
 
 // among is how many of the packets of step k that tell something can be among the lost, at the

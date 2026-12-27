@@ -12,7 +12,8 @@ Wants=network-online.target
 Type=exec
 EnvironmentFile=/etc/tsubasa/tun.env
 ExecStart=/usr/local/bin/tsubasa-tun $TSUBASA_FLAGS
-# reload: a server reads its -peers file again, and the clients still in it go on.
+# reload: a server reads its -peers file again, and the clients still in it go on; or, if the
+# program or its -config file is another by now, begins anew with that under what they have open.
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s

@@ -10,10 +10,12 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/mesh"
 	"github.com/AFK-in-RL/tsubasa/relay"
 )
 
@@ -21,20 +23,27 @@ import (
 // unix:PATH, whose file mode says who may use it. Nothing else: the interface
 // changes whom the server serves.
 func controlListen(addr string) (net.Listener, error) {
-	if path, ok := strings.CutPrefix(addr, "unix:"); ok {
-		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
-			_ = os.Remove(path) // left by a server that did not get to remove it
-		}
-		return net.Listen("unix", path)
+	if err := controlAt(addr); err != nil {
+		return nil, err
 	}
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, fmt.Errorf("-control %q: %w", addr, err)
+	path, ok := strings.CutPrefix(addr, "unix:")
+	if !ok {
+		return net.Listen("tcp", addr)
 	}
-	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-		return nil, fmt.Errorf("-control %q: a loopback address (127.0.0.1:PORT, [::1]:PORT) or unix:PATH only", addr)
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
+		_ = os.Remove(path) // left by a server that did not get to remove it
 	}
-	return net.Listen("tcp", addr)
+	return net.Listen("unix", path)
+}
+
+func controlAt(addr string) error {
+	if strings.HasPrefix(addr, "unix:") {
+		return nil
+	}
+	if a, err := netip.ParseAddrPort(addr); err != nil || !a.Addr().IsLoopback() {
+		return fmt.Errorf("-control %q: a loopback address (127.0.0.1:PORT, [::1]:PORT) or unix:PATH only", addr)
+	}
+	return nil
 }
 
 // control is the server's local control interface (docs/how-it-works.md,
@@ -42,6 +51,8 @@ func controlListen(addr string) (net.Listener, error) {
 type control struct {
 	users *relay.Users
 	peers func() ([]relay.Peer, error) // the -peers file, read again
+	mesh  *relay.Mesh                  // -mesh; nil without
+	set   *settings
 }
 
 // reload reads the -peers file again and gives the servers its clients.
@@ -90,6 +101,28 @@ func (c control) handler() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, out)
 	})
+	if c.set != nil {
+		c.set.handle(mux)
+	}
+	if c.mesh == nil {
+		return mux
+	}
+	mux.HandleFunc("GET /v1/map", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, c.mesh.State().View())
+	})
+	mux.HandleFunc("POST /v1/map", func(w http.ResponseWriter, r *http.Request) {
+		var a mesh.Ask
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&a)
+		var out mesh.Answer
+		if err == nil {
+			out, err = c.mesh.Do(a)
+		}
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
 	return mux
 }
 
@@ -103,8 +136,18 @@ func (c control) serve(ctx context.Context, ln net.Listener) {
 	}
 }
 
-// logReload is a reload asked for by a signal, said in the log.
+// logReload is a reload asked for by a signal, said in the log. If the program or its
+// configuration is another by now the server begins anew with that, and what its clients
+// have open goes on.
 func (c control) logReload() {
+	if what := c.set.Changed(); what != "" {
+		if err := c.set.Begins(); err != nil {
+			log.Printf("tsubasa-tun: %s, and it would not start: this one goes on as it is: %v", what, err)
+			return
+		}
+		c.set.Now(what)
+		return
+	}
 	res, err := c.reload()
 	if err != nil {
 		log.Printf("tsubasa-tun: the -peers file was not taken: %v", err)

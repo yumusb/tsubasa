@@ -3,7 +3,6 @@
 package mimic
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -46,6 +45,7 @@ const (
 	tlsAgainMax = 96
 
 	tlsReplyMin = echNonceLen + crypto.HybridReplyMin // the smallest record that can hold the sealed reply
+	tlsAlertLen = 2 + 1 + 16                          // a server's word that it does not go on
 )
 
 // tlsFinishedLen is a client's Finished as a TLS 1.3 record under a suite: the
@@ -116,8 +116,8 @@ func appendRecord(b []byte, typ byte, version uint16, body []byte) []byte {
 
 // hybridInitOf reads the hybrid init a ClientHello carries and the cipher suite
 // a server answers it with. ok is false for a hello that is not one of this
-// build's: no hybrid key share beside an X25519 one with the same key, or a
-// placeholder of a length a browser's never has.
+// build's: no hybrid key share beside an X25519 one, or a placeholder of a
+// length a browser's never has.
 func hybridInitOf(ch *ClientHello) (init *crypto.HybridInit, suite uint16, ok bool) {
 	if _, ok := ChooseGroup(ch); !ok {
 		return nil, 0, false
@@ -131,12 +131,11 @@ func hybridInitOf(ch *ClientHello) (init *crypto.HybridInit, suite uint16, ok bo
 		return nil, 0, false
 	}
 	share, _ := hybridShareOf(ch) // ChooseGroup found it
-	x, ok := x25519ShareOf(ch)
-	if !ok || !bytes.Equal(x, share[crypto.HybridKEMKeySize:]) {
+	if _, ok := x25519ShareOf(ch); !ok {
 		return nil, 0, false
 	}
 	return &crypto.HybridInit{
-		X25519: x,
+		X25519: share[crypto.HybridKEMKeySize:],
 		KEMKey: share[:crypto.HybridKEMKeySize],
 		Nonce:  payload[:echNonceLen],
 		Sealed: payload[echNonceLen:],

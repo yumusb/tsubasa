@@ -5,6 +5,8 @@ package relay
 import (
 	"context"
 	"net"
+	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/link"
@@ -20,6 +22,9 @@ type tunApp struct {
 	dev *tun.Device
 	buf []byte
 	v6  *tun.Refuser6 // non-nil: IPv6 is refused here, not tunnelled (Config.BlockIPv6)
+
+	inner   []netip.Prefix        // Config.Inner
+	servers func(netip.Addr) bool // Config.Servers
 }
 
 func (t *tunApp) ReadPacket() ([]byte, error) {
@@ -37,10 +42,28 @@ func (t *tunApp) ReadPacket() ([]byte, error) {
 			}
 			continue
 		}
-		if !linkTalk(t.buf[:n]) {
+		if !linkTalk(t.buf[:n]) && !t.forServer(t.buf[:n]) {
 			return t.buf[:n], nil
 		}
 	}
+}
+
+// forServer is whether a packet out of the adapter is for one of the tunnel's servers, and not
+// from the adapter's own address: from there it is a program's, that the routes let in.
+func (t *tunApp) forServer(p []byte) bool {
+	if t.servers == nil {
+		return false
+	}
+	var from, to netip.Addr
+	switch {
+	case len(p) >= 20 && p[0]>>4 == 4:
+		from, to = netip.AddrFrom4([4]byte(p[12:16])), netip.AddrFrom4([4]byte(p[16:20]))
+	case len(p) >= 40 && p[0]>>4 == 6:
+		from, to = netip.AddrFrom16([16]byte(p[8:24])), netip.AddrFrom16([16]byte(p[24:40]))
+	default:
+		return false
+	}
+	return !slices.ContainsFunc(t.inner, func(own netip.Prefix) bool { return own.Addr() == from }) && t.servers(to)
 }
 
 // WakeRead ends the wait of a ReadPacket under way.
@@ -58,7 +81,7 @@ func TunPacketIO(dev *tun.Device, cfg Config) PacketIO {
 
 // newTunApp is the TUN application side for cfg.
 func newTunApp(dev *tun.Device, cfg Config) *tunApp {
-	t := &tunApp{dev: dev}
+	t := &tunApp{dev: dev, inner: cfg.Inner, servers: cfg.Servers}
 	if cfg.BlockIPv6 {
 		t.v6 = &tun.Refuser6{}
 	}
@@ -155,6 +178,15 @@ func linkTalk(p []byte) bool {
 	}
 	// Of groups it says behind eight bytes of options.
 	return p[6] == options && len(p) > at+8 && p[at] == icmp6 && (p[at+8] == 131 || p[at+8] == 132 || p[at+8] == 143)
+}
+
+// more is ReadApp of a packet that is there.
+func (t *tunUpstream) more() ([]byte, bool) {
+	for {
+		if n, ok := t.dev.More(t.buf); !ok || !linkTalk(t.buf[:n]) {
+			return t.buf[:n], ok
+		}
+	}
 }
 
 func (t *tunUpstream) Close() error { return nil }

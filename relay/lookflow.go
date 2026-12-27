@@ -57,27 +57,36 @@ func (c Config) hello(path *crypto.PathJoin, returns bool) (*mimic.ClientHandsha
 	}
 	rng := mrand.New(mrand.NewPCG(mrand.Uint64(), mrand.Uint64()))
 	return tmpl.Open(mimic.Opening{PSK: c.PSK, ServerName: c.LookName, QUICParams: mimic.ChromeTransportParams(rng), Shape: mimic.DefaultShape,
-		Rand: rng, Caps: caps, Path: path, Returns: returns})
+		Rand: rng, Caps: caps, Path: path, Returns: returns, OneKey: c.oneKey})
 }
 
 // lookFlow is the flow of path of l's session to a server that knows one come back
 // (crypto.CapBack): wc, on which the session was made, or with wc nil one that opens now.
 func (c Config) lookFlow(wc wireConn, to *net.UDPAddr, l *link.Link, path uint8) (*lookFlow, error) {
+	c.oneKey = !l.PeerAnnounced(crypto.CapTwoKeys)
 	f := &lookFlow{cfg: c, to: to, link: l, path: path}
 	if wc == nil {
 		return f, f.begin()
 	}
-	f.cur.Store(&lookConn{shapedWire: shapedWire{grouped(wc), c.shaper(nil, l.Has(crypto.Cap312))}})
+	f.cur.Store(&lookConn{shapedWire: shapedWire{whole(wc), c.shaper(nil, l.Has(crypto.Cap312))}})
 	f.last.Store(time.Now().UnixNano())
 	f.born.Store(f.last.Load())
 	return f, nil
 }
 
 func grouped(wc wireConn) wireConn {
-	if udp, ok := wc.(*net.UDPConn); ok {
+	if udp, ok := wc.(sock); ok {
 		return coalesced(udp)
 	}
 	return wc
+}
+
+// whole is wc for a session that is made, or that opens with nothing long.
+func whole(wc wireConn) wireConn {
+	if udp, ok := wc.(sock); ok {
+		uncut(udp.UDPConn, true) // over IPv4 it is so already (dialWire)
+	}
+	return grouped(wc)
 }
 
 func writeAll(wc wireConn, ds [][]byte) error {

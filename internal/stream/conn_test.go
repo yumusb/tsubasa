@@ -1784,6 +1784,55 @@ func namesWhole(p []byte) bool {
 	return false
 }
 
+// By a packet alone it is told whether it is of a connection that has only begun: whatever is
+// sent before any of it has been heard says so, and what is sent after that does not.
+func TestAPacketSaysWhetherItsConnectionHasOnlyBegun(t *testing.T) {
+	for _, c := range []struct{ repairs, datagram bool }{{}, {repairs: true}, {datagram: true}, {true, true}} {
+		t.Run(fmt.Sprintf("%+v", c), func(t *testing.T) {
+			t.Parallel()
+			cl, _, up, _ := pair(t, pathSpec{delay: 2 * time.Millisecond}, func(cfg *Config) { cfg.TailRepair = c.repairs })
+			var said [2]int // after, and at the beginning
+			up.mu.Lock()
+			up.loss = 1
+			up.watch = func(p []byte, _ bool) {
+				if Begins(p) {
+					said[1]++
+				} else {
+					said[0]++
+				}
+			}
+			up.mu.Unlock()
+			s, _ := cl.Open("x:1")
+			if c.datagram {
+				for range 40 {
+					_ = s.SendDatagram(randomBytes(300))
+					time.Sleep(time.Millisecond)
+				}
+			} else {
+				_, _ = s.Write(randomBytes(60 << 10))
+			}
+			time.Sleep(1500 * time.Millisecond) // through some probe timeouts
+			up.mu.Lock()
+			if said[0] > 0 || said[1] < 10 {
+				t.Errorf("%+v: of %d packets that nobody heard %d are not of a beginning", c, said[0]+said[1], said[0])
+			}
+			up.loss = 0
+			up.mu.Unlock()
+			time.Sleep(5 * time.Second) // it is through by then, and answered
+			up.mu.Lock()
+			said = [2]int{}
+			up.mu.Unlock()
+			_, _ = s.Write(randomBytes(3000))
+			time.Sleep(50 * time.Millisecond)
+			up.mu.Lock()
+			if said[0] == 0 || said[1] > 0 {
+				t.Errorf("%+v: of %d packets after an exchange %d are of a beginning", c, said[0]+said[1], said[1])
+			}
+			up.mu.Unlock()
+		})
+	}
+}
+
 // An end that closes says so, and the other lets go at once, on a path that loses a
 // third as well; and the word is said once: the end that hears it says nothing back.
 // Nobody is told by one dropped.

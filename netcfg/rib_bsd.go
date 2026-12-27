@@ -196,22 +196,14 @@ func ribWrite(r routeSpec, del bool) error {
 	return nil
 }
 
-// writeRIBRoutes adds or deletes rs; adding stops at the first failure,
-// deleting goes on past them.
-func writeRIBRoutes(rs []routeSpec, del bool) error {
-	var errs []error
-	for _, r := range rs {
-		if err := ribWrite(r, del); err != nil {
-			if del && errors.Is(err, syscall.ESRCH) {
-				continue // gone already
-			}
-			errs = append(errs, err)
-			if !del {
-				break
-			}
+// writeRIBRoutes adds and deletes routes, and says how the first that failed did.
+func writeRIBRoutes(changes []routeChange) (first error) {
+	for _, r := range changes {
+		if err := ribWrite(r.routeSpec, r.del); err != nil && first == nil && !(r.del && errors.Is(err, syscall.ESRCH)) {
+			first = err
 		}
 	}
-	return errors.Join(errs...)
+	return first
 }
 
 // ribDefault is a family's default route: its gateway and interface.
@@ -224,10 +216,13 @@ func ribDefault(af int) (gw, iface string, err error) {
 	if af == unix.AF_INET6 {
 		want = "::/0"
 	}
-	for r := range routes {
-		if r.prefix == want && r.gateway != "" {
-			return r.gateway, r.iface, nil
+	for r := range routes { // of several the same one each time
+		if r.prefix == want && r.gateway != "" && (iface == "" || r.iface+" "+r.gateway < iface+" "+gw) {
+			gw, iface = r.gateway, r.iface
 		}
+	}
+	if iface != "" {
+		return gw, iface, nil
 	}
 	return "", "", fmt.Errorf("netcfg: no %s default route", map[bool]string{false: "IPv4", true: "IPv6"}[af == unix.AF_INET6])
 }

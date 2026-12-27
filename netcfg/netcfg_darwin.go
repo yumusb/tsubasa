@@ -71,7 +71,7 @@ func SetupTun(name, addr string, mtu int) error {
 }
 
 // SetupGateway is not macOS's.
-func SetupGateway(string) (func(), error) {
+func SetupGateway(string, TunDevice) (func(), error) {
 	return nil, errors.New("netcfg: -gateway runs on Linux and FreeBSD")
 }
 

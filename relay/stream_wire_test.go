@@ -8,7 +8,7 @@ import (
 )
 
 func TestStreamWireFeedback(t *testing.T) {
-	var w streamWire
+	var w streamWireBudget
 	now := time.Now()
 	check := func(want int) {
 		t.Helper()

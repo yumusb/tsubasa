@@ -41,7 +41,7 @@ func TestShortForms(t *testing.T) {
 		want  Frame
 	}{
 		{AppendStreamShort([]byte("ahead"), 0x01020304, data)[5:], StreamShort, Frame{Type: TypeStream, Token: 4}},
-		{BuildDataShort(data, 0x01020304), DataShort, Frame{Type: TypeData, Seq: 0x020304}},
+		{AppendDataShort(nil, data, 0x01020304), DataShort, Frame{Type: TypeData, Seq: 0x020304}},
 		{BuildFecDataShort(0x01020304, 127, data), FecDataShort, Frame{Type: TypeFecData, FecGen: 0x0304, FecIdx: 127}},
 		{BuildFecRepairShort(0x01020304, 128, 9, data), FecRepairShort, Frame{Type: TypeFecRepair, FecGen: 0x0304, FecK: 128, FecE: uint16(len(data)), FecIdx: 9}},
 	} {

@@ -4,19 +4,14 @@
 
 package netcfg
 
-import (
-	"path/filepath"
+import "golang.org/x/sys/unix"
 
-	"golang.org/x/sys/unix"
-)
-
-// newRouteJournal is the journal for the routes of the tunnel interface tun, or
-// nil when the boot time cannot be read (then nothing is journaled). /var/run
-// is cleared at boot, as the routes are.
-func newRouteJournal(tun string) *routeJournal {
+// journalDir is where the journals of routes are, and when this system booted; "" when that
+// cannot be read (then nothing is journaled). /var/run is cleared at boot, as the routes are.
+func journalDir() (dir string, boot int64) {
 	tv, err := unix.SysctlTimeval("kern.boottime")
 	if err != nil || tv.Sec == 0 {
-		return nil
+		return "", 0
 	}
-	return &routeJournal{Path: filepath.Join("/var/run/tsubasa", "routes-"+journalName(tun)+".json"), Boot: tv.Sec}
+	return "/var/run/tsubasa", tv.Sec
 }

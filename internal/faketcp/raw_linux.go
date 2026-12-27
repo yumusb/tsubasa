@@ -5,14 +5,12 @@
 package faketcp
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -30,8 +28,9 @@ import (
 //     a BPF filter narrows it to our port so we don't wake on the box's other
 //     TCP traffic). It is of one address family: a server has one for each.
 //   - The local kernel, seeing unsolicited "TCP" to a port it has no socket on,
-//     would emit a RST and kill the fake flow. So there is a socket on each: one
-//     that listens and is shown nothing (hold). Needs CAP_NET_RAW (root).
+//     would emit a RST and kill the fake flow. So there is a socket for it: at a
+//     client one that listens and is shown nothing (hold), at a server the one by
+//     which the kernel had the flow (Listener). Needs CAP_NET_RAW (root).
 
 // rawSock is the raw socket, and what keeps the system's own TCP off its ports.
 type rawSock struct {
@@ -41,8 +40,7 @@ type rawSock struct {
 	out   sender
 	whole *pieces // sends in one piece what a card can cut; nil if there is none
 	ports portRange
-	held  []int // the sockets that hold them
-	ruled bool  // or a firewall rule that drops the resets instead (addRSTDrop)
+	held  int // a client's socket that holds its port; -1: there is none
 	once  sync.Once
 
 	// One goroutine reads at a time.
@@ -68,35 +66,7 @@ func openRawSock(local netip.Addr, port uint16, _ netip.AddrPort) (*rawSock, err
 		unix.Close(fd)
 		return nil, err
 	}
-	s.held = []int{fd}
-	return s, nil
-}
-
-// openPortsSock opens a listener's socket for a range of our ports. Where another program
-// listens on one of them as well the kernel's resets are dropped by a rule of the firewall.
-func openPortsSock(ports portRange, six bool) (*rawSock, error) {
-	s, err := newRawSock(ports, six)
-	if err != nil {
-		return nil, err
-	}
-	every := netip.IPv4Unspecified()
-	if six {
-		every = netip.IPv6Unspecified()
-	}
-	for p := int(ports.first); p <= int(ports.last) && err == nil; p++ {
-		var fd int
-		if fd, err = hold(every, uint16(p)); err == nil {
-			s.held = append(s.held, fd)
-		}
-	}
-	if err != nil {
-		s.letGo()
-		if s.ruled, err = addRSTDrop(ports, six); err != nil {
-			s.close()
-			return nil, err
-		}
-	}
-	s.whole, _ = openPieces(six)
+	s.held = fd
 	return s, nil
 }
 
@@ -109,7 +79,7 @@ func newRawSock(ports portRange, six bool) (*rawSock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("faketcp: socket (need CAP_NET_RAW/root): %w", err)
 	}
-	s := &rawSock{c: c, six: six, ports: ports, buf: make([]byte, ipv6HdrLen+recvBufLen)}
+	s := &rawSock{c: c, six: six, ports: ports, held: -1, buf: make([]byte, ipv6HdrLen+recvBufLen)}
 	s.out, s.read = ipv4.NewPacketConn(c), s.read4
 	if six {
 		s.out, s.read = ipv6.NewPacketConn(c), s.read6
@@ -195,7 +165,7 @@ func hold(ip netip.Addr, port uint16) (int, error) {
 	if err != nil {
 		unix.Close(fd)
 		if err == unix.EADDRINUSE {
-			err = errPortUsed
+			err = ErrPortUsed
 		}
 		return 0, fmt.Errorf("faketcp: port %d: %w", port, err)
 	}
@@ -213,6 +183,18 @@ func (s *rawSock) next() (segment, []byte, error) {
 		}
 		if seg, err := parse(s.buf[:max(s.n, 0)]); err == nil && s.ports.has(seg.dstPort) {
 			return seg, s.buf[:s.n], nil
+		}
+	}
+}
+
+// ready is what next is where one is there already, and does not wait where none is.
+func (s *rawSock) ready() (segment, bool) {
+	for {
+		if err := s.rc.Control(func(fd uintptr) { s.read(fd) }); err != nil || s.err != nil {
+			return segment{}, false
+		}
+		if seg, err := parse(s.buf[:max(s.n, 0)]); err == nil && s.ports.has(seg.dstPort) {
+			return seg, true
 		}
 	}
 }
@@ -298,203 +280,11 @@ func (s *rawSock) close() {
 		if s.whole != nil {
 			s.whole.close()
 		}
-		s.letGo()
-		if s.ruled {
-			_ = delRSTDrop(s.ports, s.six)
+		if s.held >= 0 {
+			_ = unix.Close(s.held)
 		}
 	})
 }
-
-func (s *rawSock) letGo() {
-	for _, fd := range s.held {
-		_ = unix.Close(fd)
-	}
-	s.held = nil
-}
-
-// ---- server Listener (per-peer, packet-oriented) -----------------------------
-
-// trackedPeer is one fake-TCP peer plus when we last heard from it, so idle peers
-// are reclaimed and the table is bounded against a spoofed-source flood.
-type trackedPeer struct {
-	ep       *Endpoint
-	lastSeen time.Time
-}
-
-const (
-	maxPeers     = 4096            // hard cap on tracked peers (memory-DoS backstop)
-	peerTTL      = 5 * time.Minute // reclaim a peer idle this long
-	peerSweepGap = 30 * time.Second
-)
-
-// Listener is a server-side fake-TCP wire: one raw socket answers fake handshakes
-// from many clients and demultiplexes their datagrams by peer address.
-type Listener struct {
-	s         *rawSock
-	admission atomic.Pointer[admission]
-	mu        sync.Mutex
-	peers     map[netip.AddrPort]*trackedPeer
-	strangers map[netip.AddrPort]time.Time // flows whose SYN was refused, and when last heard
-	nextISN   uint32
-	lastSweep time.Time
-
-	// One goroutine reads at a time.
-	more []byte         // datagrams of the last packet read that are still to be given out
-	from netip.AddrPort // and whose they are
-}
-
-// ListenPorts opens a fake-TCP listener on the ports from first to last, over IPv4 or over
-// IPv6: a client's flow is answered from the port it came to.
-func ListenPorts(first, last uint16, baseISN uint32, six bool) (WirePacketConn, error) {
-	s, err := openPortsSock(portRange{first, last}, six)
-	if err != nil {
-		return nil, err
-	}
-	return &Listener{s: s, peers: make(map[netip.AddrPort]*trackedPeer), strangers: make(map[netip.AddrPort]time.Time), nextISN: baseISN}, nil
-}
-
-// admission is whose SYNs a listener answers (Admit).
-type admission struct {
-	admit    func(isn uint32, from netip.AddrPort) bool
-	stranger func(raw []byte)
-}
-
-// Admit sets whose SYNs the listener answers, by a new flow's initial
-// sequence number and source. A refused flow's packets, its SYN first, go to
-// stranger, or are dropped where that is nil. A nil admit answers every SYN.
-func (l *Listener) Admit(admit func(isn uint32, from netip.AddrPort) bool, stranger func(raw []byte)) {
-	if admit == nil {
-		l.admission.Store(nil)
-		return
-	}
-	if stranger == nil {
-		stranger = func([]byte) {}
-	}
-	l.admission.Store(&admission{admit: admit, stranger: stranger})
-}
-
-// SendRaw puts a whole IP packet on the wire as it is.
-func (l *Listener) SendRaw(pkt []byte) error {
-	s, err := parse(pkt)
-	if err != nil {
-		return err
-	}
-	return l.s.send(s.dstIP, pkt)
-}
-
-// onPacket takes a packet, and is what a client of ours has sent in it.
-func (l *Listener) onPacket(src netip.AddrPort, seg segment, raw []byte) []byte {
-	now := time.Now()
-	ad := l.admission.Load()
-	stranger := func() {
-		if seg.sound() {
-			ad.stranger(bytes.Clone(raw))
-		}
-	}
-	l.mu.Lock()
-	tp := l.peers[src]
-	if tp == nil {
-		if _, ok := l.strangers[src]; ok && ad != nil {
-			l.strangers[src] = now
-			l.mu.Unlock()
-			stranger()
-			return nil
-		}
-		// Only a SYN starts new per-peer state, so a spray of random data segments
-		// to our port cannot grow the table; SYNs themselves are capped and reclaimed.
-		if seg.flags&flagSYN == 0 || !seg.sound() {
-			l.mu.Unlock()
-			return nil
-		}
-		if ad != nil && !ad.admit(seg.seq, src) {
-			if len(l.strangers) < maxPeers {
-				l.strangers[src] = now
-			}
-			l.mu.Unlock()
-			stranger()
-			return nil
-		}
-		if now.Sub(l.lastSweep) > peerSweepGap {
-			l.sweepLocked(now)
-			l.lastSweep = now
-		}
-		if len(l.peers) >= maxPeers {
-			l.mu.Unlock()
-			return nil // table full: drop the new flow rather than evict a live one
-		}
-		l.nextISN += 0x01000000 // distinct ISN per peer
-		tp = &trackedPeer{ep: NewEndpoint(seg.dstIP, seg.dstPort, seg.srcIP, seg.srcPort, l.nextISN, true)}
-		l.peers[src] = tp
-	}
-	tp.lastSeen = now
-	ep := tp.ep
-	l.mu.Unlock()
-	was := ep.Established()
-	reply, data := ep.take(seg)
-	if reply != nil {
-		_ = l.s.send(seg.srcIP, reply)
-	}
-	if !was && ep.Established() {
-		go loosen(ep) // beside the reading: the system may have a module to load for it
-	}
-	return data
-}
-
-// sweepLocked drops peers, and strangers, idle longer than peerTTL. Caller
-// holds l.mu.
-func (l *Listener) sweepLocked(now time.Time) {
-	for k, tp := range l.peers {
-		if now.Sub(tp.lastSeen) > peerTTL {
-			delete(l.peers, k)
-		}
-	}
-	for k, at := range l.strangers {
-		if now.Sub(at) > peerTTL {
-			delete(l.strangers, k)
-		}
-	}
-}
-
-func (l *Listener) ReadFrom(b []byte) (int, netip.AddrPort, error) {
-	for len(l.more) == 0 {
-		seg, raw, err := l.s.next()
-		if err != nil {
-			return 0, netip.AddrPort{}, err
-		}
-		l.from = netip.AddrPortFrom(seg.srcIP, seg.srcPort)
-		l.more = l.onPacket(l.from, seg, raw)
-	}
-	d, more := cut(l.more)
-	l.more = more
-	return copy(b, d), l.from, nil
-}
-
-func (l *Listener) WriteTo(b []byte, peer netip.AddrPort) (int, error) {
-	one := [1][]byte{b}
-	if err := l.WriteRun(one[:], peer, false); err != nil {
-		return 0, err
-	}
-	return len(b), nil
-}
-
-func (l *Listener) WriteRun(data [][]byte, peer netip.AddrPort, joined bool) error {
-	for _, d := range data {
-		if len(d) > MaxPayload {
-			return fmt.Errorf("faketcp: datagram %d exceeds max payload %d", len(d), MaxPayload)
-		}
-	}
-	l.mu.Lock()
-	tp := l.peers[peer]
-	l.mu.Unlock()
-	if tp == nil {
-		return errors.New("faketcp: no such peer")
-	}
-	return l.s.sendRun(tp.ep, data, joined)
-}
-
-func (l *Listener) SetReadDeadline(t time.Time) error { return l.s.setReadDeadline(t) }
-
-func (l *Listener) Close() error { l.s.close(); return nil }
 
 // attachPortFilter narrows the raw socket to TCP segments whose dst port is
 // one of ours, so we don't wake on the host's other TCP traffic. Classic BPF

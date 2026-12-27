@@ -10,17 +10,17 @@ import (
 type state int
 
 const (
-	stateInit    state = iota // server: awaiting SYN
-	stateSynSent              // client: SYN sent, awaiting SYN-ACK
-	stateSynRcvd              // server: SYN-ACK sent, awaiting ACK
+	stateInit    state = iota // nothing has gone yet
+	stateSynSent              // awaiting the SYN-ACK
 	stateEstab                // handshake complete; data may flow
 	stateClosed               // peer reset
 )
 
 // Endpoint is one fake-TCP connection's state (one per peer). It is a pure state
 // machine: bytes in (OnPacket) and out (Open / Seal) only, so it is testable by
-// pairing two Endpoints in memory. The OS glue (raw_linux.go) does the actual
-// send/recv and, for a server, demultiplexes peers and owns one Endpoint each.
+// pairing two Endpoints in memory. The OS glue does the actual send/recv
+// (raw_linux.go) and, for a server, has one for each client, from where the
+// system's own TCP was with it (Listener.goesOn).
 // It is goroutine-safe (the relay's send and receive run on different goroutines).
 type Endpoint struct {
 	localIP, remoteIP     netip.Addr
@@ -31,10 +31,16 @@ type Endpoint struct {
 	st     state
 	sndSeq uint32 // next sequence number to emit
 	rcvSeq uint32 // next expected peer sequence (our ACK value)
-	synSeq uint32 // our initial sequence number (for retransmitting the SYN/SYN-ACK)
+	synSeq uint32 // a client's initial sequence number (for retransmitting the SYN)
+	no     bool   // its SYN was refused
+
+	mss  uint32 // as much as this end takes in a segment
+	most uint32 // and as much as it puts in one (stream)
 
 	// What the segments say of a stack (stack.go).
-	peer   offer  // what the peer's SYN asked for
+	theirs int8   // the scale of the peer's window, -1 for none
+	own    uint8  // and of this end's, where the peer has one
+	hops   uint8  // the time to live of its packets
 	win    uint32 // the receive window this end offers, in bytes
 	unread uint32 // what has arrived since this end last sent
 	tuned  uint32 // and since the window last grew
@@ -42,17 +48,17 @@ type Endpoint struct {
 	label  uint32 // the flow label of all of them, over IPv6
 }
 
-// NewEndpoint builds a connection state. isn is our initial sequence number (the
-// caller supplies a random one; tests pass a fixed value). isServer=false is the
-// dialer (sends SYN); true is the responder (created when a SYN arrives).
-func NewEndpoint(localIP netip.Addr, localPort uint16, remoteIP netip.Addr, remotePort uint16, isn uint32, isServer bool) *Endpoint {
+// NewEndpoint is a client's connection before it has begun. isn is its initial sequence
+// number (the caller supplies a random one; tests pass a fixed value).
+func NewEndpoint(localIP netip.Addr, localPort uint16, remoteIP netip.Addr, remotePort uint16, isn uint32) *Endpoint {
 	e := &Endpoint{
 		localIP: localIP, localPort: localPort, remoteIP: remoteIP, remotePort: remotePort,
-		isServer: isServer, synSeq: isn, sndSeq: isn,
-		peer: offer{scale: -1}, ipID: uint16(isn>>16) ^ uint16(isn), label: isn*2654435769>>12 | 1,
+		synSeq: isn, sndSeq: isn, own: dialerScale, hops: dialerTTL,
+		theirs: -1, ipID: uint16(isn>>16) ^ uint16(isn), label: isn*2654435769>>12 | 1,
+		mss: mssTo(remoteIP), most: mssTo(remoteIP),
 	}
-	if isServer {
-		e.st = stateInit
+	if localIP.Is6() {
+		e.hops = sixTTL
 	}
 	return e
 }
@@ -65,7 +71,7 @@ func (e *Endpoint) segment(flags uint8, payload []byte) segment {
 	s := segment{
 		srcIP: e.localIP, dstIP: e.remoteIP, srcPort: e.localPort, dstPort: e.remotePort,
 		seq: e.sndSeq, ack: e.rcvSeq, flags: flags, payload: payload,
-		window: e.windowField(flags), id: e.ident(flags), label: e.label, ttl: e.ttl(),
+		window: e.windowField(flags), id: e.ident(), label: e.label, ttl: e.hops,
 	}
 	if flags&flagSYN != 0 {
 		s.options = e.synOptions()
@@ -76,9 +82,6 @@ func (e *Endpoint) segment(flags uint8, payload []byte) segment {
 // Open returns the handshake packet the dialer should (re)send to start or retry
 // the connection: a SYN while not yet established, else nil. Idempotent.
 func (e *Endpoint) Open() []byte {
-	if e.isServer {
-		return nil
-	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.st == stateEstab || e.st == stateClosed {
@@ -94,6 +97,20 @@ func (e *Endpoint) Established() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.st == stateEstab
+}
+
+// refused reports whether the peer has said that nobody listens there.
+func (e *Endpoint) refused() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.no
+}
+
+// over reports whether the peer has reset the connection.
+func (e *Endpoint) over() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.st == stateClosed
 }
 
 // Seal wraps one datagram as a data segment to put on the wire. Returns nil until
@@ -125,7 +142,7 @@ func (e *Endpoint) seal(hdr [][hdrMost]byte, data [][]byte, joined bool) (long i
 	s := e.segment(flagACK, nil) // the window and the acknowledgement are the same in all
 	for i, d := range data {
 		if i > 0 {
-			s.id = e.ident(flagACK)
+			s.id = e.ident()
 		}
 		s.seq, s.flags = e.sndSeq, flagACK|flagPSH
 		if joined && i < len(data)-1 && record(d) == len(d) {
@@ -136,6 +153,53 @@ func (e *Endpoint) seal(hdr [][hdrMost]byte, data [][]byte, joined bool) (long i
 		e.sndSeq += uint32(len(d))
 	}
 	return long
+}
+
+// stream is b, which begins at the number seq, as a stack sends what it is given to write: in segments of most, but for the
+// last, which alone is pushed.
+func (e *Endpoint) stream(seq uint32, b []byte, most uint32) (pkts [][]byte) {
+	for len(b) > 0 {
+		s := e.segment(flagACK, b[:min(len(b), int(most))])
+		if s.seq = seq; len(s.payload) == len(b) {
+			s.flags |= flagPSH
+		}
+		pkts = append(pkts, buildPacket(s))
+		seq, b = seq+uint32(len(s.payload)), b[len(s.payload):]
+	}
+	return pkts
+}
+
+// say is b as what goes next, nil where the connection is not up.
+func (e *Endpoint) say(b []byte) [][]byte {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.st != stateEstab {
+		return nil
+	}
+	pkts := e.stream(e.sndSeq, b, e.most)
+	e.sndSeq += uint32(len(b))
+	return pkts
+}
+
+// again is b, which went at the number seq, once more, in segments of so much at the most.
+func (e *Endpoint) again(seq uint32, b []byte, most uint32) [][]byte {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.st != stateEstab {
+		return nil
+	}
+	return e.stream(seq, b, min(e.most, most))
+}
+
+// acks is a segment that has nothing in it and acknowledges what has come, where that is more than one segment: a stack
+// waits for something to send it with, but not so long.
+func (e *Endpoint) acks(since uint32) []byte {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.st != stateEstab || e.rcvSeq-since <= e.most {
+		return nil
+	}
+	return e.seg(flagACK, nil)
 }
 
 // OnPacket processes one received IP/TCP packet (already filtered to this peer
@@ -166,33 +230,29 @@ func (e *Endpoint) take(s segment) (reply, data []byte) {
 		return e.onReset(s), nil
 	}
 
-	switch {
-	case e.isServer && (e.st == stateInit || e.st == stateSynRcvd) && s.flags&flagSYN != 0:
-		// SYN (or a retransmit): (re)send SYN-ACK.
-		e.peer = parseOffer(s.options)
-		e.rcvSeq = s.seq + 1 // the peer's SYN consumes one sequence
-		e.sndSeq = e.synSeq
-		e.st = stateSynRcvd
-		synack := e.seg(flagSYN|flagACK, nil)
-		e.sndSeq++ // our SYN-ACK's SYN consumes one
-		return synack, nil
-
-	case !e.isServer && e.st == stateSynSent && s.flags&flagSYN != 0 && s.flags&flagACK != 0:
+	if e.st == stateSynSent && s.flags&flagSYN != 0 && s.flags&flagACK != 0 {
 		// SYN-ACK: complete the handshake with an ACK.
-		e.peer = parseOffer(s.options)
+		theirs, scale := offered(s.options)
+		e.theirs, e.most = scale, min(e.mss, theirs)
 		e.rcvSeq = s.seq + 1
 		e.sndSeq = e.synSeq + 1 // our SYN consumed one
 		e.st = stateEstab
 		return e.seg(flagACK, nil), nil
 	}
 
-	// Established (or the final ACK that establishes the server). Accept data and
-	// advance our ACK; ignore pure ACKs/keepalives.
-	if e.isServer && e.st == stateSynRcvd && s.flags&flagACK != 0 {
-		e.st = stateEstab
+	if e.st == stateSynSent && s.flags&(flagSYN|flagACK) == flagACK && s.ack != e.synSeq+1 {
+		// The other end has a connection from this port still, and asks about it.
+		no := e.segment(flagRST, nil)
+		no.seq, no.ack = s.ack, 0
+		return buildPacket(no), nil
 	}
+
+	// Established. Accept data and advance our ACK; ignore pure ACKs/keepalives.
 	if e.st != stateEstab {
 		return nil, nil
+	}
+	if s.flags&flagSYN != 0 {
+		return e.seg(flagACK, nil), nil // whoever sent it: one that knows of no connection resets it (RFC 5961)
 	}
 	if len(s.payload) == 0 {
 		return nil, nil
@@ -210,18 +270,14 @@ func (e *Endpoint) take(s segment) (reply, data []byte) {
 // onReset takes a reset as RFC 5961 has stacks do, since anyone on the path
 // can send one: at the byte expected next it ends the connection; elsewhere
 // in the window it is answered with an ACK, which draws an exact reset from a
-// peer that did send it; outside, it is dropped. In the handshake a reset
-// counts if it answers our SYN (client) or is at the byte after the peer's
-// (server).
+// peer that did send it; outside, it is dropped. One that answers our SYN says
+// that nobody listens there. The next SYN asks again, as a Windows does that is
+// refused: a server that is being started again is there in a moment.
 func (e *Endpoint) onReset(s segment) []byte {
 	switch e.st {
 	case stateSynSent:
 		if s.flags&flagACK != 0 && s.ack == e.synSeq+1 {
-			e.st = stateClosed
-		}
-	case stateSynRcvd:
-		if s.seq == e.rcvSeq {
-			e.st = stateClosed
+			e.no = true
 		}
 	case stateEstab:
 		win := e.win

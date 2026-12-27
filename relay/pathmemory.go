@@ -88,7 +88,8 @@ func (s *Server) recallPath(key *serverKey, a netip.Addr, now time.Time) (r *cc.
 // rememberPath keeps what a stream connection had measured by now, once it has
 // measured the path (startup has seen the pipe full), at every width.
 func (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, now time.Time) {
-	if !st.Filled || st.Bandwidth <= 0 || st.MinRTT <= 0 {
+	r, ok := measuredOf(st)
+	if !ok {
 		return
 	}
 	keys := pathKeys(key, a)
@@ -112,8 +113,13 @@ func (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, no
 				}
 			}
 		}
-		s.pathMem[k] = pathMemory{cc.Resume{Bandwidth: st.Bandwidth, MinRTT: st.MinRTT, Loss: max(st.Loss, 0), Seen: st.PacketLoss}, now}
+		s.pathMem[k] = pathMemory{r, now}
 	}
+}
+
+// measuredOf is what a stream connection knows of its path, for one that comes after it.
+func measuredOf(st rstream.Stats) (cc.Resume, bool) {
+	return cc.Resume{Bandwidth: st.Bandwidth, MinRTT: st.MinRTT, Loss: max(st.Loss, 0), Seen: st.PacketLoss}, st.Filled && st.Bandwidth > 0 && st.MinRTT > 0
 }
 
 // forgetPath drops the memory found at level for a client of key at a: it

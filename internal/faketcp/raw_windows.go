@@ -166,23 +166,8 @@ func (s *rawSock) readLoop() {
 // next is the next packet of the flow, good until the next call.
 func (s *rawSock) next() (segment, []byte, error) {
 	for {
-		for len(s.left) >= ipv4HdrLen {
-			n := int(binary.BigEndian.Uint16(s.left[2:]))
-			if s.left[0]>>4 == 6 {
-				n = ipv6HdrLen + int(binary.BigEndian.Uint16(s.left[4:]))
-			}
-			if n < ipv4HdrLen || n > len(s.left) {
-				break
-			}
-			pkt := s.left[:n]
-			s.left = s.left[n:]
-			if seg, err := parse(pkt); err == nil && s.ports.has(seg.dstPort) {
-				return seg, pkt, nil
-			}
-		}
-		if s.cur != nil {
-			batches.Put(s.cur)
-			s.cur, s.left = nil, nil
+		if seg, pkt := s.ofBatch(); pkt != nil {
+			return seg, pkt, nil
 		}
 		select {
 		case s.cur = <-s.got:
@@ -193,6 +178,44 @@ func (s *rawSock) next() (segment, []byte, error) {
 			return segment{}, nil, errClosed
 		}
 	}
+}
+
+// ready is what next is where one is there already, and does not wait where none is.
+func (s *rawSock) ready() (segment, bool) {
+	for {
+		if seg, pkt := s.ofBatch(); pkt != nil {
+			return seg, true
+		}
+		select {
+		case s.cur = <-s.got:
+			s.left = s.cur.b[:s.cur.n]
+		default:
+			return segment{}, false
+		}
+	}
+}
+
+// ofBatch is the next packet of the flow in the batch that was read last, which is given back when it has no more.
+func (s *rawSock) ofBatch() (segment, []byte) {
+	for len(s.left) >= ipv4HdrLen {
+		n := int(binary.BigEndian.Uint16(s.left[2:]))
+		if s.left[0]>>4 == 6 {
+			n = ipv6HdrLen + int(binary.BigEndian.Uint16(s.left[4:]))
+		}
+		if n < ipv4HdrLen || n > len(s.left) {
+			break
+		}
+		pkt := s.left[:n]
+		s.left = s.left[n:]
+		if seg, err := parse(pkt); err == nil && s.ports.has(seg.dstPort) {
+			return seg, pkt
+		}
+	}
+	if s.cur != nil {
+		batches.Put(s.cur)
+		s.cur, s.left = nil, nil
+	}
+	return segment{}, nil
 }
 
 // send puts a whole IP+TCP packet on the outbound path; the system routes it
@@ -249,6 +272,6 @@ func (s *rawSock) close() {
 func loosen(*Endpoint) {}
 
 // ListenPorts is unsupported on Windows: serving fake TCP is left to Linux.
-func ListenPorts(first, last uint16, baseISN uint32, six bool) (WirePacketConn, error) {
+func ListenPorts(at netip.Addr, first, last uint16) (WirePacketConn, error) {
 	return nil, ErrUnsupported
 }

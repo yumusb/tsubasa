@@ -20,16 +20,17 @@ import (
 //
 //	go build -ldflags "-X github.com/AFK-in-RL/tsubasa/version.Version=300.01" ./cmd/...
 //
-// and a build from the tree has the generation and no number. Releases before
+// and a build from the tree has the generation and no number. One made between two releases
+// may say after which, as 312.25+0ffc736f: the next is newer than that. Releases before
 // 300.01 were semantic versions, the last of them 1.0.0-rc.3.
 //
 // What two ends need in common is still what they settle in the handshake
 // (crypto.Version and the capabilities), not this.
-var Version = "312-dev"
+var Version = "313-dev"
 
 // String is the line a command prints for -version. Its last item is what does
 // the error correction's arithmetic on this processor (gfni512, gfni, avx2,
-// ssse3, neon-eor3, neon, or table when none of them is there).
+// ssse3, neon-pmull, neon, or table when none of them is there).
 func String(command string) string {
 	return fmt.Sprintf("%s %s (wire protocol %d; %s %s/%s; fec %s)", command, Version, crypto.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH, fec.Kernel())
 }

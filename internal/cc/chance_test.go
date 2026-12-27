@@ -52,8 +52,8 @@ func TestMoreThanIsFishersExactTest(t *testing.T) {
 	}
 }
 
-// TooMany and TooFew say what the whole row summed says, without making it.
-func TestTooManyAndTooFewAreTheRowsTails(t *testing.T) {
+// TooMany, TooFew and AtLeast say what the whole row summed says, without making it.
+func TestTheTailsAreTheRowsTails(t *testing.T) {
 	for _, n := range []int{1, 2, 7, 64, 333, 4000} {
 		for _, q := range []float64{1.0 / 512, 0.01, 0.05, 0.2, 0.5, 0.6, 0.9, 1 - 1.0/512} {
 			row := BinomRow(nil, n, q)
@@ -62,7 +62,13 @@ func TestTooManyAndTooFewAreTheRowsTails(t *testing.T) {
 				above[k] = above[k+1] + row[k]
 			}
 			below := 0.0
-			for k := 0; k <= n; k++ {
+			for k := -1; k <= n+1; k++ {
+				if got, want := AtLeast(n, k, q), above[max(k, 0)]; math.Abs(got-want) > 1e-9 {
+					t.Fatalf("AtLeast(%d, %d, %g) = %v; the row's end is %v", n, k, q, got, want)
+				}
+				if k < 0 || k > n {
+					continue
+				}
 				below += row[k]
 				for _, c := range []struct {
 					name string

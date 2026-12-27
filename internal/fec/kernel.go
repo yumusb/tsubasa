@@ -8,7 +8,7 @@ package fec
 // without the three-way exclusive-or of the SHA-3 instructions. A processor
 // of another kind uses the table of products in Go, which is what the kernels
 // are checked against, coefficient by coefficient. Apple's processors add a
-// seventh, which adds many sources at once (amx_arm64.go).
+// seventh, with their matrix unit for many sources (amx_arm64.go).
 //
 // Both functions take slices of equal length, a multiple of block and not
 // empty (a kernel whose block is 1 takes any length). mulAdd does
@@ -28,6 +28,10 @@ type kernel struct {
 	lone bool
 	// coeffs says coeffsWide makes coefficients (fillCoeffsMixed).
 	coeffs bool
+	// many, where there is one, is what sumRuns has add from sources and more
+	// into three destinations (amx_arm64.go).
+	many func(dsts, srcs, coeffs [][]byte, at, n int)
+	from int
 }
 
 // best is the kernel in use: the first usable one of this architecture's, or

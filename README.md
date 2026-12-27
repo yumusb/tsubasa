@@ -119,10 +119,10 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
 
 ## What it does
 
-- **Rebuilds lost packets instead of waiting for them.** Packets go out in
-  small groups followed by a few repair packets (forward error correction),
-  more when the path loses more. What still cannot be rebuilt is asked for
-  again and answered with fresh repairs. On a real international path at
+- **Rebuilds lost packets instead of waiting for them.** Repair packets go
+  among the others (forward error correction), more when the path loses more,
+  and each stands in for any one packet lost of late. What still cannot be
+  rebuilt is asked for and answered with fresh repairs. On a real international path at
   1000 packets a second, asking again took loss from 0.87 % to 0.001 %.
 - **Uses several routes at once.** Routers send different ports down
   different links, and those links lose differently. With `-paths N` the
@@ -136,7 +136,8 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
   to a flow that proves clearly better for its own direction. Nothing is set
   on the client. A port that stops answering -- blocked for some minutes
   after a flow to it was judged, or for good -- costs at most one handshake:
-  the next session is made on another. Fake-TCP takes a range too.
+  the next session is made on another. Fake-TCP takes a range too. On Linux a
+  server that listens on one port has those that its host does not use as well.
 - **Keeps packets out of a size range the path drops.** Some middleboxes
   silently drop UDP packets whose length falls in a fixed range and pass all
   other sizes. tsubasa finds that range by itself, to the byte, and pads or
@@ -153,6 +154,12 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
   gateway, and serves up to 64 clients, each with a password and addresses
   of its own, who reach each other where the server says so
   (`-client-to-client`).
+- **Makes one network of your own machines.** From any of them, servers
+  (`-mesh`) and computers with yamabiko, you have what is on another by its
+  name: its ports, the network behind it, the internet by its line, its settings.
+  Straight, also between two homes where the routers allow it, or by way of one of
+  them where that is quicker. No machine is its centre, none has to be a server, and one
+  line, pasted once, brings another in, or gives a friend one thing of one machine.
 - **Carries TCP as streams instead of packets** (`-streams` on the VPN server).
   TCP inside a tunnel puts one retransmitting layer on top of another. With
   streams, a connection ends at the client, crosses the tunnel as a reliable
@@ -160,7 +167,9 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
   by the server. In a controlled test over 40 Mbit/s that lost 7.5 % each way,
   with error correction on in both cases, that took a download through yamabiko
   from about 10 to about 32 Mbit/s. Told the speed the host's port is sold at
-  (`-max-rate 100M`), it never sends above it.
+  (`-max-rate 100M`), it never sends above it. A server on Linux is upgraded under
+  what is open: `tsubasa-tun -update`, a reload, and it goes on in the new program
+  after a fraction of a second.
 - **Relays through other hosts.** `tsubasa-middle` passes a session on to the
   next hop. Each hop repairs its own loss, and the client sees how every hop
   is doing. A VPN client can keep its session with the server through the
@@ -175,8 +184,8 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
   does** (`-look quic`): over UDP as an HTTP/3 connection to a site you name,
   its first flight Chrome 158's QUIC Initial as captured, and under TCP
   headers with Chrome's TLS ClientHello. To a prober, the server is that
-  site. All of it is set at the client: the server answers each in what it
-  wears.
+  site, by UDP and by TCP. All of it is set at the client: the server answers
+  each in what it wears.
 - **Can pace what it carries at the path's measured rate** (`-cc`): experimental, and off by default.
 
 ## Quick start
@@ -314,10 +323,12 @@ builds release archives.
   protection for a private link.
 - **Repairing loss costs bandwidth.** For TCP that yamabiko carries as streams,
   nothing on a clean link and about 12 % more at 8 % loss, 9 of them for what
-  was lost itself (simulated). For packets with `-fec`, about 1 % on a clean
-  link and about a quarter more at 8 % loss.
-- **A rebuilt packet arrives late**, up to a few hundred milliseconds after
-  its neighbours. For real-time traffic, that can be as bad as lost.
+  was lost itself (simulated). For packets with `-fec`, next to nothing on a
+  clean link, and at 8 % loss a quarter more where the link is full and a third
+  where it has room (simulated).
+- **A rebuilt packet arrives late**: by a few milliseconds mostly, by a round
+  trip or more if it had to be asked for. For real-time traffic, that can be as
+  bad as lost.
 - **Putting packets back in order costs time when packets are lost.** A
   packet behind a lost one waits up to 40 ms at each end, in case the lost one
   is only late. At 20 % loss without error correction, in a controlled test,
@@ -385,10 +396,14 @@ service built on it, needs a separate licence from the author: ask through
 this repository's issues. Copies passed on carry the licence and the
 `Required Notice:` line in [NOTICE](NOTICE).
 
+The author has published it under no other licence. A copy or a port of this
+code that says it is under the MIT licence, the GPL or the AGPL, even in the
+author's name, does not give those rights. A commercial licence comes from the
+author only.
+
 The libraries it is built from keep their own licences (BSD-style for the Go
-standard library and golang.org/x, Apache 2.0 for gVisor and google/btree);
-each release archive lists them, with their texts, in
-`THIRD-PARTY-LICENSES.txt`.
+standard library and golang.org/x); each release archive lists them, with their
+texts, in `THIRD-PARTY-LICENSES.txt`.
 
 If you send a change, you agree that the author may distribute it under these
 terms and under any other terms, commercial licences included.

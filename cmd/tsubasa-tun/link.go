@@ -46,7 +46,7 @@ func (s served) links(at string) ([]string, error) {
 		node.Transport = "faketcp-auto"
 	}
 	if s.look != "" {
-		node.Look = s.look
+		node.Look, node.Hello = s.look, "browser"
 		node.SNI, _, _ = net.SplitHostPort(s.lookSite)
 	} else {
 		node.Obfs, node.ObfsPrefix = true, "tls"

@@ -312,46 +312,30 @@ func (r *Responder) acceptHybrid(in *HybridInit, only int, replyLen int) (reply 
 		return nil, nil, 0, nil, ErrAuth
 	}
 	psk := psks[key]
-	versions, peerCaps, now, err := r.vet(in.X25519, pt)
+	init, err := readInit(pt)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
+	if _, err := r.once(in.X25519, init.now, nil); err != nil {
+		return nil, nil, 0, nil, err
+	}
 
-	version := min(versions[1], r.max) // the highest both speak, if there is one
-	if version < versions[0] || version < r.min {
+	version, refused := r.speak(init)
+	if refused != nil {
 		// A refusal only the holder of the key can read: no session, so the
 		// "keys" sent are random bytes of the right lengths.
 		none := make([]byte, pubSize+HybridKEMCipherSize)
 		if _, err := rand.Read(none); err != nil {
 			return nil, nil, 0, nil, err
 		}
-		reply, err := r.hybridReply(psk, in.X25519, none[:pubSize], none[pubSize:], now, 0, []byte{r.min, r.max}, nil, replyLen)
+		reply, err := r.hybridReply(psk, in.X25519, none[:pubSize], none[pubSize:], init.now, 0, []byte{r.min, r.max}, nil, replyLen)
 		if err != nil {
 			return nil, nil, 0, nil, err
 		}
-		return reply, nil, key, pt, &VersionError{PeerMin: versions[0], PeerMax: versions[1], Min: r.min, Max: r.max}
+		return reply, nil, key, pt, refused
 	}
 
-	ek, err := mlkem.NewEncapsulationKey768(in.KEMKey)
-	if err != nil {
-		return nil, nil, 0, nil, ErrMalformed // authenticated, and not a key: the peer's fault, and it will not get better
-	}
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, nil, 0, nil, err
-	}
-	ephS := priv.PublicKey().Bytes()
-	peer, err := ecdh.X25519().NewPublicKey(in.X25519)
-	if err != nil {
-		return nil, nil, 0, nil, err
-	}
-	dh, err := priv.ECDH(peer)
-	if err != nil {
-		return nil, nil, 0, nil, err
-	}
-	shared, ct := ek.Encapsulate()
-	sid := randSessionID()
-	sess, err := hybridSession(psk, dh, in.X25519, ephS, sid, false, version, r.caps, peerCaps, shared, in.KEMKey, ct)
+	ephS, ct, sess, err := r.hybrid(psk, in.X25519, in.KEMKey, version, init.caps)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
@@ -362,11 +346,36 @@ func (r *Responder) acceptHybrid(in *HybridInit, only int, replyLen int) (reply 
 			here[0] = 0
 		}
 	}
-	reply, err = r.hybridReply(psk, in.X25519, ephS, ct, now, sid, []byte{version}, here, replyLen)
+	reply, err = r.hybridReply(psk, in.X25519, ephS, ct, init.now, sess.ID(), []byte{version}, here, replyLen)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
 	return reply, sess, key, pt, nil
+}
+
+// hybrid is what a responder makes of an initiator's two keys: its own key and the ciphertext,
+// which the initiator is to have, and the session.
+func (r *Responder) hybrid(psk, ephC, kemKey []byte, version uint8, peerCaps Caps) (ephS, ct []byte, s *Session, err error) {
+	ek, err := mlkem.NewEncapsulationKey768(kemKey)
+	if err != nil {
+		return nil, nil, nil, ErrMalformed // authenticated, and not a key: the peer's fault, and it will not get better
+	}
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	peer, err := ecdh.X25519().NewPublicKey(ephC)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dh, err := priv.ECDH(peer)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ephS = priv.PublicKey().Bytes()
+	shared, ct := ek.Encapsulate()
+	s, err = hybridSession(psk, dh, ephC, ephS, randSessionID(), false, version, r.caps, peerCaps, shared, kemKey, ct)
+	return ephS, ct, s, err
 }
 
 // hybridReply seals a reply: timestamp, session id, fields, padding.

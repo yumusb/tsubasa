@@ -245,11 +245,12 @@ func (c *Card) Render(now time.Time) string {
 	}
 	t := c.tally
 	t.add(stateOf(c.last), now.Sub(c.last.At))
+	measured := time.Duration((t.up + t.down) * float64(time.Second)).Round(time.Second) // the first look finds nothing yet
 	if t.down > 0 {
-		fmt.Fprintf(&b, "  available  %.1f%% of %s (nothing got through %d time(s), %.0fs in all)\n",
-			t.up/(t.up+t.down)*100, ran, c.silences, t.down)
+		fmt.Fprintf(&b, "  available  %.1f%% of %s measured (nothing got through %d time(s), %.0fs in all)\n",
+			t.up/(t.up+t.down)*100, measured, c.silences, t.down)
 	} else {
-		fmt.Fprintf(&b, "  available  all of %s\n", ran)
+		fmt.Fprintf(&b, "  available  all of %s measured\n", measured)
 	}
 	win := "none detected"
 	if c.window.Hi >= c.window.Lo && c.window.Hi > 0 {

@@ -19,7 +19,7 @@
 # yamabiko.toml that goes with this file is at its end.
 
 mode     = "server"
-listen   = ":15300"        # the UDP port the clients connect to: open it in the firewall
+listen   = ":15300"        # the UDP port the clients connect to: open it in the provider's firewall, if there is one
 #                            ":15300-15307", a range, lets each client look for the flows that lose least each way
 tun-addr = "10.9.0.1/24"   # the tunnel's own network: this end is .1, the clients .2, .3, ...
 #                            "10.9.0.1/24,fd09::1/64" carries IPv6 too: gateway then forwards and masquerades the IPv6 network as well
@@ -27,6 +27,10 @@ gateway  = true            # send the clients' traffic on to the internet (forwa
 streams  = true            # open the clients' TCP connections here: yamabiko sends TCP as streams where the exit takes them
 fec      = true            # error correction: the client has [fec] enabled = true
 multi    = true            # more than one client, each with a tun-addr of its own: 10.9.0.2, 10.9.0.3, ...
+
+# This host's own firewall it sees to itself, by rules that go when it ends, and
+# the log says which (docs/how-it-works.md). To have it left alone:
+# firewall = false
 
 # The clients are kept apart: a packet from one for another's inner address is
 # dropped. To let them reach each other through this machine:
@@ -45,6 +49,18 @@ multi    = true            # more than one client, each with a tun-addr of its o
 # A password for each client, and the addresses it may use (peers.toml.example).
 # peers = "/etc/tsubasa/peers.toml"
 
+# One of a network of your own machines (docs/how-it-works.md): the directory that
+# has this machine's part of it. `tsubasa-tun mesh join DIR LINE` makes that, of the
+# line that yamabiko's Machines page gives for a server. yamabiko can then see to
+# this server from there, and the clients go out by another of the machines if out
+# names one:
+# mesh = "/etc/tsubasa/mesh"
+# out  = "attic"
+
+# Where the server says on this machine what it carries and for whom, and takes
+# changes (docs/how-it-works.md, "Changing clients while the server runs"):
+# control = "unix:/run/tsubasa-tun.sock"
+
 # The password is read from TSUBASA_PASSWORD in the environment, so that it is
 # neither in `ps` nor in this file. It may be given here instead, with the file
 # readable by root alone (chmod 600):
@@ -52,7 +68,8 @@ multi    = true            # more than one client, each with a tun-addr of its o
 
 # To keep it running: deploy/systemd/tsubasa-tun.service, with
 #   TSUBASA_FLAGS=-config /etc/tsubasa/exit.toml
-# in /etc/tsubasa/tun.env beside the password.
+# in /etc/tsubasa/tun.env beside the password. A newer release takes two commands
+# there, and nothing that is open is cut: tsubasa-tun -update, systemctl reload tsubasa-tun.
 
 # ---- The client's yamabiko.toml for this exit --------------------------------
 #

@@ -14,14 +14,14 @@ import (
 // The batch sender owns the samples. The stream builder reads only limit.
 // All paths on a stream share one packet builder, so use one conservative
 // ceiling, independent of the sizes negotiated on other connections.
-type streamWire struct {
+type streamWireBudget struct {
 	limit                          atomic.Int32
 	peer                           netip.Addr
 	refresh, sample, hold          time.Time
 	route, budget, sent, bad, good int
 }
 
-func (w *streamWire) observe(now time.Time, peer *net.UDPAddr, l *link.Link, path uint8, count int) {
+func (w *streamWireBudget) observe(now time.Time, peer *net.UDPAddr, l *link.Link, path uint8, count int) {
 	addr := peer.AddrPort().Addr().Unmap()
 	if w.peer != addr {
 		w.peer = addr
@@ -45,7 +45,7 @@ func (w *streamWire) observe(now time.Time, peer *net.UDPAddr, l *link.Link, pat
 	w.update(now, l.StreamWireLimit(), loss, known)
 }
 
-func (w *streamWire) update(now time.Time, maximum int, loss float64, known bool) {
+func (w *streamWireBudget) update(now time.Time, maximum int, loss float64, known bool) {
 	if w.route > 0 {
 		maximum = min(maximum, w.route)
 	}
@@ -77,7 +77,7 @@ func (w *streamWire) update(now time.Time, maximum int, loss float64, known bool
 	w.limit.Store(int32(w.budget))
 }
 
-func (w *streamWire) tooLarge(now time.Time, peer *net.UDPAddr, bufs [][]byte) {
+func (w *streamWireBudget) tooLarge(now time.Time, peer *net.UDPAddr, bufs [][]byte) {
 	largest := 0
 	for _, b := range bufs {
 		largest = max(largest, len(b))

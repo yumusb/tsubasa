@@ -24,7 +24,12 @@ func TestRebuildInterleavedLengths(t *testing.T) {
 	}
 	repairs := block.Repairs(0, 8)
 	for _, m := range []int{6, 5} {
-		got := Rebuild(have, repairs, block.E())
+		got := make(map[int][]byte, m)
+		if !Rebuild(have, repairs, block.E(), func(i int, p []byte) {
+			got[i] = append([]byte(nil), p...)
+		}) {
+			t.Fatalf("rebuild failed for %d missing sources", m)
+		}
 		if len(got) != m {
 			t.Fatalf("rebuilt %d sources, want %d", len(got), m)
 		}
@@ -54,7 +59,12 @@ func BenchmarkRebuildLengths(b *testing.B) {
 			}
 			repairs := block.Repairs(0, 156)
 			e := block.E()
-			got := Rebuild(have, repairs, e)
+			got := make(map[int][]byte, 154)
+			if !Rebuild(have, repairs, e, func(i int, p []byte) {
+				got[i] = append([]byte(nil), p...)
+			}) {
+				b.Fatal("rebuild failed")
+			}
 			for i, p := range have {
 				if p == nil && !bytes.Equal(got[i], src[i]) {
 					b.Fatalf("source %d rebuilt wrong", i)
@@ -62,7 +72,7 @@ func BenchmarkRebuildLengths(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				Rebuild(have, repairs, e)
+				Rebuild(have, repairs, e, func(int, []byte) {})
 			}
 		})
 	}

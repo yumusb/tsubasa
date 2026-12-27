@@ -29,7 +29,7 @@ func newPath() *path {
 
 // send sends packet ctr of the given size at time at.
 func (p *path) send(ctr uint64, size int, at time.Duration) {
-	p.e.OnSend(ctr, size, p.base.Add(at), false)
+	p.e.OnSend(ctr, size, p.base.Add(at), Offered, true)
 	p.sentAt[ctr], p.size[ctr] = at, size
 	p.number++
 }
@@ -50,6 +50,35 @@ func (p *path) ack(ctr uint64, out, hold, back time.Duration, counted ...uint64)
 }
 
 const msec = time.Millisecond
+
+// A packet that comes after a report has counted it out, and before anything
+// new is sent, is taken back from the loss: from no count more than it has, so
+// that what is lost later is not hidden.
+func TestAPacketThatComesLateIsNotLost(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		acks       [][2]uint64 // the highest number, and how many have come; a Mark after the first
+		all, since float64     // of sixty packets, how many are lost
+	}{
+		{"it comes late", [][2]uint64{{60, 59}, {60, 60}}, 0, 0},
+		{"before the count began", [][2]uint64{{60, 59}, {60, 60}, {120, 119}}, 0.5, 1},
+		{"ahead of the first report", [][2]uint64{{0, 1}, {60, 60}}, 1, 1},
+	} {
+		e := New()
+		for i, a := range c.acks {
+			e.OnAck(Ack{Ctr: a[0], Number: a[0], Packets: a[1], Bytes: 1000 * a[1]}, time.Unix(1000, 0))
+			if i == 0 {
+				e.Mark(3)
+			}
+		}
+		all, _ := e.Loss()
+		own, _ := e.OwnLoss()
+		since, _ := e.LossSince(3)
+		if math.Abs(60*all-c.all) > 1e-6 || math.Abs(60*own-c.all) > 1e-6 || math.Abs(60*since-c.since) > 1e-6 {
+			t.Errorf("%s: of sixty, %.2f lost in all, %.2f not pushed, %.2f since the mark; want %v, %v, %v", c.name, 60*all, 60*own, 60*since, c.all, c.all, c.since)
+		}
+	}
+}
 
 func TestEstimatorRTTAndBandwidth(t *testing.T) {
 	p := newPath()
@@ -326,6 +355,45 @@ func TestASenderItsWindowHoldsForgetsNoSendOnItsWay(t *testing.T) {
 	}
 }
 
+// What is remembered of sends is as long as what is on its way, and nothing of a path at rest:
+// a server has many of those. What comes after that is measured as anything.
+func TestTheRecordOfSendsIsNoLongerThanItHasToBe(t *testing.T) {
+	p := newPath()
+	sent := uint64(0)
+	run := func(from time.Duration, onTheWay uint64) {
+		for i := range uint64(2000) {
+			at := from + time.Duration(i)*msec
+			sent++
+			if p.send(sent, 1000, at); i >= onTheWay && i%5 == 0 {
+				if s := p.ack(sent-onTheWay, time.Duration(onTheWay)*msec-30*msec, 0, 30*msec); s.RTT != time.Duration(onTheWay)*msec {
+					t.Fatalf("a round trip of %v with %d on their way, a millisecond apart", s.RTT, onTheWay)
+				}
+			}
+		}
+	}
+	run(0, 50)
+	if n := len(p.e.sent); n > 128 {
+		t.Errorf("%d remembered of 50 on their way", n)
+	}
+	run(2*time.Second, 700)
+	if n := len(p.e.sent); n < 700 || n > 2048 {
+		t.Errorf("%d remembered of 700 on their way", n)
+	}
+	if p.e.Rest(p.base.Add(4*time.Second + restAfter/2)); p.e.sent == nil {
+		t.Error("what may still be reported is forgotten")
+	}
+	if p.e.Rest(p.base.Add(4*time.Second + 2*restAfter)); p.e.sent != nil || p.e.tags != nil {
+		t.Error("a path at rest remembers what it sent")
+	}
+	if s := p.ack(sent, 20*msec, 0, 30*msec); s.RTT != 0 {
+		t.Errorf("a round trip of %v by a packet forgotten", s.RTT)
+	}
+	run(time.Minute, 50)
+	if n := len(p.e.sent); n > 128 {
+		t.Errorf("%d remembered of 50 on their way, after a rest", n)
+	}
+}
+
 // A report says how one recent packet fared, and the round trip comes from
 // that packet's send record: kept for every packet up to sendRing-1 behind the
 // newest, whatever was sent since, and for no packet twice.
@@ -368,7 +436,7 @@ func BenchmarkEstimatorOnSend(b *testing.B) {
 	e := New()
 	now := time.Unix(1000, 0)
 	for i := 0; i < b.N; i++ {
-		e.OnSend(uint64(i), 1200, now, false)
+		e.OnSend(uint64(i), 1200, now, Offered, true)
 	}
 }
 
@@ -513,7 +581,7 @@ func TestLossFromAMarkIsOfWhatWasSentAfterIt(t *testing.T) {
 func TestAMeasuredRoundTripTakesTheSeedsPlace(t *testing.T) {
 	e, at := New(), time.Now()
 	e.Seed(900 * time.Millisecond)
-	e.OnSend(1, 1000, at, false)
+	e.OnSend(1, 1000, at, Offered, true)
 	e.OnAck(Ack{Ctr: 1, Number: 1, Packets: 1, Bytes: 1000, RecvAt: time.Hour}, at.Add(60*time.Millisecond))
 	if v := e.View(); v.SRTT != 60*time.Millisecond {
 		t.Fatalf("a round trip of 60 ms was measured, and it goes by %v", v.SRTT)

@@ -2,7 +2,10 @@
 
 package fec
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"slices"
+)
 
 // Block is a fixed set of sources, of which repairs are made, as many as are
 // ever wanted: where an Encoder decides at sealing how many repairs a
@@ -20,6 +23,10 @@ type Block struct {
 	// among them as it is given (lengths), the sources themselves.
 	src  [][]byte
 	lens []int
+	// What the last repairs were made in, and the next are (Repairs).
+	reps []Repair
+	rows [][]byte
+	buf  []byte
 }
 
 // Repair is a repair of a Block as it arrived: the seed of its coefficients
@@ -29,15 +36,18 @@ type Repair struct {
 	Coded []byte
 }
 
-// Rebuild returns the sources of a Block missing from have (nil where
-// missing), by index, from repairs of it of e bytes, or nil while those do
-// not determine them. It keeps no reference to have or the repairs.
-func Rebuild(have [][]byte, repairs []Repair, e int) map[int][]byte {
-	rows := make([]repairRow, len(repairs))
-	for i, r := range repairs {
-		rows[i] = repairRow{seed: r.Seed, coded: r.Coded, mixed: true}
-	}
-	return rebuild(have, rows, e)
+// Rebuild reconstructs the sources of a Block missing from have (nil where
+// missing), from repairs of it of e bytes, calling emit(idx, sym) in
+// ascending index order once all missing sources are recovered and returning
+// true. If the repairs do not determine the missing sources, emit is not
+// called and Rebuild returns false.
+//
+// sym aliases pooled memory valid only for the duration of emit; callers that
+// keep it must copy. Rebuild keeps no reference to have or repairs.
+func Rebuild(have [][]byte, repairs []Repair, e int, emit func(idx int, sym []byte)) bool {
+	return rebuild(have, len(repairs), func(i int) (uint32, []byte, bool) {
+		return repairs[i].Seed, repairs[i].Coded, true
+	}, e, emit)
 }
 
 // padded lays sources out as symbols of e bytes, in one allocation of its
@@ -100,18 +110,21 @@ func (b *Block) E() int { return b.e }
 // equations (but for a clash of seeds, one in four thousand million).
 func (b *Block) Repair(r int) (seed uint32, coded []byte) {
 	rep := b.Repairs(r, 1)[0]
-	return rep.Seed, rep.Coded
+	return rep.Seed, slices.Clone(rep.Coded)
 }
 
 // Repairs makes repairs r0 to r0+n-1 of the block, as Repair makes each, at
 // once: each source is read once for as many of them as the kernel adds it
-// into together (Together).
+// into together (Together). They stand until the next are made, in their place.
 func (b *Block) Repairs(r0, n int) []Repair {
-	reps := make([]Repair, n)
-	rows := make([][]byte, 2*n)
-	dsts, cs := rows[:n:n], rows[n:]
 	stride := wide(b.e)
-	buf := wideBuf(n * stride)
+	if n > len(b.reps) {
+		b.reps, b.rows, b.buf = make([]Repair, n), make([][]byte, 2*n), wideBuf(n*stride)
+	} else {
+		clear(b.buf[:n*stride]) // the kernels add to what is there
+	}
+	reps, buf := b.reps[:n], b.buf
+	dsts, cs := b.rows[:n:n], b.rows[n:2*n]
 	coeffs := scratch(n * b.k)
 	defer coeffs.release()
 	for i := range reps {

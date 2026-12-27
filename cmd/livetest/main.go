@@ -38,7 +38,7 @@ func main() {
 
 	cfg := relay.Config{
 		PSK: crypto.DerivePSK(*psk), Win: sizing.Window{Lo: 312, Hi: 532},
-		MaxWire: 1452, Policy: sizing.Auto, Obfs: *obfsOn, ObfsPrefix: "tls",
+		MaxWire: 1452, Policy: sizing.Auto, Obfs: *obfsOn,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

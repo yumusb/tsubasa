@@ -34,8 +34,15 @@ func (w *way) sent(n int, now time.Time, filler bool) uint64 {
 	w.ctr++
 	ctr := w.ctr
 	w.mu.Unlock()
-	w.est.OnSend(ctr, n, now, filler)
+	w.est.OnSend(ctr, n, now, kindOf(filler), !filler)
 	return ctr
+}
+
+func kindOf(filler bool) cc.Kind {
+	if filler {
+		return cc.Filler
+	}
+	return cc.Offered
 }
 
 func (w *way) arrived(ctr uint64, n int, now time.Time) {

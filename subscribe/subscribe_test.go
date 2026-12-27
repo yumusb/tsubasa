@@ -59,7 +59,7 @@ func TestURIRoundTrip(t *testing.T) {
 		{Name: "FakeTCP", Server: "2.2.2.2:15300", Password: "pw", Transport: "faketcp"},
 		{Name: "FakeTCPAuto", Server: "3.3.3.3:15300", Password: "pw", Transport: "faketcp-auto"},
 		{Name: "Two ways", Server: "192.0.2.7:15300", Password: "pw", Transport: "udp", Also: "2001:db8::7,198.51.100.4:15320,[2001:db8::9]:443"},
-		{Name: "Look", Server: "198.51.100.4:443", Password: "pw", Transport: "udp", Look: "quic", SNI: "www.example.org"},
+		{Name: "Look", Server: "198.51.100.4:443", Password: "pw", Transport: "udp", Look: "quic", SNI: "www.example.org", Hello: "browser"},
 		{Name: "Look-FakeTCP", Server: "198.51.100.4:443", Password: "pw", Transport: "faketcp", Look: "tls", SNI: "www.example.org"},
 		{Name: "Look-FakeTCPAuto", Server: "198.51.100.4:443", Password: "pw", Transport: "faketcp-auto", Look: "quic", SNI: "www.example.org"},
 	} {
@@ -96,6 +96,26 @@ func TestParseURIRejects(t *testing.T) {
 		if _, err := ParseURI(s); err == nil {
 			t.Errorf("ParseURI(%q) should error", s)
 		}
+	}
+}
+
+// What is wrong with a link, or a subscription's address, is said without quoting it: the one
+// has the password in it, and the other is as good as one.
+func TestErrorsDoNotQuoteWhatIsSecret(t *testing.T) {
+	said := func(of string, err error) {
+		t.Helper()
+		if err == nil || strings.Contains(err.Error(), "hunter") {
+			t.Errorf("of %s is said: %v", of, err)
+		}
+	}
+	for _, link := range []string{"tsubasa://hunter2@", "tsubasa://hunter2@h", "tsubasa://hunter2@h:70000",
+		"tsubasa://hunter2@h:x", "tsubasa://hunter%zz@h:1", "tsubasa://h:hunter2"} {
+		_, err := ParseURI(link)
+		said(link, err)
+	}
+	for _, at := range []string{"http://127.0.0.1:1/hunter2?token=hunter2", "http://a b/hunter2"} {
+		_, err := Fetch(context.Background(), at)
+		said(at, err)
 	}
 }
 

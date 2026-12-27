@@ -22,6 +22,7 @@ func newBatchWriter(packetWire) *batchWriter { return nil }
 func (b *batchWriter) write([][]byte, []*net.UDPAddr, bool) error { return nil }
 
 func (b *batchWriter) takeRefusal() error { return nil }
+func (b *batchWriter) takeLong() int      { return 0 }
 
 func wrapBatchRead(c wireConn) wireConn { return c }
 

@@ -224,7 +224,7 @@ func TestMalformedHandshakeFields(t *testing.T) {
 	r := NewResponder(versionPSK)
 	ephS := make([]byte, pubSize)
 	_, _ = rand.Read(ephS)
-	resp, err := r.respond(versionPSK, i.priv.PublicKey().Bytes(), ephS, time.Now().Unix(), 77, []byte{1})
+	resp, err := r.respond(versionPSK, i.priv.PublicKey().Bytes(), ephS, time.Now().Unix(), 77, []byte{1}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

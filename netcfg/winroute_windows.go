@@ -134,18 +134,18 @@ func rowFor(r routeSpec) (windows.MibIpForwardRow2, error) {
 	return row, nil
 }
 
-// winWriteRoutes adds the routes, or with del removes them. Adding one that is
-// there and removing one that is not are not errors: what matters is the table
-// afterwards, which the caller reads back.
-func winWriteRoutes(routes []routeSpec, del bool) error {
-	proc, verb := procCreateIpForwardEntry2, "add"
-	if del {
-		proc, verb = procDeleteIpForwardEntry2, "delete"
-	}
+// winWriteRoutes adds and removes routes. Adding one that is there and removing
+// one that is not are not errors: what matters is the table afterwards, which
+// the caller reads back.
+func winWriteRoutes(changes []routeChange) error {
 	var first error
 	failed := 0
-	for _, r := range routes {
-		row, err := rowFor(r)
+	for _, r := range changes {
+		proc, verb := procCreateIpForwardEntry2, "add"
+		if r.del {
+			proc, verb = procDeleteIpForwardEntry2, "delete"
+		}
+		row, err := rowFor(r.routeSpec)
 		if err == nil {
 			code, _, _ := proc.Call(uintptr(unsafe.Pointer(&row)))
 			switch windows.Errno(code) {
@@ -166,18 +166,13 @@ func winWriteRoutes(routes []routeSpec, del bool) error {
 	return first
 }
 
-// winDefaultGateway returns the gateway and interface index of the default route
-// the physical network is reached by: among the default routes with a gateway,
+// winDefaultGatewayOf returns the gateway and interface index of the default route
+// of a family (AF_INET, AF_INET6) the physical network is reached by: among the default routes with a gateway,
 // those on connected interfaces come before any on one that is not, then
 // those on hardware interfaces before any on a virtual one (another VPN's
 // adapter, a virtual switch), and within either group the one Windows itself
 // would use, lowest route metric plus interface metric. skip, when non-zero, is
 // an interface never to choose: the tunnel's own.
-func winDefaultGateway(skip uint32) (gw string, idx int, err error) {
-	return winDefaultGatewayOf(skip, windows.AF_INET)
-}
-
-// winDefaultGatewayOf is winDefaultGateway for a family (AF_INET, AF_INET6).
 func winDefaultGatewayOf(skip uint32, family uint16) (gw string, idx int, err error) {
 	rows, err := winForwardRows(family)
 	if err != nil {
@@ -218,3 +213,20 @@ func winDefaultGatewayOf(skip uint32, family uint16) (gw string, idx int, err er
 	})
 	return cands[0].gw.String(), int(cands[0].idx), nil
 }
+
+func winAddRoute(r routeSpec) (existed bool, err error) {
+	row, err := rowFor(r)
+	if err != nil {
+		return false, err
+	}
+	code, _, _ := procCreateIpForwardEntry2.Call(uintptr(unsafe.Pointer(&row)))
+	switch windows.Errno(code) {
+	case 0:
+		return false, nil
+	case windows.ERROR_OBJECT_ALREADY_EXISTS:
+		return true, nil
+	}
+	return false, fmt.Errorf("add route %s on interface %s via %q: %w", r.prefix, r.iface, r.gateway, windows.Errno(code))
+}
+
+func winDelRoute(r routeSpec) error { return winWriteRoutes([]routeChange{{r, true}}) }

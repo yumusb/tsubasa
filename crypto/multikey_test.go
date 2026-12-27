@@ -4,6 +4,7 @@ package crypto
 
 import (
 	"bytes"
+	"net/netip"
 	"testing"
 )
 
@@ -18,11 +19,11 @@ func TestResponderTellsWhichKeyAHandshakeUsed(t *testing.T) {
 			t.Fatal(err)
 		}
 		hello, _ := init.Hello()
-		resp, srv, got, err := r.AcceptKey(hello, -1)
+		resp, srv, got, err := r.AcceptKey(hello, -1, netip.Addr{})
 		if err != nil || got != want {
 			t.Fatalf("key %d: accepted as key %d, err %v", want, got, err)
 		}
-		cli, err := init.Finish(resp)
+		cli, err := init.Finish(resp[0])
 		if err != nil {
 			t.Fatalf("key %d: the client could not finish: %v", want, err)
 		}
@@ -32,7 +33,7 @@ func TestResponderTellsWhichKeyAHandshakeUsed(t *testing.T) {
 	}
 	stranger, _ := NewInitiator(DerivePSK("not one of them"))
 	hello, _ := stranger.Hello()
-	if _, _, _, err := r.AcceptKey(hello, -1); err != ErrAuth {
+	if _, _, _, err := r.AcceptKey(hello, -1, netip.Addr{}); err != ErrAuth {
 		t.Fatalf("a key the responder does not hold: %v, want ErrAuth", err)
 	}
 }
@@ -44,14 +45,14 @@ func TestResponderTriesOnlyTheKeyItIsGiven(t *testing.T) {
 	r := NewMultiResponder(keys)
 	init, _ := NewInitiator(keys[1])
 	hello, _ := init.Hello()
-	if _, _, _, err := r.AcceptKey(hello, 0); err != ErrAuth {
+	if _, _, _, err := r.AcceptKey(hello, 0, netip.Addr{}); err != ErrAuth {
 		t.Fatalf("tried as key 0: %v, want ErrAuth", err)
 	}
-	if _, _, key, err := r.AcceptKey(hello, 1); err != nil || key != 1 {
+	if _, _, key, err := r.AcceptKey(hello, 1, netip.Addr{}); err != nil || key != 1 {
 		t.Fatalf("tried as key 1: key %d, err %v", key, err)
 	}
 	// And a replay is refused whichever key it is tried under.
-	if _, _, _, err := r.AcceptKey(hello, -1); err != ErrReplay {
+	if _, _, _, err := r.AcceptKey(hello, -1, netip.Addr{}); err != ErrReplay {
 		t.Fatalf("replay: %v, want ErrReplay", err)
 	}
 }
@@ -66,7 +67,7 @@ func BenchmarkRefuseUnderEachOf64Keys(b *testing.B) {
 	hello, _ := stranger.Hello()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, _, _, err := r.AcceptKey(hello, -1); err != ErrAuth {
+		if _, _, _, err := r.AcceptKey(hello, -1, netip.Addr{}); err != ErrAuth {
 			b.Fatal(err)
 		}
 	}

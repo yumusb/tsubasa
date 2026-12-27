@@ -2,8 +2,9 @@
 
 // Command faketcp-probe validates the raw fake-TCP wire end to end (Linux, root):
 // a server echoes datagrams; a client completes the fake handshake, sends one, and
-// prints the echo. If this works, the raw socket, BPF filter, RST suppression and
-// fake handshake are all functioning - the prerequisite for transport=faketcp.
+// prints the echo. If this works, the raw socket, the BPF filter, the handshake with
+// the server's own TCP and the taking over from it are all functioning - the
+// prerequisite for transport=faketcp.
 //
 //	server:  sudo faketcp-probe -mode server -port 4500
 //	client:  sudo faketcp-probe -mode client -server <server-ip>:4500
@@ -34,7 +35,7 @@ func main() {
 		if *port <= 0 || *port > 0xFFFF {
 			log.Fatalf("faketcp-probe: -port must be in 1..65535, got %d", *port)
 		}
-		l, err := faketcp.Listen(uint16(*port), 0x20000000)
+		l, err := faketcp.ListenPorts(netip.IPv4Unspecified(), uint16(*port), uint16(*port))
 		if err != nil {
 			log.Fatalf("faketcp listen: %v", err)
 		}
@@ -47,6 +48,9 @@ func main() {
 				log.Fatalf("read: %v", err)
 			}
 			log.Printf("recv %d B from %v: %q", n, peer, buf[:n])
+			if tcp, ok := l.(interface{ Mine(netip.AddrPort) }); ok {
+				tcp.Mine(peer)
+			}
 			if _, err := l.WriteTo(buf[:n], peer); err != nil {
 				log.Printf("echo write: %v", err)
 			}
@@ -61,7 +65,7 @@ func main() {
 		if len(*msg) > faketcp.MaxPayload {
 			log.Fatalf("faketcp-probe: -msg is %d bytes, exceeds fake-TCP max payload %d", len(*msg), faketcp.MaxPayload)
 		}
-		c, err := faketcp.Dial(lip, ephemeral(), sap, 0x10000000, 5*time.Second)
+		c, err := faketcp.Dial(lip, ephemeral(), sap, nil, 0x10000000, 5*time.Second)
 		if err != nil {
 			log.Fatalf("faketcp dial: %v", err)
 		}

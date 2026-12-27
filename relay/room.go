@@ -15,7 +15,7 @@ import (
 // and with none left the stream connection whose client has answered nothing for the longest,
 // while more than half of the memory the process may have is in use. Past that half garbage has less room than it
 // takes, and the collector runs the more often, at the cost of everyone who is there.
-// Where there is room the client is waited for (streamIdle): it may be back, and what it
+// Where there is room the client is waited for (keptFor): it may be back, and what it
 // had under way goes on, 40 MB of a download on a path of 240 ms.
 func (s *Server) keepRoom() (stop func()) {
 	if debug.SetMemoryLimit(-1) == math.MaxInt64 {
@@ -42,8 +42,8 @@ func (s *Server) makeRoom() {
 	if used[0].Value.Uint64() <= almostFull {
 		return
 	}
-	if n := s.forgetResting(); n > 0 {
-		s.cfg.logf("memory is short (%d MB in use): %d session(s) at rest are given up, those that have been for the longest", used[0].Value.Uint64()>>20, n)
+	if s.forgetResting() > 0 {
+		s.cfg.logf("memory was short (%d MB in use)", used[0].Value.Uint64()>>20)
 		return
 	}
 	if st := s.longestGone(); st != nil {

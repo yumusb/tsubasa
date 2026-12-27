@@ -18,7 +18,7 @@ type View struct {
 	OwnLoss      float64 // the path's loss, by what the sender did not push, and as if two packets more had been counted, one of them lost
 
 	InFlight  int       // bytes sent that no report has passed
-	Since     time.Time // when the first of them went; zero if that is not known, or there are none
+	Since     time.Time // when the first of them went that the far end answers at once; zero if that is not known, or there are none
 	Heard     time.Time // when the last report came
 	Window    int       // the most the rate control lets there be
 	First     int       // and let there be at the first
@@ -69,6 +69,10 @@ func (e *Estimator) View() View {
 	r := e.rate
 	least, _ := r.least.min()
 	near, _ := e.near.min()
+	var passes, drops int
+	if e.lengths != nil {
+		passes, drops = e.lengths.passes, e.lengths.drops
+	}
 	var since time.Time
 	if si := e.sentAt(e.oldest); si != nil && e.sum > e.ackSum {
 		since = e.epoch.Add(si.at)
@@ -79,7 +83,7 @@ func (e *Estimator) View() View {
 		InFlight: int(e.sum - e.ackSum), Since: since, Heard: e.heard, Window: r.cwnd(), Pacing: r.pacingRate(e.srtt),
 		Bandwidth: r.bw.get(), BDP: r.bdp(), MSS: r.mss, ProbeRTT: r.mode == bbrProbeRTT,
 		Delivered: e.last.Bytes, At: e.last.RecvAt, Fated: e.fated, Lost: e.lost, OwnFated: e.ownFated, OwnLost: e.ownLost,
-		Passes: e.lengths.passes, Drops: e.lengths.drops,
+		Passes: passes, Drops: drops,
 		Mode: r.mode.String(), Round: r.round, Filled: r.filled, Steady: r.mode == bbrProbeBW, Sought: r.sought, Sampled: r.pathSampled, Told: e.told, LimitedUntil: e.limitedUntil,
 		LossFactor: r.lossFactor(), LossBelow: r.lossDown, LossAt: r.lossUp, LossKnown: r.fateRuns > 0,
 		Overdriven: r.congested, Knee: r.knee, Resume: r.cr.outcome, Keep: r.keep(),

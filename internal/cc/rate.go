@@ -4,7 +4,7 @@ package cc
 
 import (
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"time"
 )
 
@@ -107,6 +107,8 @@ type Rate struct {
 
 	still time.Time // until when it stays as it is (Estimator.Still)
 
+	beside beside
+
 	// What the sender leaves between its sends while it has something to
 	// send (Gap), smoothed, and how far the gaps lie from that: the queue
 	// the path is to hold on the way out so as not to wait for it (keep).
@@ -191,7 +193,7 @@ const probeOver = 0.25
 
 func NewRate(mss int) *Rate {
 	b := &Rate{mss: mss, initCwnd: initCwndPackets * mss, least: windowedMin{window: minRTTWindow}, over: probeOver,
-		rng: rand.New(rand.NewSource(time.Now().UnixNano()))}
+		rng: rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0))}
 	b.enterStartup()
 	return b
 }
@@ -239,6 +241,7 @@ func (b *Rate) onAck(now time.Time, delivered uint64, rs rateSample, inflight in
 			b.thirds[i], b.seen[i] = rs.queue, true
 		}
 	}
+	b.startBeside(now, rs)
 	if rs.priorDelivered >= b.nextRoundAt {
 		b.round++
 		b.nextRoundAt = delivered
@@ -886,7 +889,7 @@ func (b *Rate) checkFullPipe(rs rateSample) {
 
 func (b *Rate) enterProbeBW(now time.Time) {
 	b.mode, b.cwndGain = bbrProbeBW, 2
-	b.cycleIdx = 2 + b.rng.Intn(6) // start anywhere but the probe and the drain after it
+	b.cycleIdx = 2 + b.rng.IntN(6) // start anywhere but the probe and the drain after it
 	b.beginCycle(false)
 	b.pacingGain = probeBWGains[b.cycleIdx]
 	b.cycleAt = now

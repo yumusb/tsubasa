@@ -36,10 +36,11 @@ that they matter.
 | Replay (data) | per-session monotonic counter, replay window checked **after** AEAD verifies | ✓ + test |
 | Replay/stale handshake | responder tracks seen ephemeral keys + a ±120 s timestamp window (`ErrReplay`/`ErrStale`) | ✓ + test |
 | Active probing | server returns **zero bytes** to any garbage / bad-auth / replayed / stale packet (`relay_probe_test.go`) | ✓ + test |
-| Passive classification (entropy, fixed bytes) | obfs layer: what the encryption leaves in the clear, a packet's header, goes under a keystream, and a handshake's datagrams whole, so no two datagrams share fixed bytes; `ModePlain` is uniformly random, `ModeTLS` begins each datagram like a TLS application-data record (`\x17\x03\x03` + length) for paths that treat traffic without a recognisable header differently | ✓ implemented |
-| Being recognised as a tunnel by protocol, or by what the server answers a prober | the QUIC look (`-look quic`, the client's): a session opens with a captured browser ClientHello in QUIC Initial packets that carries the handshake, data packets have the form of QUIC short-header packets, and a flight that is not a handshake under one of the server's passwords is carried to a real HTTP/3 site, whose certificate the prober is shown. Over fake-TCP the flow opens as a browser's TLS handshake; a server given `-look-site` answers only SYNs whose sequence number is a token under one of its passwords, and a stranger's connection is answered by a userspace TCP stack, with a Linux server's marks on its packets, and carried to the site's TCP port | ✓ + tests; fetched through with an HTTP/3 client on a real path; the fake-TCP site between network namespaces |
+| Passive classification (entropy, fixed bytes) | obfs layer: what the encryption leaves in the clear, a packet's header, goes under a keystream, and a handshake's datagrams whole, so no two datagrams share fixed bytes; over UDP a datagram is uniformly random, and under TCP headers it begins like a TLS application-data record (`\x17\x03\x03` + length), since a TCP flow that begins with random bytes is blocked in places | ✓ implemented |
+| Being recognised as a tunnel by protocol, or by what the server answers a prober | the QUIC look (`-look quic`, the client's): a session opens with a captured browser ClientHello in QUIC Initial packets that carries the handshake, data packets have the form of QUIC short-header packets, and a flight that is not a handshake under one of the server's passwords is carried to a real HTTP/3 site, whose certificate the prober is shown. Over fake-TCP the flow opens as a browser's TLS handshake; the server's own system answers everyone who connects, a client is known by the sealed part of its hello, and any other connection is given to the site's TCP port as it is, from its first byte | ✓ + tests; fetched through with an HTTP/3 client on a real path; the site over TCP between network namespaces, told from the site itself by nothing that was asked of both |
 | Length/timing "drop window" | self-calibrated pad-up/split keeps wire datagrams out of a path's known drop range | ✓ implemented |
-| Untrusted-input parsing | the parsers of the obfuscation, the handshake, the QUIC and TLS forms, frames, streams, IP, DNS and subscriptions are fuzzed (no panic/OOB) | ✓ `Fuzz*` in the packages' tests |
+| Another program put in the place of this one by its own `-update` | it takes what the author has signed (Ed25519, over the sums of a release's archives) and what is newer than itself; who hosts it, carries it or asks for it makes no difference | ✓ + test (whoever has the key can sign anything: it is on no server, nor with the account that publishes) |
+| Untrusted-input parsing | the parsers of the obfuscation, the handshake, the QUIC and TLS forms, frames, streams, a network's map, IP, DNS and subscriptions are fuzzed (no panic/OOB) | ✓ `Fuzz*` in the packages' tests |
 | UDP blocked/throttled | fake-TCP: the same packets under TCP headers; with `-transport auto` as one more path of the session, which the traffic goes over to within two seconds when UDP answers nothing | implemented + live-tested on a real international path (see below) |
 
 ## What is NOT defended (gaps)
@@ -47,8 +48,9 @@ that they matter.
 - **Traffic-analysis correlation** (packet timing/volume, flow start/stop). The
   AEAD hides content, not the shape. A global observer correlating client and
   exit flows is out of scope. No cover traffic / constant-rate padding.
-- **`ModeTLS` is a record header and no more.** It gives each datagram the
-  *header* of a TLS record; there is no TLS handshake behind it.
+- **Under TCP headers the obfuscation gives a record's header and no more.** Each
+  datagram has the *header* of a TLS record; there is no TLS handshake behind it. Told to
+  (`-obfs-prefix tls`), it does the same over UDP, where nothing else begins so.
 - **fake-TCP is a header-rewrite transport, not kernel TCP.** It is meant to get
   legitimate tsubasa datagrams through passive UDP scrubbing. It has none of TCP's
   retransmission and flow control, so a middlebox that follows a connection's
@@ -114,7 +116,9 @@ that they matter.
   what it sent, which is the limit a QUIC server keeps and bounds reflection
   to that factor; it does not prevent it. The check rests on the site's
   connection IDs being unpredictable. The relay holds at most 1024 flows, each
-  for 30 s of silence, and refuses new senders beyond that. The site sees the
+  for 30 s of silence, and refuses new senders beyond that. Over TCP it carries
+  512 connections at once, whose senders have shown where they are by the
+  handshake. The site sees the
   server's address as the client of whatever a stranger sends through it.
 - **Holders of the password can read a little of a handshake under the
   look.** The server's sealed reply and the header protection of the packet
@@ -133,20 +137,42 @@ that they matter.
   project.** They are specified in `PROTOCOL.md` so that they can be.
 - **Metadata at the exit.** The exit sees the real destinations (it's the NAT).
   Chained relays reduce this; a single exit does not.
+- **The nodes of a network trust those that may bring machines in, and all see its
+  map.** Whoever gets into a machine that may (`admit`: by default those you sit at)
+  can bring in others, and put out all that came after it, until one that came
+  before it, or the network's key, puts it out; what it did ends with it then.
+  Whoever has the network's key has the network. The line of an invitation brings
+  in whoever uses it first, for a day: it is to be sent as a password is. Every
+  node knows of every other its name, its addresses inside and
+  outside, and how far each is from each. A node that hands on the others'
+  sessions (`relay`) cannot read them; it sees which two talk, when, and how
+  much. A node that is taken out is refused by each of the others once that one
+  has heard of it, and not before. One that may see to the others (`manage`, the same
+  ones by default) changes their settings, reads their logs and sends their traffic out
+  elsewhere; what it has them run is their own program, and a release that the author has
+  signed.
 
 ## Operational guidance
 
-- Clients of public servers: enable obfs (`obfs.enabled = true`); prefer
-  `ModeTLS` on paths that treat high-entropy traffic differently. Or have the
+- Clients of public servers: enable obfs (`obfs.enabled = true`), and leave its
+  prefix to the wire (no `obfs.prefix`, no `-obfs-prefix`). Or have the
   server listen on UDP port 443 and give the clients the QUIC look with a real
   HTTP/3 site's name (`-look quic -look-name NAME`), where that is what a path
   expects to see; choose a site whose name a client could plausibly ask the
   server's address for. `-look-site NAME:443` at the server besides makes it
   that site from its start on, before a client has come.
-- fake-TCP requires Linux raw sockets. It takes its port from the system's TCP
-  with a socket that listens and sees nothing; where another program listens there
-  it puts a rule in the firewall for as long as it runs, that drops RSTs from its
-  port (iptables, or nft where there is none). A Windows client sends it through
+- A server on Linux that may change the host's nftables adds a table of its own,
+  by which what strangers send is let in at 1000 packets a second from each
+  address and 10 000 from all: a flood takes no time from the clients. What fills
+  the host's line before it gets there no program on the host can help.
+- Behind `-gateway`, and yamabiko's `[gateway]`, anybody can send by UDP to a port
+  that a client has gone out by in the last two hours, as behind a router that is
+  open for games. What no program there waits for, its system drops.
+  `-firewall=false` at the server has it let in answers alone.
+- fake-TCP requires Linux raw sockets, and at a server CAP_NET_ADMIN: without it
+  each client's connection ends with a reset of the system's. A client takes its port
+  from the system's TCP with a socket that listens and sees nothing. A server's port
+  has to be its alone. A Windows client sends it through
   WinDivert, a third-party kernel driver loaded as administrator. It is given
   only the inbound segments of the one flow, but a driver has the kernel's
   privileges: take it from the official release and check its signature.
@@ -160,5 +186,5 @@ that they matter.
 - `internal/mimic` — QUIC Initial protection against the vectors of RFC 9001
   Appendix A; a real browser's flight read back; the relay's limit and when it
   ends; fuzz harnesses over every parser a stranger's datagram reaches.
-- `internal/obfs`, `frame`, `stream`, `approute`, `names`, `subscribe` — fuzz
-  harnesses over the untrusted-input parsers.
+- `internal/obfs`, `frame`, `stream`, `mesh`, `approute`, `names`, `subscribe` —
+  fuzz harnesses over the untrusted-input parsers.

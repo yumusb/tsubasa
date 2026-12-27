@@ -6,6 +6,8 @@ import (
 	"context"
 	"net"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/crypto"
 )
 
 const probeTimeout = 5 * time.Second
@@ -37,13 +39,19 @@ func Probe(ctx context.Context, addr string, cfg Config) (time.Duration, error) 
 		// A node under the QUIC look takes sessions from that handshake alone. The
 		// time is from the first flight to the session, a flight sent again and
 		// its wait included: how long a dial to the node takes, as it is now.
-		_, took, err := handshakeQUIC(raw, cfg)
+		cfg.oneKey = !cfg.Hellos.Take(raw.RemoteAddr().String(), cfg.TwoKeys)
+		sess, took, err := handshakeQUIC(raw, cfg)
+		if err == nil && cfg.Hellos != nil {
+			cfg.Hellos.answered(raw.RemoteAddr().String(), sess.PeerAnnounced(crypto.CapTwoKeys))
+		}
 		return took, err
 	}
 
 	// As the client makes its session: an init that goes unanswered is
-	// followed by another, and the time is the answered one's round trip.
-	_, rtt, err := handshakeOver(wrapWire(raw, cfg, nil, false), cfg)
+	// followed by another, and the time is the answered one's round trip. No
+	// session is wanted, and so no keys for it (Config.newInitiator).
+	cfg.without |= crypto.CapPQ
+	_, rtt, err := handshakeOver(wrapWire(raw, cfg, nil, false), cfg, handshakeRetry)
 	return rtt, err
 }
 
@@ -69,6 +77,7 @@ func ProbeVia(ctx context.Context, addr *net.UDPAddr, hop, cfg Config) (time.Dur
 		return 0, err
 	}
 	defer wire.Close()
-	_, rtt, err := handshakeOver(wire, inner)
+	inner.without |= crypto.CapPQ
+	_, rtt, err := handshakeOver(wire, inner, handshakeRetry)
 	return rtt, err
 }

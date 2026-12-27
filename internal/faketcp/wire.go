@@ -4,9 +4,20 @@ package faketcp
 
 import (
 	"errors"
+	"net"
 	"net/netip"
 	"time"
 )
+
+// ErrPortUsed is of a port that another program has.
+var ErrPortUsed = errors.New("another program has it")
+
+// portRange is the ports a wire takes: one, or a range of them.
+type portRange struct{ first, last uint16 }
+
+func onePort(p uint16) portRange { return portRange{p, p} }
+
+func (r portRange) has(p uint16) bool { return p >= r.first && p <= r.last }
 
 // ErrUnsupported is returned by Dial/Listen where raw-socket fake-TCP is not
 // available: off Linux and Windows, and by Listen on Windows (it only dials).
@@ -34,7 +45,6 @@ type WirePacketConn interface {
 	Close() error
 }
 
-// Listen opens a fake-TCP listener on port over IPv4: ListenPorts on one port.
-func Listen(port uint16, baseISN uint32) (WirePacketConn, error) {
-	return ListenPorts(port, port, baseISN, false)
-}
+// Give gives away a connection to a server that is no client's (Listener.OnDoubt). c is the system's, and has all that came by it still to be read; done is to be called when
+// that is closed. ok is false where it is over, and where it was answered or is a client's.
+type Give = func() (c *net.TCPConn, done func(), ok bool)

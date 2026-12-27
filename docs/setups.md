@@ -11,6 +11,7 @@ last column is where the speed on a bad path comes from
 | some of it by one server, some by another | yamabiko, with a lane for each | `tsubasa-tun` with `-streams` on each | **streams** |
 | the TV and the console at home as well | yamabiko on a Linux machine, with `[gateway]` | `tsubasa-tun` with `-streams` | **streams** |
 | all traffic of a server or a small box, nothing sorted | `tsubasa-tun -mode client` | `tsubasa-tun` | packets |
+| your own machines, each reaching the others | yamabiko with `[mesh]` | the same, or `tsubasa-tun` with `-mesh` | **streams** |
 | clients of one server reaching each other | yamabiko or `tsubasa-tun -mode client` | `tsubasa-tun` with `-client-to-client` | packets |
 | one application's UDP: a WireGuard peer, a game | `tsubasa-client` | `tsubasa-server` | packets |
 
@@ -37,7 +38,8 @@ retransmits for itself.
 
 ## The server for it
 
-On Linux, as root, with its UDP port open in the firewall:
+On Linux, as root, with its UDP port open in the provider's firewall, if there is
+one (the host's own it sees to itself):
 
 ```sh
 TSUBASA_PASSWORD='a long random secret' \
@@ -105,6 +107,17 @@ For several servers, put them all into one yamabiko: `nodes`, with a lane for
 whatever should go by a particular one.
 
 ## Machines that reach each other
+
+**A network of your own machines** has them reach each other wherever they are:
+what listens on another is had at its name (`http://nas.internal:8096`, `ssh
+nas`), and so are the networks behind it, the internet by its line, and its
+tsubasa, whose settings and exit you change from where you sit. They go to each
+other straight where their routers allow it, and by way of one of them where they
+do not or where that is quicker. A computer makes the network or comes into one in
+yamabiko's panel, under *Machines*, by a line that is pasted once, and a server with
+`tsubasa-tun mesh join`. It needs no server: two computers, each behind its own router, find each
+other. One thing of one machine is given to a friend by such a line too, and nothing else with it. [How it
+works](how-it-works.md#a-network-of-ones-own-machines) has the commands.
 
 **Clients of one server** can reach each other through it at their inner
 addresses, when
@@ -179,7 +192,16 @@ With the line there and still slow:
 - **Uploads are slow, or everything waits while one runs.** Tell yamabiko the
   line's upload speed: `max-rate = "30M"`. At the server, `-max-rate` does the
   same for a port that is sold at some speed.
-- **One end is older than the other.** Upgrade both.
+- **The log says that this system lets a UDP socket hold 208 kB and no more.** So it is on
+  Linux before 6.18 for a program without `CAP_NET_ADMIN`: run by an ordinary user, or in a
+  container, also as root there. What a fast download brings at once does not fit: on one core
+  such a client had 510 Mbit/s where one with room had 570. Give it the room with
+  `sysctl -w net.core.rmem_max=8388608` on the machine itself, for a container on its host (a
+  line in `/etc/sysctl.d/` keeps it), or the right to take it: `docker run --cap-add NET_ADMIN`,
+  or `setcap cap_net_admin+ep` on the program. A server with slow uploads can have the same.
+- **One end is older than the other.** Upgrade both. From 313.05 on yamabiko's panel
+  does it at a click, for every machine of your network; `tsubasa-tun -update` does it
+  on a server by itself; and one before that is replaced by hand, from the archive.
 
 ## When it does not come up
 

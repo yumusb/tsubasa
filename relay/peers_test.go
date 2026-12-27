@@ -249,6 +249,38 @@ func TestOnlyPeersAreServedAndARefusedKeyIsNamed(t *testing.T) {
 	}
 }
 
+// A whole client under a refused key, whatever it wears, hears nothing for as long as it
+// asks, and the server goes on serving the others.
+func TestAClientUnderARefusedKeyIsLeftToItself(t *testing.T) {
+	was := handshakeTimeout
+	handshakeTimeout = 600 * time.Millisecond
+	defer func() { handshakeTimeout = was }()
+	for name, dressed := range map[string]bool{"bare": false, "obfuscated": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			served, refused := crypto.DerivePSK("the key that is served"), crypto.DerivePSK("the key that is not")
+			wire := udpListen(t)
+			defer wire.Close()
+			go NewServer(wire, startEcho(ctx, t), Config{PSK: served, Peers: []Peer{{Name: "gone", PSK: refused, Refuse: "taken off the server"}}, MaxWire: 1452}).Run(ctx)
+			at := wire.LocalAddr().(*net.UDPAddr)
+			dial := func(psk []byte) error {
+				w, _, _, err := dialFirst([]*net.UDPAddr{at, at, at, at}, Config{PSK: psk, MaxWire: 1452, Obfs: dressed}, nil)
+				if err == nil {
+					w.Close()
+				}
+				return err
+			}
+			if err := dial(refused); !isTimeout(err) {
+				t.Fatalf("under the refused key: %v", err)
+			}
+			if err := dial(served); err != nil {
+				t.Fatalf("and then under the other: %v", err)
+			}
+		})
+	}
+}
+
 // A client that comes back from another port of the same address -- each
 // session it makes has a socket of its own -- has its key tried first, as one
 // from the same port does: while the time for trying every key is spent, it is
@@ -275,7 +307,7 @@ func TestAClientBackFromAnotherPortIsTriedUnderItsKeyFirst(t *testing.T) {
 			s.keys.gate.mu.Lock()
 			s.keys.gate.credit, s.keys.gate.at = -time.Hour, time.Now()
 			s.keys.gate.mu.Unlock()
-			d := cli.dialServer(0)
+			d := cli.dialServer(0, nil)
 			if d.err != nil {
 				t.Fatalf("every key's trial held back: the client's next session, from another port, was not made: %v", d.err)
 			}

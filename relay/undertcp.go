@@ -96,6 +96,9 @@ func (c *Client) autoLook(l *link.Link, aw *autoWire) autoIn {
 	// is for, whatever it lost and repaired on the way. (What it gave
 	// is not what arrived; an application gives what it sees arrive.)
 	in := autoIn{streams: c.onStreams.Load()}
+	if t := c.talk.Load(); t != nil {
+		in.streams += t.carried.Load()
+	}
 	in.bytes = c.inPackets.Load() + in.streams
 	udp, tcp := false, false // some path of each answers
 	udpGone, tcpGone := false, false
@@ -159,15 +162,19 @@ func (c *Client) underTCPStep(l *link.Link, mw *multiWire, aw *autoWire, in auto
 // openUnderTCP gives the session its path under TCP headers, or that path a
 // flow anew where it has one that died.
 func (c *Client) openUnderTCP(l *link.Link, mw *multiWire) {
+	to := c.tcpAddr(c.currentServer())
+	if to == nil {
+		return
+	}
 	path, ok := l.ApartPath()
 	if ok {
-		l.PathMoved(path)
+		l.PathAnew(path)
 	} else if path, ok = l.SparePath(); !ok {
 		return
 	}
 	l.Apart(path, false)
 	c.size(l, mw, true)
-	if err := c.drawFlow(l, mw, path, placeAt(c.tcpAddr(c.currentServer())), true); err != nil {
+	if err := c.drawFlow(l, mw, path, placeAt(to), true); err != nil {
 		l.NoneApart() // the next to have its number may be a flow over UDP
 		c.cfg.logf("transport auto: path %d: %v", path, err)
 	}

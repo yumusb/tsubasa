@@ -8,22 +8,20 @@ package netcfg
 
 import (
 	"errors"
-	"net"
 	"net/netip"
 )
 
 var errUnsupported = errors.New("netcfg: host networking is not written for this system (Linux, Windows, FreeBSD and macOS have it)")
 
-func SetupTun(string, string, int) error                           { return errUnsupported }
-func SetupGateway(string) (func(), error)                          { return nil, errUnsupported }
-func SetupRoutes([]string, string, []*net.UDPAddr) (func(), error) { return nil, errUnsupported }
-func SetupSplitRoutes([]string, string, []*net.UDPAddr) (func(), error) {
-	return nil, errUnsupported
-}
-func SinkIPv6(string) (func(), error)               { return nil, errUnsupported }
-func SetupDNS(string, []netip.Addr) (func(), error) { return nil, errUnsupported }
-func NewHostRoutes(string) (*HostRoutes, error)     { return nil, errUnsupported }
-func NewRangeRoutes(string) (*RangeRoutes, error)   { return nil, errUnsupported }
+func SetupTun(string, string, int) error             { return errUnsupported }
+func SetupGateway(string, TunDevice) (func(), error) { return nil, errUnsupported }
+func SinkIPv6(string) (func(), error)                { return nil, errUnsupported }
+func SetupDNS(string, []netip.Addr) (func(), error)  { return nil, errUnsupported }
+func tableOf(string) (*routeTable, error)            { return nil, errUnsupported }
+func DefaultRoute() (gw, iface string, err error)    { return "", "", errUnsupported }
+func journalDir() (dir string, boot int64)           { return "", 0 }
+
+func rangeRoutes(string, *routeJournal) (*RangeRoutes, error) { return nil, errUnsupported }
 
 // SetupLANGateway is Linux's alone for now.
 func SetupLANGateway([]string, string, netip.Addr) (func(), error) {

@@ -62,7 +62,7 @@ func SetupTun(name, addr string, mtu int) error {
 //     that anchor, which is emptied on exit;
 //   - pf in use without it: it fails, saying what to add, rather than touch
 //     the host's rules.
-func SetupGateway(tunSubnet string) (func(), error) {
+func SetupGateway(tunSubnet string, _ TunDevice) (func(), error) {
 	v4, v6, err := splitCIDRs(strings.Split(tunSubnet, ","))
 	if err != nil {
 		return nil, err

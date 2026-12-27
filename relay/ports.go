@@ -66,6 +66,19 @@ const (
 // maxSocks is how many sockets a set counts (portVia.sock).
 const maxSocks = 256
 
+// CanListen says what is wrong with an address to listen at, as far as that shows in it.
+func CanListen(addr string) error {
+	host, first, _, ranged, err := listenRange(addr)
+	if err != nil {
+		return err
+	}
+	if ranged {
+		addr = net.JoinHostPort(host, strconv.Itoa(first))
+	}
+	_, err = net.ResolveUDPAddr("udp", addr)
+	return err
+}
+
 // ListenPorts listens as ListenUDP does, on one port or on a range of them
 // given as HOST:FIRST-LAST; and where HOST leaves the address open, at each
 // address localAddresses names besides. A range, or several addresses, is

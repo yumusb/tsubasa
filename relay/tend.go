@@ -32,8 +32,12 @@ func (s *Server) tend(ctx context.Context, ss *serverSession) {
 		}
 		say(l.Round(now)...)
 		say(ss.asker.round(l, now))
-		if n := l.Vanished(); n > 0 {
-			s.cfg.logf("session %d: nothing of about %d bytes arrives at the client, and other lengths do", l.ID(), n)
+		if of, longest := l.Vanished(), l.Reached(); of > 0 || longest > 0 {
+			if longest > 0 {
+				s.cfg.logf("session %d: nothing longer than %d bytes arrives at the client", l.ID(), longest)
+			} else {
+				s.cfg.logf("session %d: nothing of about %d bytes arrives at the client, and other lengths do", l.ID(), of)
+			}
 			for range 3 { // one of them, so that the client looks for what else does not (calib)
 				if w, err := l.EncodeProbe(0, 100+mrand.IntN(100)); err == nil {
 					say(w)
@@ -76,8 +80,12 @@ func (c *Client) tend(ctx context.Context) {
 				_, _ = tun.Write(w)
 			}
 			tellTo(tun, a.round(l, now))
-			if n := l.Vanished(); n > 0 {
-				c.cfg.logf("nothing of about %d bytes arrives at the server, and other lengths do", n)
+			if of, longest := l.Vanished(), l.Reached(); of > 0 || longest > 0 {
+				if longest > 0 {
+					c.cfg.logf("nothing longer than %d bytes arrives at the server", longest)
+				} else {
+					c.cfg.logf("nothing of about %d bytes arrives at the server, and other lengths do", of)
+				}
 				if c.cal != nil {
 					c.cal.Look()
 				}
@@ -135,8 +143,8 @@ type asker struct {
 // session to count.
 func (a *asker) begin(l *link.Link, with string, from *asker) []byte {
 	f := a.cfg.FEC
-	if !f.Enabled {
-		return nil
+	if !f.Enabled || l.Along() {
+		return l.TellNow() // no repairs, or as many as the peer sees fit; but a word goes behind the handshake all the same (lookSettings)
 	}
 	var rest calm
 	var asked fecAsk
@@ -171,6 +179,10 @@ func (a *asker) round(l *link.Link, now time.Time) (w []byte) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if l.Along() {
+		a.log.along(a.cfg, l, a.who, now)
+		return nil
+	}
 	k, missing := l.PeerGenerationSize(), l.Missing(now)
 	sparse := k > 0 && k <= link.SparseGen
 	if a.rest.judging || a.rest.level > 0 && missing {

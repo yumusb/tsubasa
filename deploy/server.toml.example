@@ -9,12 +9,11 @@
 listen      = ":15300"
 upstream    = "127.0.0.1:51820"
 fec         = true
-fec-gen     = 16
+fec-gen     = 16            # this and the next three: for clients of 312 or before
 fec-min     = 0             # repairs to a group, however little the path loses
 fec-target  = 0.001
 harq        = true
 cc          = false
-obfs-prefix = "tls"         # of what goes to clients that obfuscate; whether they do, or wear a look, is theirs to set
 # Whoever is not a client of yours finds the site that the clients' looks ask
 # for, once one has. This fixes the site, from the start on:
 # look-site   = "www.example.org:443"   # a real site that speaks HTTP/3

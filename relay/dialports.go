@@ -32,8 +32,17 @@ func (c *Client) dialAddr(server *net.UDPAddr) *net.UDPAddr {
 }
 
 // tcpAddr is where a flow under TCP headers goes: the further ways to server
-// are UDP's.
+// are UDP's. nil: there is nowhere, the server being a node that is reached by others
+// alone.
 func (c *Client) tcpAddr(server *net.UDPAddr) *net.UDPAddr {
+	if c.cfg.further != nil {
+		if c.cfg.straight != nil {
+			if at := c.cfg.straight(); len(at) > 0 {
+				return net.UDPAddrFromAddrPort(at[0])
+			}
+		}
+		return nil
+	}
 	if a := c.dialAddr(server); a.IP.Equal(server.IP) {
 		return a
 	}
@@ -42,6 +51,9 @@ func (c *Client) tcpAddr(server *net.UDPAddr) *net.UDPAddr {
 
 // learnPorts takes the ports server said it has.
 func (c *Client) learnPorts(server *net.UDPAddr, ports []uint16) {
+	if c.cfg.further != nil {
+		return // a node is asked everywhere (asknode.go)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.planLocked(server, ports)
@@ -65,17 +77,21 @@ func (c *Client) planLocked(server *net.UDPAddr, ports []uint16) *dialPlan {
 	return p
 }
 
+// planOfLocked is what the client knows of server's places, nil if there is one alone. A
+// server not heard from yet has the port the client was given, at each of its addresses.
+func (c *Client) planOfLocked(server *net.UDPAddr) *dialPlan {
+	if p := c.dial[server.String()]; p != nil || len(c.cfg.Also) == 0 {
+		return p
+	}
+	return c.planLocked(server, []uint16{uint16(server.Port)})
+}
+
 // dialFailed moves the next handshake with server on from tried, which did not
 // answer, to the server's next place; it says which, the zero value for none.
-// A server not heard from yet has the port the client was given, at each of
-// its addresses.
 func (c *Client) dialFailed(server, tried *net.UDPAddr) netip.AddrPort {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p := c.dial[server.String()]
-	if p == nil && len(c.cfg.Also) > 0 {
-		p = c.planLocked(server, []uint16{uint16(server.Port)})
-	}
+	p := c.planOfLocked(server)
 	if p == nil {
 		return netip.AddrPort{}
 	}

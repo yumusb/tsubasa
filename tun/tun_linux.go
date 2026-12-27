@@ -11,8 +11,10 @@
 package tun
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -23,6 +25,13 @@ import (
 type Device struct {
 	f    *os.File
 	name string
+
+	// What More reads by, which one goroutine calls.
+	raw  syscall.RawConn
+	now  func(fd uintptr) bool
+	into []byte
+	n    int
+	err  error
 }
 
 // Open creates (or attaches to) a TUN interface. If name is empty the kernel
@@ -50,7 +59,52 @@ func Open(name string) (*Device, error) {
 		unix.Close(fd)
 		return nil, fmt.Errorf("tun: set nonblock: %w", err)
 	}
-	return &Device{f: os.NewFile(uintptr(fd), "/dev/net/tun"), name: ifr.Name()}, nil
+	f := os.NewFile(uintptr(fd), "/dev/net/tun")
+	raw, err := f.SyscallConn()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("tun: %w", err)
+	}
+	return device(f, raw, ifr.Name()), nil
+}
+
+func device(f *os.File, raw syscall.RawConn, name string) *Device {
+	d := &Device{f: f, name: name, raw: raw}
+	d.now = func(fd uintptr) bool {
+		d.n, d.err = unix.Read(int(fd), d.into)
+		return true // it does not wait
+	}
+	return d
+}
+
+// File is another handle of the interface, which stays while there is one: for a program
+// that begins anew (anew) and goes on with it as Of.
+func (d *Device) File() (*os.File, error) {
+	raw, err := d.f.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	n := -1
+	if cerr := raw.Control(func(fd uintptr) { n, err = unix.FcntlInt(fd, unix.F_DUPFD_CLOEXEC, 0) }); cerr != nil || err != nil {
+		return nil, errors.Join(cerr, err)
+	}
+	return os.NewFile(uintptr(n), "/dev/net/tun"), nil
+}
+
+// Of is the interface that f, a File, is a handle of.
+func Of(f *os.File) (*Device, error) {
+	raw, err := f.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	ifr, err := unix.NewIfreq("")
+	if err != nil {
+		return nil, err
+	}
+	if cerr := raw.Control(func(fd uintptr) { err = unix.IoctlIfreq(int(fd), unix.TUNGETIFF, ifr) }); cerr != nil || err != nil {
+		return nil, errors.Join(cerr, err)
+	}
+	return device(f, raw, ifr.Name()), nil
 }
 
 // Name is the interface name the kernel assigned.
@@ -58,6 +112,15 @@ func (d *Device) Name() string { return d.name }
 
 // Read reads one IP packet from the interface into p.
 func (d *Device) Read(p []byte) (int, error) { return d.f.Read(p) }
+
+// More reads one IP packet into p if there is one, and does not wait for it.
+func (d *Device) More(p []byte) (n int, ok bool) {
+	d.into, d.n, d.err = p, 0, nil
+	if d.raw.Read(d.now) != nil || d.err != nil {
+		return 0, false // a Read says what there is to say
+	}
+	return d.n, true
+}
 
 // Write writes one IP packet to the interface.
 func (d *Device) Write(p []byte) (int, error) { return d.f.Write(p) }

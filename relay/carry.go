@@ -221,7 +221,7 @@ func (p *CarryPort) dial() (*carriedConn, error) {
 	for range 1 << 16 {
 		p.last++
 		if _, taken := p.chans[p.last]; p.last != 0 && !taken {
-			c := &carriedConn{p: p, channel: p.last, in: make(chan []byte, carryQueue), closed: make(chan struct{})}
+			c := &carriedConn{chanConn{in: make(chan []byte, carryQueue), closed: make(chan struct{}), gone: p.closed}, p, p.last}
 			p.chans[p.last] = c
 			return c, nil
 		}
@@ -229,17 +229,16 @@ func (p *CarryPort) dial() (*carriedConn, error) {
 	return nil, errors.New("relay: every channel of the chain is in use")
 }
 
-// carriedConn is a client's wire through a chain: a wireConn.
-type carriedConn struct {
-	p        *CarryPort
-	channel  uint16
+// chanConn is the reading side of a client's wire that is no socket.
+type chanConn struct {
 	in       chan []byte // a skid buffer: what has come and is not read yet
 	closed   chan struct{}
+	gone     <-chan struct{} // what the wire goes through is closed
 	once     sync.Once
 	deadline deadline.Deadline
 }
 
-func (c *carriedConn) Read(b []byte) (int, error) {
+func (c *chanConn) Read(b []byte) (int, error) {
 	select {
 	case d := <-c.in:
 		return copy(b, d), nil
@@ -252,12 +251,19 @@ func (c *carriedConn) Read(b []byte) (int, error) {
 		return 0, os.ErrDeadlineExceeded
 	case <-c.closed:
 		return 0, net.ErrClosed
-	case <-c.p.closed:
+	case <-c.gone:
 		return 0, net.ErrClosed
 	}
 }
 
-func (c *carriedConn) SetReadDeadline(t time.Time) error { c.deadline.Set(t); return nil }
+func (c *chanConn) SetReadDeadline(t time.Time) error { c.deadline.Set(t); return nil }
+
+// carriedConn is a client's wire through a chain: a wireConn.
+type carriedConn struct {
+	chanConn
+	p       *CarryPort
+	channel uint16
+}
 
 func (c *carriedConn) Write(b []byte) (int, error) { return c.send(b, false) }
 
@@ -294,7 +300,7 @@ var carriedFar = &net.UDPAddr{IP: net.IP{0xfd, 'c', 'a', 'r', 'r', 'i', 'e', 'd'
 func NewCarriedClient(app PacketIO, port *CarryPort, cfg Config, keepalive time.Duration) *Client {
 	cfg = carriedConfig(cfg)
 	cfg.carry = port
-	cfg.wayOutOf = func(*net.UDPAddr) (net.IP, error) { return carriedFar.IP, nil } // the chain's client watches the way out
+	cfg.wayOutOf = func(*net.UDPAddr) (net.IP, int, error) { return carriedFar.IP, 0, nil } // the chain's client watches the way out
 	return &Client{app: app, servers: []*net.UDPAddr{carriedFar}, cfg: cfg, keepalive: keepalive, silence: make(chan *link.Link, 1)}
 }
 
@@ -321,7 +327,7 @@ func carriedConfig(cfg Config) Config {
 	cfg.Calibrate, cfg.CC = false, false
 	cfg.Obfs, cfg.ObfsPrefix, cfg.Look, cfg.LookName, cfg.LookTarget = false, "", "", "", ""
 	cfg.Transport, cfg.Paths, cfg.Hop, cfg.Autotune = "", 1, 0, 0
-	cfg.Control = nil
+	cfg.Control, cfg.Mesh = nil, nil
 	return cfg
 }
 
@@ -331,7 +337,7 @@ func carriedConfig(cfg Config) Config {
 // one is a peer to it.
 func NewCarrier(conn packetWire, cfg Config) (*Server, packetWire) {
 	w := &carriedWire{in: make(chan carriedDatagram, carryQueue), closed: make(chan struct{}), carriers: make(map[uint32]*carrier)}
-	cfg.bare = true
+	cfg.bare, cfg.Users = true, nil // its clients are relays, and no reload of a server's is for them
 	s := NewServer(conn, nil, cfg)
 	s.newUpstream = func(context.Context, uint32) (upConn, error) { return w.join(), nil }
 	return s, w
@@ -371,7 +377,7 @@ func alsoCarried(ctx context.Context, hub *tunHub, cfg Config) {
 		return
 	}
 	hop := cfg
-	hop.PSK, hop.Peers, hop.Streams, hop.Transport = cfg.Carried.PSK, nil, false, "udp"
+	hop.PSK, hop.Peers, hop.Streams, hop.Transport, hop.Mesh = cfg.Carried.PSK, nil, false, "udp", nil
 	carrier, wire := NewCarrier(cfg.Carried.Conn, hop)
 	inner := carriedConfig(cfg)
 	inner.MaxWire, _ = CarriedSizes(cfg.MaxWire)

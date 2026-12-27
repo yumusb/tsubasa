@@ -3,9 +3,11 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -30,6 +32,15 @@ func (d *fakeDevice) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 func (d *fakeDevice) SetReadDeadline(time.Time) error { return nil }
+
+func (d *fakeDevice) More(p []byte) (int, bool) {
+	select {
+	case pkt := <-d.reads:
+		return copy(p, pkt), true
+	default:
+		return 0, false
+	}
+}
 
 func ipPacket(src, dst string) []byte {
 	p := make([]byte, 20)
@@ -79,8 +90,8 @@ func TestTunHubDemux(t *testing.T) {
 	h := newTunHub(dev)
 	a := make(chan []byte, 4)
 	b := make(chan []byte, 4)
-	h.register(netip.MustParseAddr("10.9.0.2"), "a", func(p []byte) { a <- p })
-	h.register(netip.MustParseAddr("10.9.0.3"), "b", func(p []byte) { b <- p })
+	h.register(netip.MustParseAddr("10.9.0.2"), "a", func(p []byte, _ *outgoing) { a <- bytes.Clone(p) })
+	h.register(netip.MustParseAddr("10.9.0.3"), "b", func(p []byte, _ *outgoing) { b <- bytes.Clone(p) })
 	go h.run(ctx)
 
 	dev.reads <- ipPacket("1.1.1.1", "10.9.0.2") // -> a
@@ -143,8 +154,8 @@ func TestHubUpstreamWritesToDevice(t *testing.T) {
 func TestHubUnregisterOwnerChecked(t *testing.T) {
 	h := newTunHub(nil)
 	ip := netip.MustParseAddr("10.9.0.2")
-	h.register(ip, "sessionA", func([]byte) {})
-	h.register(ip, "sessionB", func([]byte) {}) // B re-homes the same inner IP
+	h.register(ip, "sessionA", func([]byte, *outgoing) {})
+	h.register(ip, "sessionB", func([]byte, *outgoing) {}) // B re-homes the same inner IP
 
 	// A is reaped after B took over: must NOT delete B's live route.
 	h.unregister(ip, "sessionA")
@@ -163,4 +174,61 @@ func TestHubUnregisterOwnerChecked(t *testing.T) {
 	if ok {
 		t.Fatal("B's own unregister should have removed the route")
 	}
+}
+
+// endless is an adapter that always has another packet, for the first address.
+type endless struct {
+	fakeDevice
+	of   [2]string
+	read atomic.Int64
+}
+
+func (d *endless) Read(p []byte) (int, error) { n, _ := d.More(p); return n, nil }
+func (d *endless) More(p []byte) (int, bool) {
+	to := d.of[0]
+	if d.read.Add(1) == 3 {
+		to = d.of[1]
+	}
+	return copy(p, ipPacket("192.0.2.1", to)), true
+}
+
+type wireSaid struct {
+	packetWire
+	said chan struct{}
+}
+
+func (w wireSaid) WriteToUDP(b []byte, _ *net.UDPAddr) (int, error) {
+	select {
+	case w.said <- struct{}{}:
+	default:
+	}
+	return len(b), nil
+}
+
+// The packet of one server's client goes although those for another's never end: two serve one
+// adapter where one of them is for chains (Carried).
+func TestNoPacketWaitsForTheAdapterToBeEmpty(t *testing.T) {
+	d := &endless{of: [2]string{"10.9.0.2", "10.9.0.3"}}
+	h := newTunHub(d)
+	wires := []wireSaid{{said: make(chan struct{}, 1)}, {said: make(chan struct{}, 1)}}
+	for i, w := range wires {
+		s := &Server{conn: w}
+		h.register(netip.MustParseAddr(d.of[i]), s, func(pkt []byte, out *outgoing) {
+			t := out.of(s)
+			t.wires, t.addrs = append(t.wires, pkt), append(t.addrs, nil)
+			if len(t.wires) >= togetherMost {
+				t.flush()
+			}
+		})
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	over := make(chan struct{})
+	go func() { defer close(over); _ = h.run(ctx) }()
+	select {
+	case <-wires[1].said:
+	case <-time.After(5 * time.Second):
+		t.Errorf("it waits still, %d packets on", d.read.Load())
+	}
+	stop()
+	<-over
 }

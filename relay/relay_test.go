@@ -127,11 +127,15 @@ type sizeTap struct {
 	mu     sync.Mutex
 	client *net.UDPAddr
 	sizes  []int
+	tls    int // how many began as a TLS record
 }
 
-func (tp *sizeTap) record(n int) {
+func (tp *sizeTap) record(d []byte) {
 	tp.mu.Lock()
-	tp.sizes = append(tp.sizes, n)
+	tp.sizes = append(tp.sizes, len(d))
+	if bytes.HasPrefix(d, []byte{0x17, 3, 3}) {
+		tp.tls++
+	}
 	tp.mu.Unlock()
 }
 
@@ -154,7 +158,7 @@ func (tp *sizeTap) run(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		tp.record(n)
+		tp.record(buf[:n])
 		if from.String() == tp.server.String() { // reply: server -> client
 			tp.mu.Lock()
 			cl := tp.client
@@ -438,9 +442,10 @@ func TestWireSizesDodgeWindow(t *testing.T) {
 // TestObfsEchoDodgesWindow runs the relay with the outer obfuscation layer on,
 // through a size tap, and confirms (a) data still echoes and (b) the on-wire
 // (obfuscated) datagrams still dodge the window -- i.e. the obfs nonce is
-// correctly reserved from the size budget.
+// correctly reserved from the size budget; and that no datagram begins as a TLS
+// record does, over UDP, unless it was asked for.
 func TestObfsEchoDodgesWindow(t *testing.T) {
-	for _, prefix := range []string{"none", "tls"} {
+	for _, prefix := range []string{"", "none", "tls"} {
 		t.Run(prefix, func(t *testing.T) { testObfsEcho(t, prefix) })
 	}
 }
@@ -506,6 +511,9 @@ func testObfsEcho(t *testing.T, prefix string) {
 		if s > cfg.MaxWire {
 			t.Fatalf("obfuscated datagram of %d B exceeds MaxWire %d", s, cfg.MaxWire)
 		}
+	}
+	if want := map[string]int{"tls": len(tap.sizes)}[prefix]; tap.tls != want {
+		t.Fatalf("%d of %d datagrams begin as a TLS record, want %d", tap.tls, len(tap.sizes), want)
 	}
 	t.Logf("obfs on: %d wire datagrams, all outside [%d,%d] and <= %d",
 		len(tap.sizes), cfg.Win.Lo, cfg.Win.Hi, cfg.MaxWire)
@@ -966,8 +974,8 @@ func TestASendingClientStaysWithItsServerStartedAgain(t *testing.T) {
 	cli.mu.Lock()
 	after, idx := cli.link, cli.serverIdx
 	cli.mu.Unlock()
-	if !strings.Contains(said.String(), "silent") || after == before {
-		t.Fatalf("the server knows the session no more, and the client did not find it silent and make another:\n%s", said)
+	if !strings.Contains(said.String(), "has ended the session") || after == before {
+		t.Fatalf("the server knows the session no more, and the client did not hear of it and make another:\n%s", said)
 	}
 	if echoes.Load() == n || idx != 0 {
 		t.Fatalf("after the server was started again: echoes going on %v, server %d (want 0)\n%s", echoes.Load() > n, idx, said)
@@ -1008,7 +1016,7 @@ func TestASilentSessionIsAskedAgainWhenTheWayCarries(t *testing.T) {
 		}
 	}
 	mute.Store(false)
-	if !cli.answeredAgain(l, tun) {
+	if !cli.answeredAgain(l, tun, time.Time{}) {
 		t.Fatalf("the way carries again, and the silent session did not answer within %v", l.AnswerTime())
 	}
 }
@@ -1273,7 +1281,7 @@ func (noopPacketIO) Close() error                { return nil }
 
 func TestPacketClientOwnsConfiguredObfuscator(t *testing.T) {
 	c := NewPacketClient(noopPacketIO{}, []*net.UDPAddr{{IP: net.IPv4(127, 0, 0, 1), Port: 1}}, Config{
-		PSK: crypto.DerivePSK("packet client obfuscator test"), Obfs: true,
+		PSK: crypto.DerivePSK("packet client obfuscator test"), Obfs: true, Autotune: time.Minute,
 	}, 0)
 	if c.obf == nil {
 		t.Fatal("NewPacketClient did not retain an obfuscator for live autotuning")
@@ -1310,9 +1318,9 @@ func TestWhatTheTunerTries(t *testing.T) {
 		t.Fatalf("no obfuscation, and %v to try", modes)
 	}
 	for prefix, want := range map[string][]obfs.Mode{
-		"none": {obfs.ModePlain, obfs.ModeTLS}, "tls": {obfs.ModeTLS, obfs.ModePlain},
+		"": {obfs.ModePlain, obfs.ModeTLS}, "none": {obfs.ModePlain, obfs.ModeTLS}, "tls": {obfs.ModeTLS, obfs.ModePlain},
 	} {
-		cfg := Config{PSK: psk, Obfs: true, ObfsPrefix: prefix}
+		cfg := Config{PSK: psk, Obfs: true, ObfsPrefix: prefix, Autotune: time.Minute}
 		c := &Client{cfg: cfg, obf: cfg.newObf()}
 		if got := c.tuneModes(); !slices.Equal(got, want) {
 			t.Errorf("set to %s: %v, want %v", prefix, got, want)

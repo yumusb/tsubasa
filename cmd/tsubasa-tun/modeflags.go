@@ -16,7 +16,7 @@ import (
 // peer measures by) are not here, so they draw no warning.
 var (
 	clientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}
-	serverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "link"}
+	serverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "mesh", "out", "link", "firewall"}
 
 	// Flags of the TCP channel that releases before 312 had: passed over, and the log says so.
 	retiredFlags = []string{"tcp-listen", "tcp-cert", "tcp-key"}

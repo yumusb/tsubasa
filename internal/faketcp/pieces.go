@@ -32,7 +32,7 @@ func (e *Endpoint) sealPiece(whole, last *[hdrMost]byte, run [][]byte) int {
 		putHeader(whole[:], s, long)
 		e.sndSeq += uint32(long)
 		e.ipID += uint16(n - 1)
-		s.seq, s.id = e.sndSeq, e.ident(flagACK)
+		s.seq, s.id = e.sndSeq, e.ident()
 	}
 	s.flags = flagACK | flagPSH
 	long := putHeader(last[:], s, len(run[n]))

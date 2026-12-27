@@ -3,88 +3,106 @@
 package mimic
 
 import (
+	"bytes"
 	mrand "math/rand/v2"
-	"sort"
+	"slices"
 )
 
-// A browser does not put its handshake on the wire as one CRYPTO frame followed
-// by padding. It cuts the stream into many CRYPTO frames of uneven size and
-// scatters PING frames and runs of PADDING among them, in an order drawn for
-// each packet -- the capture here had three to twelve CRYPTO frames, two to ten
-// PINGs and a few PADDING runs in every datagram. chaffPayload builds a payload
-// of exactly room bytes that looks like that, carrying the given piece of the
-// stream.
+// A browser lays its hello out so that who looks for the name in it has to read every packet,
+// and to put their frames in order. Chrome 159 does it so (quiche's QuicPacketCreator and
+// QuicChaosProtector, and 161 flights recorded):
 //
-// Which bytes of the stream a datagram carries is not drawn: the n-th datagram
-// of a flight carries the same piece in every transmission (chaffShare bytes of
-// it, from n times that). On a path that loses datagrams this is what makes a
-// flight sent again worth the most: any copy of each datagram will do, whichever
-// transmission it came in. Only the cutting inside a datagram is new each time.
+//   - A hello too long for one packet is shared out evenly. The first packet has its beginning,
+//     as far as the extensions and some bytes more, and its end; the next have what is between.
+//   - The padding a packet would have goes into cutting its frames into more of them, into PINGs
+//     and into runs of PADDING, all of it in an order drawn for the packet.
 //
-// What this does not do is scatter one packet's CRYPTO frames over the whole
-// stream, as a browser also does; a receiver reassembles either way, and the
-// frame mix is the part a classifier counts.
+// Which bytes a packet has is drawn once for a hello. On a path that loses datagrams that makes
+// a flight sent again worth the most: any copy of each datagram will do, whichever transmission
+// it came in.
 
-// chaffReserve is the room a datagram keeps for the headers of its CRYPTO
-// frames (ten at most, five bytes each), its PINGs (eight at most) and a last
-// run of padding.
-const chaffReserve = 64
+// run is some bytes of a stream, from one up to another.
+type run struct{ from, to int }
 
-// chaffShare is how many bytes of the stream each datagram of a flight carries,
-// in a payload of room bytes.
-func chaffShare(room int) int { return room - chaffReserve }
+// size is that of a CRYPTO frame that carries them.
+func (r run) size() int { return cryptoHeader(r.from, r.to-r.from) + r.to - r.from }
 
-// chaffPayload is a payload of exactly room bytes carrying piece, the bytes of
-// the stream from offset off, as several CRYPTO frames with PING and PADDING
-// among them. piece must be no longer than chaffShare(room).
-func chaffPayload(rng *mrand.Rand, piece []byte, off int, room int) []byte {
-	if len(piece) > chaffShare(room) {
-		panic("mimic: more of the stream than a datagram's share")
+func cryptoHeader(off, n int) int { return 1 + varintLen(uint64(off)) + varintLen(uint64(n)) }
+
+// front draws how much of its beginning the first packet of a hello has.
+func front(rng *mrand.Rand) int { return 55 + rng.IntN(32) }
+
+// numberLen is how many bytes a client's Initial packet gives its number in: Chrome's second has two.
+func numberLen(number uint64) int {
+	if number == 2 {
+		return 2
 	}
-	nFrames := 3 + rng.IntN(8) // 3..10, as the capture had
-	nFrames = min(nFrames, len(piece))
-	nPings := 2 + rng.IntN(7) // 2..8
+	return 1
+}
 
-	// Cut the piece at nFrames-1 distinct places.
-	cuts := map[int]bool{}
-	for len(cuts) < nFrames-1 {
-		cuts[1+rng.IntN(len(piece)-1)] = true
+// share is which bytes of a hello of n each packet has, with room for so many bytes of frames in
+// each whose number has one byte. front is how many the first has of the beginning; with 0 each
+// has as many as it takes, in order.
+func share(n, room, front int) (out [][]run) {
+	at, end := 0, n
+	if most := cryptoHeader(n-1, n); front > 0 && n > room-2*most {
+		packets := (n + room - 1) / (room - most)
+		each := (n + most + packets - 1) / packets // in the first, a second frame's header takes its part of it
+		at, end = front, n-(each-most-front)
+		out = append(out, []run{{0, front}, {end, n}})
 	}
-	at := make([]int, 0, nFrames+1)
-	at = append(at, 0)
-	for c := range cuts {
-		at = append(at, c)
+	for len(out) == 0 || at < end {
+		to := min(end, at+room-numberLen(uint64(len(out)+1))+1-cryptoHeader(at, end-at))
+		out = append(out, []run{{at, to}})
+		at = to
 	}
-	sort.Ints(at)
-	at = append(at, len(piece))
+	return out
+}
 
+// scatter is a payload of room bytes with the runs of the stream in it, as a browser scatters
+// them; without rng, in order, and PADDING after.
+func scatter(rng *mrand.Rand, stream []byte, runs []run, room int) []byte {
+	left := room
+	for _, r := range runs {
+		left -= r.size()
+	}
+	drawn := rng != nil && left > 0
+	if drawn {
+		runs = slices.Clone(runs)
+		end := runs[len(runs)-1].to
+		most := cryptoHeader(end, end-runs[0].from)
+		for range 2 + rng.IntN(9) {
+			i := rng.IntN(len(runs))
+			r := runs[i]
+			if left < most || r.to-r.from < 2 {
+				continue
+			}
+			cut := r.from + 1 + rng.IntN(r.to-r.from-1)
+			a, b := run{r.from, cut}, run{cut, r.to}
+			left -= a.size() + b.size() - r.size()
+			runs[i] = a
+			runs = append(runs, b)
+		}
+	}
 	var frames [][]byte
-	used := 0
-	for i := 0; i+1 < len(at); i++ {
-		if at[i] == at[i+1] {
-			continue // an empty piece: nothing to carry at all
+	for _, r := range runs {
+		frames = append(frames, AppendCryptoFrame(nil, uint64(r.from), stream[r.from:r.to], 0, 0))
+	}
+	if drawn {
+		pings := min(2+rng.IntN(9), left)
+		for range pings {
+			frames = append(frames, []byte{FramePing})
 		}
-		f := AppendCryptoFrame(nil, uint64(off+at[i]), piece[at[i]:at[i+1]], 0, 2)
-		frames = append(frames, f)
-		used += len(f)
-	}
-	for i := 0; i < nPings; i++ {
-		frames = append(frames, []byte{FramePing})
-		used++
-	}
-	// A browser's order is drawn.
-	rng.Shuffle(len(frames), func(a, b int) { frames[a], frames[b] = frames[b], frames[a] })
-	// Lay the frames out with runs of PADDING before some of them, and the rest
-	// of the padding at the end, so that the payload is exactly room bytes.
-	payload := make([]byte, 0, room)
-	padLeft := room - used
-	for i, f := range frames {
-		if padLeft > 0 && i > 0 && rng.IntN(2) == 0 {
-			run := rng.IntN(padLeft + 1)
-			payload = append(payload, make([]byte, run)...)
-			padLeft -= run
+		left -= pings
+		for range len(frames) {
+			n := rng.IntN(left + 1)
+			frames = append(frames, make([]byte, n))
+			left -= n
 		}
-		payload = append(payload, f...)
 	}
-	return append(payload, make([]byte, padLeft)...)
+	frames = append(frames, make([]byte, left))
+	if drawn {
+		rng.Shuffle(len(frames), func(a, b int) { frames[a], frames[b] = frames[b], frames[a] })
+	}
+	return bytes.Join(frames, nil)
 }

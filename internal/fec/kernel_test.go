@@ -173,10 +173,15 @@ func with(t *testing.T, f func(name string)) {
 	defer func() { best = old }()
 	best = nil
 	f("table")
-	for i := range kernels {
-		if kernels[i].usable {
-			best = &kernels[i]
-			f(kernels[i].name)
+	for _, k := range kernels {
+		if !k.usable {
+			continue
+		}
+		best = &k
+		f(k.name)
+		if k.many != nil { // that as well where it does not pay
+			k.from = 0
+			f(k.name + " for any number")
 		}
 	}
 }
@@ -527,7 +532,7 @@ func TestManySourcesAddAsTheFieldDoes(t *testing.T) {
 		if best == nil || best.group == 0 {
 			return
 		}
-		for _, k := range []int{15, 16, 17, 64, 255, 300} {
+		for _, k := range []int{1, 4, 5, 6, 7, 15, 16, 17, 32, 33, 42, 64, 65, 255, 300} {
 			for _, l := range []int{1, 62, 63, 64, 65, 126, 127, 128, 190, 600, 601, e - symLenHdr} {
 				ndst := 1 + rng.Intn(5)
 				have := make([][]byte, k)

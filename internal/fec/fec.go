@@ -849,28 +849,35 @@ func (d *Decoder) trySolve(gen uint32, gs *genState) []Recovered {
 		return nil // not enough symbols to solve yet
 	}
 
-	have := make([][]byte, gs.k)
+	var haveBuf [64][]byte
+	var have [][]byte
+	if gs.k <= len(haveBuf) {
+		have = haveBuf[:gs.k]
+	} else {
+		have = make([][]byte, gs.k)
+	}
 	for idx, payload := range gs.have {
 		if idx < gs.k {
 			have[idx] = payload
 		}
 	}
-	sol := rebuild(have, gs.repairs, gs.e)
-	if sol == nil {
+	var out []Recovered
+	ok := rebuild(have, len(gs.repairs), func(i int) (uint32, []byte, bool) {
+		r := gs.repairs[i]
+		return r.seed, r.coded, r.mixed
+	}, gs.e, func(idx int, p []byte) {
+		if gs.delivered[idx] {
+			return
+		}
+		gs.delivered[idx] = true
+		out = append(out, Recovered{Gen: gen, Idx: idx, Reconstructed: true, Payload: append([]byte(nil), p...)})
+	})
+	if !ok {
 		return nil // not full rank yet
 	}
 	gs.solved, gs.recovered = true, true
 	gs.solvedAt = d.now()
 	d.rebuilt = append(d.rebuilt, gs) // counted after lateGrace: its other sources may yet arrive
-	var out []Recovered
-	for idx := 0; idx < gs.k; idx++ {
-		p, ok := sol[idx]
-		if !ok || gs.delivered[idx] {
-			continue
-		}
-		gs.delivered[idx] = true
-		out = append(out, Recovered{Gen: gen, Idx: idx, Reconstructed: true, Payload: append([]byte(nil), p...)})
-	}
 	gs.release()
 	return out
 }
@@ -930,10 +937,9 @@ func (rg *retiredGen) take(idx int) bool {
 }
 
 // inverse finishes the row operations started when the independent repairs
-// were picked. basis has unit pivots at lead; ops is the same operations
-// applied to the identity so far. Put the result in missing-column order.
-func inverse(basis, ops [][]byte, lead []int) [][]byte {
-	inv := make([][]byte, len(lead))
+// were picked, and puts the result in inv in missing-column order. basis has unit
+// pivots at lead; ops is the same operations applied to the identity so far.
+func inverse(inv, basis, ops [][]byte, lead []int) {
 	for i := len(lead) - 1; i >= 0; i-- {
 		for j := i + 1; j < len(lead); j++ {
 			if v := basis[i][lead[j]]; v != 0 {
@@ -942,56 +948,68 @@ func inverse(basis, ops [][]byte, lead []int) [][]byte {
 		}
 		inv[lead[i]] = ops[i]
 	}
-	return inv
 }
 
-// rebuild returns the sources missing from have (nil where missing), by
-// index, or nil while the repairs do not determine them. It picks as many
-// independent repairs as sources are missing, takes the sources that arrived
-// out of those, and solves for the missing ones alone.
-func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
-	var missing []int
+// rebuild reconstructs the sources missing from have (nil where missing) from
+// nReps repairs provided by repAt, calling emit(idx, sym) in ascending index
+// order once all missing sources are recovered and returning true. If the
+// repairs do not determine the missing sources, emit is not called and rebuild
+// returns false. sym aliases pooled scratch memory valid only during emit.
+func rebuild(have [][]byte, nReps int, repAt func(int) (seed uint32, coded []byte, mixed bool), e int, emit func(idx int, sym []byte)) bool {
+	var missBuf [512]int
+	missing := missBuf[:0]
 	for i, p := range have {
 		if p == nil {
 			missing = append(missing, i)
 		}
 	}
 	m := len(missing)
-	if m == 0 || len(reps) < m {
-		return nil
+	if m == 0 || nReps < m {
+		return false
 	}
-	picked := make([]repairRow, 0, m)
-	each := make([][]byte, 3*m)
-	rows := each[:0:m]             // their coefficients
-	a := each[m : m : 2*m]         // row operations for solveWide, missing columns for solveEach
+	var eachBuf [7 * 32][]byte
+	var each [][]byte
+	if 7*m <= len(eachBuf) {
+		each = eachBuf[:7*m]
+	} else {
+		each = make([][]byte, 7*m)
+	}
+	rows := each[0:0:m]            // their coefficients
+	a := each[m : m : 2*m]         // row operations
 	basis := each[2*m : 2*m : 3*m] // missing columns in echelon form
-	lead := make([]int, 0, m)
-	wideSolve := best != nil && best.group > 0
+	picked := each[3*m : 3*m : 4*m]
+	rhs := each[4*m : 5*m : 5*m]
+	b := each[5*m : 6*m : 6*m]
+	inv := each[6*m : 7*m : 7*m]
+	var leadBuf [256]int
+	var lead []int
+	if m <= len(leadBuf) {
+		lead = leadBuf[:0]
+	} else {
+		lead = make([]int, 0, m)
+	}
 	k := len(have)
-	room := make([]byte, m*(k+2*m))
-	for _, rp := range reps {
-		if len(rp.coded) != e {
+	work := scratch(m * (k + 2*m))
+	defer work.release()
+	room := work.b
+	for i := range nReps {
+		seed, coded, mixed := repAt(i)
+		if len(coded) != e {
 			continue
 		}
 		c, row, red := room[:k:k], room[k:k+m:k+m], room[k+m:k+2*m:k+2*m] // the next repair's, if this one is not picked
-		fillCoeffs(c, rp.seed, rp.mixed)
-		for t, i := range missing {
-			red[t] = c[i]
+		fillCoeffs(c, seed, mixed)
+		for t, idx := range missing {
+			red[t] = c[idx]
 		}
-		if wideSolve {
-			// Start with a row of the identity. A rejected repair reuses this slot.
-			clear(row)
-			row[len(basis)] = 1
-		} else {
-			copy(row, red)
-		}
+		// Start with a row of the identity. A rejected repair reuses this slot.
+		clear(row)
+		row[len(basis)] = 1
 		for j, br := range basis {
 			if f := red[lead[j]]; f != 0 {
 				addMul(red, br, f)
-				if wideSolve {
-					// Row j has no terms beyond its own repair.
-					addMul(row[:j+1], a[j][:j+1], f)
-				}
+				// Row j has no terms beyond its own repair.
+				addMul(row[:j+1], a[j][:j+1], f)
 			}
 		}
 		col := -1
@@ -1004,58 +1022,61 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 		if col < 0 {
 			continue // dependent on those picked
 		}
-		inv := ginv(red[col])
-		scale(red, inv)
-		if wideSolve {
-			scale(row[:len(basis)+1], inv)
-		}
+		unit := ginv(red[col])
+		scale(red, unit)
+		scale(row[:len(basis)+1], unit)
 		basis, lead = append(basis, red), append(lead, col)
-		picked, rows, a = append(picked, rp), append(rows, c), append(a, row)
+		picked, rows, a = append(picked, coded), append(rows, c), append(a, row)
 		room = room[k+2*m:]
 		if len(picked) == m {
 			break
 		}
 	}
 	if len(picked) < m {
-		return nil
+		return false
 	}
-	var b [][]byte
-	if wideSolve {
-		b = solveWide(have, picked, rows, inverse(basis, a, lead), e)
+	inverse(inv, basis, a, lead)
+	out := scratch(m * wide(e))
+	defer out.release()
+	if best != nil && best.group > 0 {
+		solveWide(have, picked, rows, inv, e, rhs, out.b, b)
 	} else {
-		b = solveEach(have, picked, rows, a, e)
+		solveEach(have, picked, rows, inv, e, rhs, out.b, b)
 	}
-	if b == nil {
-		return nil
-	}
-	out := make(map[int][]byte, m)
-	for t, i := range missing {
+	for t := range missing {
+		if len(b[t]) < symLenHdr {
+			return false
+		}
 		n := int(binary.BigEndian.Uint16(b[t][:symLenHdr]))
 		if symLenHdr+n > len(b[t]) {
-			return nil // corrupt (cannot happen with consistent peers)
+			return false // corrupt (cannot happen with consistent peers)
 		}
-		out[i] = b[t][symLenHdr : symLenHdr+n]
 	}
-	return out
+	for t, idx := range missing {
+		n := int(binary.BigEndian.Uint16(b[t][:symLenHdr]))
+		emit(idx, b[t][symLenHdr:symLenHdr+n])
+	}
+	return true
 }
 
 // solveWide solves for the missing sources with a kernel that adds many
 // sources at once (rebuild): the arrived sources taken out of every picked
-// repair at once, and inv applied to what is left. rows are the repairs'
-// coefficients. It returns the missing symbols in missing-column order.
+// repair at once, and inv applied to what is left, writing the missing symbols
+// into out/b in missing-column order. rows are the repairs' coefficients.
 //
-// The sources of the lengths the kernel is given (lengths) are taken out
+// The sources of the lengths the kernel is given (lengths4) are taken out
 // where they are, a length at a time; any others are laid out first.
-func solveWide(have [][]byte, picked []repairRow, rows, inv [][]byte, e int) [][]byte {
+func solveWide(have, picked, rows, inv [][]byte, e int, rhs [][]byte, out []byte, b [][]byte) {
 	m := len(picked)
-	rhs := make([][]byte, m)
-	left := scratch(m * wide(e))
+	stride := wide(e)
+	left := scratch(m * stride)
 	defer left.release()
-	for j, rp := range picked {
-		rhs[j] = left.b[j*wide(e):][:e:wide(e)]
-		copy(rhs[j], rp.coded)
+	for j, coded := range picked {
+		rhs[j] = left.b[j*stride:][:e:stride]
+		copy(rhs[j], coded)
 	}
-	lens, rest := lengths(have, e)
+	seen, nLens, rest := lengths4(have, e)
+	lens := seen[:nLens]
 	for _, l := range lens {
 		sumBy(rhs, have, rows, wide(l+symLenHdr), l)
 	}
@@ -1072,26 +1093,20 @@ func solveWide(have [][]byte, picked []repairRow, rows, inv [][]byte, e int) [][
 			}
 			arrived = append(arrived, p)
 		}
-		pad := scratch(len(arrived) * wide(e))
+		pad := scratch(len(arrived) * stride)
 		defer pad.release()
 		addSum(rhs, layOut(pad.b, arrived, e), rows)
 	}
-	b := make([][]byte, m)
-	out := wideBuf(m * wide(e))
+	clear(out[:m*stride])
 	for t := range b {
-		b[t] = out[t*wide(e):][:e:wide(e)]
+		b[t] = out[t*stride:][:e:stride]
 	}
 	addSum(b, rhs, inv)
-	return b
 }
 
-// lengths is the first four lengths of the sources, of symbols of e bytes,
-// for the kernel to add a length at a time where they are (sumBy), and
-// whether any source is of none of them. Empty sources add nothing and count
-// for neither.
-func lengths(src [][]byte, e int) (lens []int, rest bool) {
-	var seen [4]int
-	n := 0
+// lengths4 returns the first four distinct source lengths (<= e-symLenHdr) on
+// the stack, plus whether any non-empty source falls outside them.
+func lengths4(src [][]byte, e int) (seen [4]int, n int, rest bool) {
 	for _, p := range src {
 		l := len(p)
 		if l == 0 || l > e-symLenHdr {
@@ -1111,46 +1126,48 @@ func lengths(src [][]byte, e int) (lens []int, rest bool) {
 			n++
 		}
 	}
+	return seen, n, rest
+}
+
+// lengths is the first four lengths of the sources, of symbols of e bytes,
+// for the kernel to add a length at a time where they are (sumBy), and
+// whether any source is of none of them. Empty sources add nothing and count
+// for neither.
+func lengths(src [][]byte, e int) (lens []int, rest bool) {
+	seen, n, rest := lengths4(src, e)
 	return append([]int(nil), seen[:n]...), rest
 }
 
 // solveEach is solveWide a source at a time, with the arrived sources where
-// they are: each repair with each of them taken out, then elimination.
-func solveEach(have [][]byte, picked []repairRow, rows, a [][]byte, e int) [][]byte {
-	m := len(picked)
-	b := make([][]byte, m)
+// they are: each repair with each of them taken out, then inv applied to what is
+// left.
+func solveEach(have, picked, rows, inv [][]byte, e int, rhs [][]byte, out []byte, b [][]byte) {
+	left := scratch(len(picked) * e)
+	defer left.release()
 	var hdr [symLenHdr]byte
-	for j, rp := range picked {
-		c := rows[j]
-		rhs := append([]byte(nil), rp.coded...)
+	for j, coded := range picked {
+		c, r := rows[j], left.b[j*e:][:e:e]
+		copy(r, coded)
 		for i, p := range have {
 			f := c[i]
 			if p == nil || f == 0 {
 				continue
 			}
 			binary.BigEndian.PutUint16(hdr[:], uint16(len(p)))
-			addMul(rhs[:symLenHdr], hdr[:], f)
+			addMul(r[:symLenHdr], hdr[:], f)
 			if n := min(len(p), e-symLenHdr); n > 0 {
-				addMul(rhs[symLenHdr:symLenHdr+n], p[:n], f)
+				addMul(r[symLenHdr:symLenHdr+n], p[:n], f)
 			}
 		}
-		b[j] = rhs
+		rhs[j] = r
 	}
-	for col := 0; col < m; col++ {
-		sel := col
-		for a[sel][col] == 0 {
-			sel++
-		}
-		a[col], a[sel], b[col], b[sel] = a[sel], a[col], b[sel], b[col]
-		inv := ginv(a[col][col])
-		scale(a[col], inv)
-		scale(b[col], inv)
-		for i := range a {
-			if f := a[i][col]; i != col && f != 0 {
-				addMul(a[i], a[col], f)
-				addMul(b[i], b[col], f)
+	clear(out)
+	for t := range b {
+		b[t] = out[t*wide(e):][:e:wide(e)]
+		for j, f := range inv[t] {
+			if f != 0 {
+				addMul(b[t], rhs[j], f)
 			}
 		}
 	}
-	return b
 }

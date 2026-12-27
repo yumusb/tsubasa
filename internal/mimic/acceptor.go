@@ -116,8 +116,9 @@ func NewAcceptor(srv *Server, now func() time.Time) *Acceptor {
 	return &Acceptor{srv: srv, now: now, flights: make(map[flightKey]*flightState), issued: make(map[[connIDLen]byte]time.Time)}
 }
 
-// Offer takes one datagram from an address and says what became of it.
-func (a *Acceptor) Offer(from netip.AddrPort, d []byte) Offered {
+// Offer takes one datagram from an address and says what became of it. With only, the place of a
+// password, a flight is tried under that one, and is nothing (FlightWait) if it is not under it.
+func (a *Acceptor) Offer(from netip.AddrPort, d []byte, only int) Offered {
 	now := a.now()
 	if dcid, _, ok := longHeaderCIDs(d); ok && len(dcid) == connIDLen {
 		a.mu.Lock()
@@ -186,9 +187,12 @@ func (a *Acceptor) Offer(from netip.AddrPort, d []byte) Offered {
 	if _, err := rand.Read(scid); err != nil {
 		return Offered{Verdict: FlightWait, Err: err}
 	}
-	flight, sess, k, path, err := a.srv.answer(f.datagrams, scid)
+	flight, sess, k, path, err := a.srv.answer(f.datagrams, scid, only)
 	switch {
 	case errors.Is(err, ErrIncomplete):
+		return Offered{Verdict: FlightWait}
+	case flight == nil && only >= 0:
+		delete(a.flights, key)
 		return Offered{Verdict: FlightWait}
 	}
 	name := ""
@@ -220,6 +224,14 @@ func (a *Acceptor) Offer(from netip.AddrPort, d []byte) Offered {
 func IsQUIC(d []byte) bool {
 	dcid, scid, ok := longHeaderCIDs(d)
 	return ok && len(dcid) <= 20 && len(scid) <= 20
+}
+
+// NameAsked is the site that a TLS record asks for, if it is a hello that does.
+func NameAsked(record []byte) string {
+	if typ, hello, _, ok := cutRecord(record); ok && typ == recHandshake {
+		return askedName(hello)
+	}
+	return ""
 }
 
 // askedName is the site a ClientHello asks for.

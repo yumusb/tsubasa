@@ -53,7 +53,9 @@ func TestWhatThereIsToSayGoesWithTheAnswer(t *testing.T) {
 		}
 		for i, answered := range []bool{true, false} {
 			time.Sleep(time.Second)
-			b.Round(time.Now())
+			packet()
+			b.Round(time.Now()) // its report goes, and none is due for a while
+			time.Sleep(ReportEvery / 4)
 			a.AskFEC(1+i, 0, 0)
 			w, answers := packet()
 			if answers != 0 {
@@ -348,6 +350,24 @@ func TestWhatIsDeclared(t *testing.T) {
 		t.Fatalf("with one address given up, only its family is said again, without it: %+v", evs)
 	}
 
+	digest := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
+	if !a.SayHave(digest, 7) || a.SayHave(digest, 7) || !a.SayHave(digest, 9) {
+		t.Fatal("the digest of the map: said for the first time is a change, said again is none")
+	}
+	if _, _, was := b.Had(); was {
+		t.Fatal("a digest nobody has told")
+	}
+	h := said(take(a.TellOn(0)), EventHave)
+	if d, half, was := b.Had(); len(h) != 1 || !was || d != digest || half != 9 {
+		t.Fatalf("the digest of the map: %x, with %+v", d, h)
+	}
+
+	for _, from := range []string{"192.0.2.7:4500", "[2001:db8::7]:443"} {
+		if at := netip.MustParseAddrPort(from); !a.SayFrom(at) || len(said(take(a.TellOn(0)), EventFrom)) != 1 || b.SeenFrom() != at {
+			t.Fatalf("where the peer is seen: %v, want %v", b.SeenFrom(), at)
+		}
+	}
+
 	evs = take(a.KeepaliveInPlaceOf(old))
 	place := said(evs, EventPlace)
 	if len(place) != 1 || oldPeer.MovedTo(place[0].InPlaceOf, a.ID()+1) {
@@ -538,5 +558,39 @@ func TestReportsKeepToTheTimeWanted(t *testing.T) {
 	a.WantReports(time.Second)
 	if a.ctl.want != (40 * time.Millisecond).Microseconds() {
 		t.Fatal("a slower asking took the place of a faster")
+	}
+}
+
+// What a node tells of its network goes in one datagram, of a size the path
+// takes, with what is to be declared behind it.
+func TestTheMapGoesInOneDatagram(t *testing.T) {
+	a, b := pair(t)
+	if err := a.SetWindow(sizing.Window{Lo: 312, Hi: 532}, 1252); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{1, 100, 300, 500, a.MaxMap()} {
+		msgs := bytes.Repeat([]byte{7}, n)
+		a.SayHave([8]byte{byte(n), byte(n >> 8)}, 0)
+		w, err := a.EncodeMap(msgs)
+		if err != nil {
+			t.Fatalf("%d bytes: %v", n, err)
+		}
+		if len(w) > 1252 || len(w) >= 312 && len(w) <= 532 {
+			t.Fatalf("%d bytes went as a datagram of %d", n, len(w))
+		}
+		evs, err := b.Decode(w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := said(evs, EventMap)
+		if len(m) != 1 || !bytes.Equal(bytes.TrimRight(m[0].Data, "\x00"), msgs) {
+			t.Fatalf("%d bytes arrived as %+v", n, m)
+		}
+		if h := said(evs, EventHave); (len(h) == 1) != (n < a.MaxMap()) {
+			t.Fatalf("%d bytes: the digest rode behind them: %v", n, h)
+		}
+	}
+	if _, err := a.EncodeMap(make([]byte, a.MaxMap()+1)); err == nil {
+		t.Fatal("more than fits was taken")
 	}
 }

@@ -43,10 +43,10 @@ func windowsIPv6SinkArgs(tunIndex int, add bool) []string {
 func linuxTunCommands(name string, v4, v6 netip.Prefix, mtu int) [][]string {
 	var cmds [][]string
 	if v4.IsValid() {
-		cmds = append(cmds, []string{"addr", "add", v4.String(), "dev", name})
+		cmds = append(cmds, []string{"addr", "replace", v4.String(), "dev", name}) // which a run before may have given it
 	}
 	if v6.IsValid() {
-		cmds = append(cmds, []string{"-6", "addr", "add", v6.String(), "dev", name, "nodad"})
+		cmds = append(cmds, []string{"-6", "addr", "replace", v6.String(), "dev", name, "nodad"})
 	}
 	return append(cmds,
 		[]string{"link", "set", "dev", name, "mtu", strconv.Itoa(mtu)},
@@ -71,24 +71,17 @@ func bsdTun6Args(name string, v6 netip.Prefix) []string {
 	return []string{name, "inet6", v6.Addr().String(), "prefixlen", strconv.Itoa(v6.Bits())}
 }
 
-// gateway6Rules are a gateway's ip6tables rules for an IPv6 tunnel subnet,
-// the same three as for IPv4: masquerade out of wan, and forward both ways.
-func gateway6Rules(subnet, wan string) [][]string {
-	return [][]string{
-		{"-t", "nat", "-A", "POSTROUTING", "-s", subnet, "-o", wan, "-j", "MASQUERADE", "-m", "comment", "--comment", gatewayIptTag},
-		{"-A", "FORWARD", "-s", subnet, "-j", "ACCEPT", "-m", "comment", "--comment", gatewayIptTag},
-		{"-A", "FORWARD", "-d", subnet, "-j", "ACCEPT", "-m", "comment", "--comment", gatewayIptTag},
-	}
+// A TunDevice is the tunnel's adapter, as a gateway needs it: by its name, and to put a
+// packet in as the tunnel does.
+type TunDevice interface {
+	Name() string
+	Write([]byte) (int, error)
 }
 
-// gateway6NftCommands is gatewayNftCommands for an IPv6 tunnel subnet.
-func gateway6NftCommands(subnet, wan string) (add [][]string, del []string) {
-	t := gatewayNftTable(subnet)
-	return [][]string{
-		{"add", "table", "ip6", t},
-		{"add", "chain", "ip6", t, "postrouting", "{ type nat hook postrouting priority 100 ; }"},
-		{"add", "rule", "ip6", t, "postrouting", "ip6", "saddr", subnet, "oifname", wan, "masquerade"},
-	}, []string{"delete", "table", "ip6", t}
+// gatewayMasquerade is a gateway's rule for iptables or ip6tables, -A or -D: the
+// tunnel's network masqueraded out of wan.
+func gatewayMasquerade(verb, subnet, wan string) []string {
+	return []string{"-w", "-t", "nat", verb, "POSTROUTING", "-s", subnet, "-o", wan, "-j", "MASQUERADE", "-m", "comment", "--comment", gatewayIptTag}
 }
 
 // otherGateways6 is otherGateways for IPv6: `ip6tables -t nat -S`, and nft's
@@ -138,18 +131,18 @@ func otherGateways(iptNat, nftTables string) bool {
 	return false
 }
 
-// gatewayNftCommands are the nft invocations that masquerade tunSubnet out of
-// wan, and the one that undoes them, for a host without the iptables command
-// (a current Debian installs only nft). A table cannot open a path through
-// another table's forward chain: where a firewall drops forwarded packets, its
-// own rules have to let the subnet through.
-func gatewayNftCommands(tunSubnet, wan string) (add [][]string, del []string) {
-	t := gatewayNftTable(tunSubnet)
-	return [][]string{
-		{"add", "table", "ip", t},
-		{"add", "chain", "ip", t, "postrouting", "{ type nat hook postrouting priority 100 ; }"},
-		{"add", "rule", "ip", t, "postrouting", "ip", "saddr", tunSubnet, "oifname", wan, "masquerade"},
-	}, []string{"delete", "table", "ip", t}
+// gatewayNftRules is the table that masquerades a tunnel's network out of wan, for a host
+// without the iptables command (a current Debian installs only nft).
+func gatewayNftRules(fam, subnet, wan string) string {
+	return strings.NewReplacer("FAM", fam, "TABLE", gatewayNftTable(subnet), "SUBNET", subnet, "WAN", wan).Replace(`table FAM TABLE
+delete table FAM TABLE
+table FAM TABLE {
+	chain postrouting {
+		type nat hook postrouting priority 100;
+		FAM saddr SUBNET oifname "WAN" masquerade
+	}
+}
+`)
 }
 
 // validateDNSServers checks the resolvers to hand to the TUN: IPv4 only, since
@@ -163,15 +156,34 @@ func validateDNSServers(servers []netip.Addr) error {
 	return nil
 }
 
-// linuxDNSCommands are the resolvectl invocations that make servers the system's
-// resolvers through tun: its DNS servers, the routing domain "~." that sends
-// every name its way, and the default-route flag.
-func linuxDNSCommands(tun string, servers []netip.Addr) [][]string {
-	dns := []string{"dns", tun}
-	for _, s := range servers {
+// linkNames is what the system's resolver is to know of the adapter: the servers there
+// that are to be asked for every name, and those that are asked for our own names alone.
+type linkNames struct {
+	every  []netip.Addr
+	suffix string // of our own: a name without a dot is looked for under it too
+	at     netip.Addr
+}
+
+// linuxDNSCommands are the resolvectl invocations that tell systemd-resolved so of tun. The
+// domain "~." is every name, and the default-route flag has those that nobody's domain
+// is in sent there.
+func linuxDNSCommands(tun string, n linkNames) [][]string {
+	dns, domain, every := []string{"dns", tun}, []string{"domain", tun}, "true"
+	switch {
+	case len(n.every) > 0:
+		domain = append(domain, "~.")
+	case n.suffix != "":
+		n.every, every = []netip.Addr{n.at}, "false"
+	default:
+		return [][]string{{"revert", tun}}
+	}
+	for _, s := range n.every {
 		dns = append(dns, s.String())
 	}
-	return [][]string{dns, {"domain", tun, "~."}, {"default-route", tun, "true"}}
+	if n.suffix != "" {
+		domain = append(domain, n.suffix)
+	}
+	return [][]string{dns, domain, {"default-route", tun, every}}
 }
 
 // windowsDNSCommands are the netsh invocations that give the TUN adapter servers
@@ -188,6 +200,20 @@ func windowsDNSCommands(tun string, servers []netip.Addr) [][]string {
 	return append(out, []string{"interface", "ipv4", "set", "interface", "interface=" + tun, "metric=1"})
 }
 
+// windowsLetInArgs is the netsh invocation that adds a firewall rule for what comes
+// from the addresses from to own, or, with none, takes it out.
+func windowsLetInArgs(own netip.Addr, from []netip.Prefix) []string {
+	const name = "name=yamabiko network"
+	if len(from) == 0 {
+		return []string{"advfirewall", "firewall", "delete", "rule", name}
+	}
+	list := make([]string, len(from))
+	for i, p := range from {
+		list[i] = p.String()
+	}
+	return []string{"advfirewall", "firewall", "add", "rule", name, "dir=in", "action=allow", "localip=" + own.String(), "remoteip=" + strings.Join(list, ",")}
+}
+
 // lanTag marks the rules a LAN gateway adds, so that they and nothing else
 // are taken out again.
 const lanTag = "yamabiko-lan"
@@ -197,8 +223,8 @@ const lanTag = "yamabiko-lan"
 // devices of lans: what they send is forwarded and masqueraded out of the
 // tunnel or, for addresses outside it, the WAN interface; their DNS, to
 // whatever server, goes to dns through the tunnel, where the names desk
-// reads it; TCP into the tunnel has its MSS clamped to the path; and the
-// forwarding is accepted ahead of a FORWARD policy of DROP.
+// reads it; and TCP into the tunnel has its MSS clamped to the path. (That the
+// host's firewall forwards it is openFor's.)
 func lanGatewayRules(lans []string, tun, wan string, dns netip.Addr) [][]string {
 	c := []string{"-m", "comment", "--comment", lanTag}
 	var r [][]string
@@ -208,12 +234,23 @@ func lanGatewayRules(lans []string, tun, wan string, dns netip.Addr) [][]string 
 			append([]string{"-t", "nat", "-A", "POSTROUTING", "-s", lan, "-o", wan, "-j", "MASQUERADE"}, c...),
 			append([]string{"-t", "nat", "-A", "PREROUTING", "-s", lan, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", dns.String() + ":53"}, c...),
 			append([]string{"-t", "nat", "-A", "PREROUTING", "-s", lan, "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", dns.String() + ":53"}, c...),
-			append([]string{"-I", "FORWARD", "-s", lan, "-j", "ACCEPT"}, c...),
-			append([]string{"-I", "FORWARD", "-d", lan, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"}, c...),
 		)
 	}
 	r = append(r, append([]string{"-t", "mangle", "-A", "FORWARD", "-o", tun, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"}, c...))
 	return r
+}
+
+// lanForwarded are the openings for the networks of a LAN gateway: what their devices
+// send, the answers, and what openNAT lets in.
+func lanForwarded(lans []string) (list []opening) {
+	for _, lan := range lans {
+		list = append(list,
+			opening{hook: "forward", fam: "ip", ipt: []string{"-s", lan}, nft: "ip saddr " + lan, tag: lanTag},
+			opening{hook: "forward", fam: "ip", ipt: []string{"-d", lan, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED"},
+				nft: "ip daddr " + lan + " ct state established,related", tag: lanTag},
+			opening{hook: "forward", fam: "ip", ipt: []string{"-d", lan, "-m", "conntrack", "--ctstate", "DNAT"}, nft: "ip daddr " + lan + " ct status dnat", tag: lanTag})
+	}
+	return list
 }
 
 // undoRule is an iptables invocation with its -A or -I made a -D.

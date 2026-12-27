@@ -80,6 +80,8 @@ func (c *Conn) rides(s *stripe, now time.Time) bool {
 }
 
 // briefFlight is the bytes on their way of brief stripes and their repairs.
+// A report can leave many stripes wholly in flight. Count those by their
+// totals and walk only the lists with some packets no longer on the way.
 func (c *Conn) briefFlight() int {
 	if !c.briefStale {
 		return c.briefOut
@@ -89,11 +91,19 @@ func (c *Conn) briefFlight() int {
 		if s.done {
 			continue
 		}
-		for _, p := range s.members[max(len(s.members)-s.fly, 0):] {
-			c.briefOut += p.size + c.cfg.Overhead
+		if s.fly == len(s.members) {
+			c.briefOut += s.mBytes + len(s.members)*c.cfg.Overhead
+		} else {
+			for _, p := range s.members[max(len(s.members)-s.fly, 0):] {
+				c.briefOut += p.size + c.cfg.Overhead
+			}
 		}
-		for _, p := range s.reps[max(len(s.reps)-s.repFly, 0):] {
-			c.briefOut += p.size + c.cfg.Overhead
+		if s.repFly == len(s.reps) {
+			c.briefOut += s.rBytes + len(s.reps)*c.cfg.Overhead
+		} else {
+			for _, p := range s.reps[max(len(s.reps)-s.repFly, 0):] {
+				c.briefOut += p.size + c.cfg.Overhead
+			}
 		}
 	}
 	return c.briefOut

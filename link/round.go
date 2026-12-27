@@ -80,6 +80,7 @@ func (l *Link) Round(now time.Time) [][]byte {
 	}
 	var d due
 	out := l.probes(now, &d)
+	out = append(out, l.lengths(now)...)
 	out = append(out, l.tell(now, &d)...)
 	out = append(out, l.flush(now, &d)...)
 	out = append(out, l.nackScan(now, &d)...)

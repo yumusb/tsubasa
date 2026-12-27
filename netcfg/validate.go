@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -163,30 +164,10 @@ func serverPrefixes(servers []*net.UDPAddr) (v4, v6 []string, err error) {
 	return v4, v6, nil
 }
 
-// splitRouteSpecs is a split tunnel: the servers and the direct set out the
-// physical gateways, the rest of IPv4 into tun as the two halves 0.0.0.0/1 and
-// 128.0.0.0/1 (more specific than the real default route, which stays as a
-// fallback). IPv6 servers are pinned too, out the IPv6 gateway: the host's
-// IPv6 may be routed into the tunnel (SinkIPv6), and the tunnel's own
-// packets to such a server with it.
-func splitRouteSpecs(direct, servers4, servers6 []string, tun, wan4, gw4, wan6, gw6 string) []routeSpec {
-	var routes []routeSpec
-	for _, pfx := range servers4 { // server IPs direct (no wire loop)
-		routes = append(routes, routeSpec{pfx, wan4, gw4})
-	}
-	for _, pfx := range servers6 {
-		routes = append(routes, routeSpec{pfx, wan6, gw6})
-	}
-	for _, c := range direct { // the direct set (China etc.) via the old gateway
-		routes = append(routes, routeSpec{c, wan4, gw4})
-	}
-	for _, half := range []string{"0.0.0.0/1", "128.0.0.0/1"} { // default via tunnel
-		routes = append(routes, routeSpec{half, tun, ""})
-	}
-	return routes
-}
-
+// parseLinuxDefaultRoute is the first default route that ip(8) lists. One whose interface has lost its
+// line comes after all others: the system leaves it there for seconds after a cable has been pulled.
 func parseLinuxDefaultRoute(out string) (gw, iface string, err error) {
+	dead := false
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 0 || fields[0] != "default" {
@@ -201,9 +182,12 @@ func parseLinuxDefaultRoute(out string) (gw, iface string, err error) {
 				candidateIface = fields[i+1]
 			}
 		}
-		if candidateIface != "" {
-			return candidateGW, candidateIface, nil
+		if down := slices.Contains(fields, "linkdown"); candidateIface != "" && (iface == "" || dead && !down) {
+			gw, iface, dead = candidateGW, candidateIface, down
 		}
 	}
-	return "", "", fmt.Errorf("no default route")
+	if iface == "" {
+		return "", "", fmt.Errorf("no default route")
+	}
+	return gw, iface, nil
 }

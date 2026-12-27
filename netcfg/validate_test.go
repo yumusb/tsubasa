@@ -3,7 +3,6 @@
 package netcfg
 
 import (
-	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -84,24 +83,6 @@ func TestServerPrefixes(t *testing.T) {
 	}
 }
 
-// A split tunnel pins IPv6 servers out the IPv6 gateway, beside the IPv4
-// ones out the IPv4 gateway; and an IPv4 tunnel route never needs to pin an
-// IPv6 server.
-func TestSplitRoutesPinIPv6Servers(t *testing.T) {
-	got := splitRouteSpecs([]string{"198.18.0.0/15"}, []string{"203.0.113.9/32"}, []string{"2001:db8::1/128"},
-		"tun0", "eth0", "192.168.1.1", "eth0", "fe80::1")
-	want := []routeSpec{
-		{"203.0.113.9/32", "eth0", "192.168.1.1"},
-		{"2001:db8::1/128", "eth0", "fe80::1"},
-		{"198.18.0.0/15", "eth0", "192.168.1.1"},
-		{"0.0.0.0/1", "tun0", ""},
-		{"128.0.0.0/1", "tun0", ""},
-	}
-	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("routes\n%v\nwant\n%v", got, want)
-	}
-}
-
 // IPv6 routes read back as IPv6 prefixes: the default, and a host route
 // written without its length.
 func TestParseLinuxRoutesIPv6(t *testing.T) {
@@ -125,6 +106,15 @@ func TestParseLinuxDefaultRouteKeepsFieldsOnOneLine(t *testing.T) {
 	gw, iface, err := parseLinuxDefaultRoute(out)
 	if err != nil || gw != "192.0.2.1" || iface != "eth0" {
 		t.Fatalf("route = (%q, %q, %v)", gw, iface, err)
+	}
+	for out, want := range map[string]string{
+		"default via 192.0.2.1 dev eth0 metric 100 linkdown\ndefault via 198.51.100.1 dev wlan0 metric 600\ndefault dev ppp0 metric 700\n": "wlan0",
+		"default via 192.0.2.1 dev eth0 metric 100 linkdown\n":                                                                             "eth0",
+		"default via 192.0.2.1 dev eth0 metric 100 linkdown\ndefault via 198.51.100.1 dev wlan0 metric 600 linkdown\n":                     "eth0",
+	} {
+		if _, iface, err := parseLinuxDefaultRoute(out); err != nil || iface != want {
+			t.Errorf("of\n%sthe way out is %q, %v; want %s", out, iface, err, want)
+		}
 	}
 	if _, _, err := parseLinuxDefaultRoute("unreachable default\n"); err == nil {
 		t.Fatal("expected no-default-route error")

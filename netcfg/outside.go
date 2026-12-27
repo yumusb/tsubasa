@@ -2,7 +2,14 @@
 
 package netcfg
 
-import "net/netip"
+import (
+	"encoding/hex"
+	"math/bits"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+)
 
 // routeRow is a row of a routing table, as far as choosing a destination's
 // way out needs it.
@@ -32,4 +39,39 @@ func wayOutside(rows []routeRow, dst netip.Addr, skip uint32) (iface uint32, ok 
 		}
 	}
 	return best.iface, ok
+}
+
+// linuxRoutes reads the rows of Linux's tables as it gives them in /proc/net: four is
+// "route", six "ipv6_route". index is an interface's by its name.
+func linuxRoutes(four, six string, index func(string) uint32) (rows []routeRow) {
+	add := func(dst, name, metric, flags string, bits, base int) {
+		b, err := hex.DecodeString(dst)
+		if len(b) == 4 {
+			slices.Reverse(b) // as the machine has it
+		}
+		a, ok := netip.AddrFromSlice(b)
+		m, err2 := strconv.ParseUint(metric, base, 64)
+		f, err3 := strconv.ParseUint(flags, 16, 32)
+		const up, reject = 1, 0x200
+		if err == nil && err2 == nil && err3 == nil && ok && f&(up|reject) == up {
+			rows = append(rows, routeRow{netip.PrefixFrom(a, bits), index(name), m, true})
+		}
+	}
+	for line := range strings.Lines(four) {
+		// name, destination, gateway, flags, refcnt, use, metric, mask
+		if f := strings.Fields(line); len(f) >= 8 {
+			if mask, err := strconv.ParseUint(f[7], 16, 32); err == nil {
+				add(f[1], f[0], f[6], f[3], bits.OnesCount32(uint32(mask)), 10)
+			}
+		}
+	}
+	for line := range strings.Lines(six) {
+		// destination, its length, source, its length, next hop, metric, refcnt, use, flags, name
+		if f := strings.Fields(line); len(f) == 10 && f[3] == "00" {
+			if n, err := strconv.ParseUint(f[1], 16, 8); err == nil {
+				add(f[0], f[9], f[5], f[8], int(n), 16)
+			}
+		}
+	}
+	return rows
 }

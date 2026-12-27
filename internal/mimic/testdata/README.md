@@ -18,10 +18,11 @@ leaves the machine, and the host names are documentation names.
 - `../chrome/tls_clienthello_158.hex` — one TLS ClientHello from Chrome 158
   over TCP, to `a.example`: the template of the handshake over TCP, compiled in
   like the QUIC one.
-- `chrome158_tls_clienthellos.hex` — sixteen more of those, one a line, to
+- `chrome158_tls_clienthellos.hex` — forty more of those, one a line, to
   three names and with each of the four lengths the browser's placeholder for
   Encrypted Client Hello takes. The template must give each of them back byte
-  for byte when it is handed that hello's own values.
+  for byte when it is handed that hello's own values. They are enough to say
+  which bits are always the same: of those that are drawn none is, by chance.
 
 Re-capture when the browser changes what it sends (its fingerprint shifts about
 once a year):

@@ -120,6 +120,10 @@ func readTallyInto(r *reader, dst *tally) *tally {
 		return nil
 	}
 	t.settled, t.next, t.more = t.largest+1-settled, t.largest+1-next, n&1 != 0
+	// Each stripe takes at least two bytes: a gap and a count.
+	if count := int(n >> 1); count != 0 && count <= len(r.b)/2 {
+		t.stripes = make([]heldStripe, 0, count)
+	}
 	prev := t.largest
 	for i := uint64(0); i < n>>1; i++ {
 		gap := r.uv()
@@ -213,6 +217,13 @@ func (o *order) pastTo(w uint64) {
 	o.below = max(o.below, w)
 	for o.past < len(o.tops) && o.tops[o.past].n < o.below {
 		o.past++
+	}
+}
+
+// rest forgets when those came that nothing is waited for behind.
+func (o *order) rest() {
+	if o.past == len(o.tops) {
+		o.tops, o.past = nil, 0
 	}
 }
 
@@ -493,7 +504,7 @@ func (c *Conn) onTally(t *tally, ways []byte, now time.Time) {
 	if t.settled < was.settled || t.next < was.next || t.largest < was.largest {
 		return // older than one heard already
 	}
-	c.far = farState{t.largest, t.settled, t.next}
+	c.far, c.thawed = farState{t.largest, t.settled, t.next}, false
 	c.readWays(ways, t.largest)
 	if p := c.sent(t.largest); p != nil && t.largest > was.largest {
 		c.markHeard(p.mark)

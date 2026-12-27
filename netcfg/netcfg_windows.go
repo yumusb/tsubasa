@@ -133,73 +133,31 @@ func SetupDNS(tunName string, servers []netip.Addr) (func(), error) {
 }
 
 // SetupGateway is Linux-only; the landing/gateway server runs on Linux.
-func SetupGateway(string) (func(), error) {
+func SetupGateway(string, TunDevice) (func(), error) {
 	return nil, fmt.Errorf("netcfg: -gateway is not supported on Windows; run the gateway server on Linux")
 }
 
-// winRouter holds the routes of one tunnel adapter, to install together.
-type winRouter struct {
-	tun    string // the tunnel adapter these routes are for: names their journal
-	routes []routeSpec
+// DefaultRoute is the gateway of the IPv4 default route, and its interface by the index.
+func DefaultRoute() (gw, iface string, err error) {
+	gw, idx, err := winDefaultGatewayOf(0, windows.AF_INET)
+	return gw, strconv.Itoa(idx), err
 }
 
-func (r *winRouter) commit() (func(), error) {
-	return installRoutesJournaled(newRouteJournal(r.tun), r.routes, winRouteSnapshot, winWriteRoutes)
-}
-
-// SetupRoutes routes each CIDR through the tunnel; for a full tunnel it pins the
-// server IPs via the existing default gateway first.
-func SetupRoutes(cidrs []string, tunName string, servers []*net.UDPAddr) (func(), error) {
-	tunIdx, err := winIfIndex(tunName)
+// tableOf is the system's, by the IP Helper API; its interfaces are called by their indexes.
+func tableOf(tunName string) (*routeTable, error) {
+	idx, err := winIfIndex(tunName)
 	if err != nil {
 		return nil, err
 	}
-	out := func(family uint16) func() (string, string, error) {
-		return func() (string, string, error) {
-			gw, idx, err := winDefaultGatewayOf(uint32(tunIdx), family)
-			return gw, strconv.Itoa(idx), err
-		}
-	}
-	routes, err := routesOfBothFamilies(cidrs, servers, strconv.Itoa(tunIdx), out(windows.AF_INET), out(windows.AF_INET6), nil)
-	if err != nil {
-		return nil, err
-	}
-	r := &winRouter{tun: tunName, routes: routes}
-	return r.commit()
-}
-
-// SetupSplitRoutes sends everything through tunName EXCEPT directCIDRs (China)
-// and the server IPs, which keep going out the existing default gateway. Default
-// is installed as 0.0.0.0/1 + 128.0.0.0/1 so it out-specifics the real default
-// without clobbering it.
-func SetupSplitRoutes(directCIDRs []string, tunName string, servers []*net.UDPAddr) (func(), error) {
-	directCIDRs, err := normalizeIPv4CIDRs(directCIDRs)
-	if err != nil {
-		return nil, err
-	}
-	servers4, servers6, err := serverPrefixes(servers)
-	if err != nil {
-		return nil, err
-	}
-	tunIdx, err := winIfIndex(tunName)
-	if err != nil {
-		return nil, err
-	}
-	gw, wanIdx, err := winDefaultGateway(uint32(tunIdx))
-	if err != nil {
-		return nil, fmt.Errorf("split tunnel needs a default route: %w", err)
-	}
-	var gw6, wi6 string
-	if len(servers6) > 0 {
-		g, idx6, err := winDefaultGatewayOf(uint32(tunIdx), windows.AF_INET6)
-		if err != nil {
-			return nil, fmt.Errorf("an IPv6 server needs an IPv6 default route to reach it by: %w", err)
-		}
-		gw6, wi6 = g, strconv.Itoa(idx6)
-	}
-	wi, ti := strconv.Itoa(wanIdx), strconv.Itoa(tunIdx)
-	r := &winRouter{tun: tunName, routes: splitRouteSpecs(directCIDRs, servers4, servers6, ti, wi, gw, wi6, gw6)}
-	return r.commit()
+	return &routeTable{tun: strconv.Itoa(idx), several: true, snapshot: winRouteSnapshot, write: winWriteRoutes, add: winAddRoute, del: winDelRoute,
+		out: func(v6 bool) (gw, iface string, err error) {
+			family := uint16(windows.AF_INET)
+			if v6 {
+				family = windows.AF_INET6
+			}
+			gw, wan, err := winDefaultGatewayOf(uint32(idx), family)
+			return gw, strconv.Itoa(wan), err
+		}}, nil
 }
 
 // SetupLANGateway is Linux's alone for now.

@@ -16,7 +16,6 @@ import (
 	"net"
 	"net/netip"
 	"os/exec"
-	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -58,50 +57,32 @@ func offHost(prefixes []string) []string {
 	return out
 }
 
-// SetupRoutes routes each CIDR through the tunnel, keeping the servers on
-// the default gateway when a route would cover them, and returns a func that
-// takes the routes out again. 0.0.0.0/0 goes in as its two halves, so the
-// default route stays.
-func SetupRoutes(cidrs []string, tunName string, servers []*net.UDPAddr) (func(), error) {
+// tableOf is the system's, by the routing socket.
+func tableOf(tunName string) (*routeTable, error) {
 	if err := validateInterfaceName(tunName); err != nil {
 		return nil, err
 	}
-	out6 := func() (string, string, error) { return ribDefault(unix.AF_INET6) }
-	routes, err := routesOfBothFamilies(cidrs, servers, tunName, DefaultRoute, out6, offHost)
-	if err != nil {
-		return nil, err
-	}
-	return installRoutesJournaled(newRouteJournal(tunName), routes, ribSnapshot, writeRIBRoutes)
+	return &routeTable{tun: tunName, snapshot: ribSnapshot, write: writeRIBRoutes, add: ribAdd, del: ribDel, reach: offHost,
+		out: func(v6 bool) (gw, iface string, err error) {
+			if v6 {
+				return ribDefault(unix.AF_INET6)
+			}
+			return ribDefault(unix.AF_INET)
+		}}, nil
 }
 
-// SetupSplitRoutes builds yamabiko's split tunnel, as on Linux: everything
-// through tunName as the two halves of the address space, but for
-// directCIDRs and the servers, which keep the default gateway.
-func SetupSplitRoutes(directCIDRs []string, tunName string, servers []*net.UDPAddr) (func(), error) {
-	if err := validateInterfaceName(tunName); err != nil {
-		return nil, err
+func ribAdd(r routeSpec) (existed bool, err error) {
+	if err = ribWrite(r, false); errors.Is(err, unix.EEXIST) {
+		return true, nil
 	}
-	directCIDRs, err := normalizeIPv4CIDRs(directCIDRs)
-	if err != nil {
-		return nil, err
+	return false, err
+}
+
+func ribDel(r routeSpec) error {
+	if err := ribWrite(r, true); !errors.Is(err, unix.ESRCH) {
+		return err
 	}
-	servers4, servers6, err := serverPrefixes(servers)
-	if err != nil {
-		return nil, err
-	}
-	servers4, servers6 = offHost(servers4), offHost(servers6)
-	gw, wan, err := DefaultRoute()
-	if err != nil {
-		return nil, fmt.Errorf("split tunnel needs a default gateway: %v", err)
-	}
-	var gw6, wan6 string
-	if len(servers6) > 0 {
-		if gw6, wan6, err = ribDefault(unix.AF_INET6); err != nil {
-			return nil, fmt.Errorf("an IPv6 server needs an IPv6 default route to reach it by: %v", err)
-		}
-	}
-	routes := splitRouteSpecs(directCIDRs, servers4, servers6, tunName, wan, gw, wan6, gw6)
-	return installRoutesJournaled(newRouteJournal(tunName), routes, ribSnapshot, writeRIBRoutes)
+	return nil
 }
 
 // SinkIPv6 routes the host's global IPv6 into tunName, where a client that
@@ -115,36 +96,6 @@ func SinkIPv6(tunName string) (func(), error) {
 		return nil, err
 	}
 	return func() { _ = ribWrite(r, true) }, nil
-}
-
-// NewHostRoutes keeps single addresses in or out of the tunnel (the names
-// desk's routes), through the routing socket.
-func NewHostRoutes(tunName string) (*HostRoutes, error) {
-	if err := validateInterfaceName(tunName); err != nil {
-		return nil, err
-	}
-	gw, wan, err := DefaultRoute()
-	if err != nil {
-		return nil, fmt.Errorf("netcfg: single-address routes need a default gateway: %v", err)
-	}
-	add := func(r routeSpec) (bool, error) {
-		err := ribWrite(r, false)
-		if errors.Is(err, unix.EEXIST) {
-			return true, nil
-		}
-		return false, err
-	}
-	del := func(r routeSpec) error {
-		if err := ribWrite(r, true); err != nil && !errors.Is(err, unix.ESRCH) {
-			return err
-		}
-		return nil
-	}
-	var j *hostJournal
-	if rj := newRouteJournal(tunName); rj != nil {
-		j = openHostJournal(filepath.Join(filepath.Dir(rj.Path), "hosts-"+journalName(tunName)+".log"), rj.Boot, ribSnapshot, del)
-	}
-	return newHostRoutes(routeSpec{iface: tunName}, routeSpec{iface: wan, gateway: gw}, add, del, j), nil
 }
 
 // SetupLANGateway is Linux's alone for now.

@@ -3,7 +3,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"maps"
 	"net/netip"
 	"strings"
 	"sync"
@@ -42,7 +44,7 @@ func loadPeers(path string) ([]relay.Peer, error) {
 	var fresh []string
 	peers, err := peersFromDoc(d, func(pw string) []byte {
 		if _, seen := keys[pw]; !seen {
-			if keys[pw] = derived.keys[pw]; keys[pw] == nil {
+			if keys[pw] = known(pw); keys[pw] == nil {
 				fresh = append(fresh, pw)
 			}
 		}
@@ -64,13 +66,58 @@ func loadPeers(path string) ([]relay.Peer, error) {
 // derived is the key of each password in the file as it was last read: read
 // again, the file costs a derivation for each that is new. Sixty-four of them
 // kept two processors busy for seconds, and everyone the server serves waited
-// behind that.
+// behind that. own are those of the server's other passwords (keyOf), and left all that
+// the run before this one had.
 var derived struct {
 	sync.Mutex
-	keys map[string][]byte
+	keys, own, left map[string][]byte
+}
+
+func known(password string) []byte {
+	for _, m := range []map[string][]byte{derived.keys, derived.own, derived.left} {
+		if k := m[password]; k != nil {
+			return k
+		}
+	}
+	return nil
+}
+
+// keyOf is the key of a password that is not of the file's.
+func keyOf(password string) []byte {
+	derived.Lock()
+	defer derived.Unlock()
+	k := known(password)
+	if k == nil {
+		k = derivePSKs(password)[0]
+	}
+	if derived.own == nil {
+		derived.own = map[string][]byte{}
+	}
+	derived.own[password] = k
+	return k
+}
+
+// allKeys is those that a run leaves the next.
+func allKeys() map[string][]byte {
+	derived.Lock()
+	defer derived.Unlock()
+	all := map[string][]byte{}
+	maps.Copy(all, derived.keys)
+	maps.Copy(all, derived.own)
+	return all
 }
 
 var derivePSKs = crypto.DerivePSKs // tests count what it is asked for
+
+// tellsApart is in its place where nothing is made under the keys (-check): they are
+// others where the passwords are.
+func tellsApart(passwords ...string) (keys [][]byte) {
+	for _, p := range passwords {
+		k := sha256.Sum256([]byte(p))
+		keys = append(keys, k[:])
+	}
+	return keys
+}
 
 // peersFromDoc is the file's clients, each under the key derive gives its password.
 func peersFromDoc(d *conf.Doc, derive func(string) []byte) ([]relay.Peer, error) {

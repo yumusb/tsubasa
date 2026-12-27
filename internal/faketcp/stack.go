@@ -2,13 +2,7 @@
 
 package faketcp
 
-import (
-	"crypto/rand"
-	"hash/maphash"
-	"net/netip"
-	"sync"
-	"time"
-)
+import "net/netip"
 
 // What a segment says of the stack that sent it, beyond its ports and numbers.
 //
@@ -21,110 +15,87 @@ import (
 // 64 kB, with no scale agreed, is one no TCP could carry.
 //
 // The dialer says what a desktop running Windows says, which is where the
-// ClientHello it opens with was taken from; the listener what a Linux server
-// says to such a client. Only the SYNs have options: neither offers
-// timestamps (Windows does not), so a data segment's header is the twenty
-// bytes it was. What is not copied is what the layer does not do: nothing is
-// sent again, and what is acknowledged is the highest byte seen, holes or
-// not.
+// ClientHello it opens with was taken from. The listener goes on from what its
+// system has said (Listener). Only the SYNs have options: Windows offers no
+// timestamps, so a data segment's header is the twenty bytes it was. What is
+// not copied is what the layer does not do: nothing is sent again, and what is
+// acknowledged is the highest byte seen, holes or not.
 const (
 	dialerTTL    = 128
 	dialerScale  = 8
 	dialerWindow = 256 << 10  // what Windows offers once the handshake is over, up to whole segments
 	dialerMost   = 65535 << 8 // and the most its window grows to
 
-	listenerTTL   = 64
-	listenerScale = 7
-	listenerMost  = 3 << 20 // half of Linux's largest receive buffer
+	listenerTTL  = 64
+	listenerMost = 3 << 20 // half of Linux's largest receive buffer
 
 	sixTTL = 64 // of both over IPv6: Linux's own, and Windows' where the router says so, as most do
 )
 
 // mssTo is how much a segment to ip carries on an Ethernet path.
-func mssTo(ip netip.Addr) uint32 {
+func mssTo(ip netip.Addr) uint32 { return mssIn(1500, ip) }
+
+// mssIn is how much it carries where a packet is of so many bytes at the most.
+func mssIn(mtu int, ip netip.Addr) uint32 {
 	if ip.Is4() {
-		return 1500 - ipv4HdrLen - tcpHdrLen
+		return uint32(mtu - ipv4HdrLen - tcpHdrLen)
 	}
-	return 1500 - ipv6HdrLen - tcpHdrLen
+	return uint32(mtu - ipv6HdrLen - tcpHdrLen)
 }
+
+// serverMSS is what a server's system takes in a segment, and puts in one: as much as the longest datagram of a session is
+// (1452 bytes over UDP, and 20 less over IPv6), so that a transfer goes in whole segments, as any does.
+func serverMSS(ip netip.Addr) uint32 { return mssTo(ip) - 20 }
+
+// againMost is the most in a segment of what is sent again where a longer one may be what does not pass.
+const againMost = 1400
 
 // whole is n down to a multiple of unit.
 func whole(n, unit uint32) uint32 { return n / unit * unit }
 
-// synWindow is the window on a SYN and a SYN-ACK alike: whole segments under 64 KB.
-func (e *Endpoint) synWindow() uint32 { return whole(65535, mssTo(e.remoteIP)) }
+// synWindow is the window on a SYN: whole segments under 64 KB.
+func (e *Endpoint) synWindow() uint32 { return whole(65535, e.mss) }
 
-// firstWindow is what each offers once the handshake is over.
+// firstWindow is what the dialer offers once the handshake is over.
 func (e *Endpoint) firstWindow() uint32 {
-	if e.isServer {
-		return whole(e.synWindow(), 1<<listenerScale)
-	}
-	mss := mssTo(e.remoteIP)
-	return whole(whole(dialerWindow+mss-1, mss), 1<<dialerScale)
+	return whole(whole(dialerWindow+e.mss-1, e.mss), 1<<dialerScale)
 }
 
-// offer is what a SYN's options ask for.
-type offer struct {
-	scale int8 // window scale, -1 for none
-	sack  bool
-	ts    bool // timestamps
-}
-
-func parseOffer(opts []byte) offer {
-	o := offer{scale: -1}
-	for i := 0; i < len(opts); {
-		kind := opts[i]
-		if kind == 0 {
-			break
-		}
-		if kind == 1 {
+// offered is what a SYN's options say of who sent it: how much he takes in a segment, and the scale of his window, -1 for
+// none.
+func offered(opts []byte) (mss uint32, scale int8) {
+	mss, scale = 536, -1
+	for i := 0; i < len(opts) && opts[i] != 0; {
+		if opts[i] == 1 {
 			i++
 			continue
 		}
 		if i+1 >= len(opts) || opts[i+1] < 2 || i+int(opts[i+1]) > len(opts) {
 			break
 		}
-		switch n := int(opts[i+1]); {
-		case kind == 3 && n == 3:
-			o.scale = int8(min(opts[i+2], 14))
-		case kind == 4 && n == 2:
-			o.sack = true
-		case kind == 8 && n == 10:
-			o.ts = true
+		switch {
+		case opts[i] == 2 && opts[i+1] == 4:
+			mss = max(uint32(opts[i+2])<<8|uint32(opts[i+3]), 1)
+		case opts[i] == 3 && opts[i+1] == 3:
+			scale = int8(min(opts[i+2], 14))
 		}
 		i += int(opts[i+1])
 	}
-	return o
+	return mss, scale
 }
 
-// synOptions is the options of this end's SYN or SYN-ACK: the dialer's as
-// Windows orders them; the listener's as Linux does, with what the dialer
-// asked for and no more.
+// synOptions is the options of the dialer's SYN, as Windows orders them.
 func (e *Endpoint) synOptions() []byte {
-	mss := mssTo(e.remoteIP)
-	o := []byte{2, 4, byte(mss >> 8), byte(mss)}
-	if !e.isServer {
-		return append(o, 1, 3, 3, dialerScale, 1, 1, 4, 2)
-	}
-	if e.peer.sack {
-		o = append(o, 1, 1, 4, 2)
-	}
-	if e.peer.scale >= 0 {
-		o = append(o, 1, 3, 3, listenerScale)
-	}
-	return o
+	return []byte{2, 4, byte(e.mss >> 8), byte(e.mss), 1, 3, 3, dialerScale, 1, 1, 4, 2}
 }
 
 // scale is how far this end's window is shifted in the field: by its own
 // scale once both ends have offered one, not at all otherwise.
 func (e *Endpoint) scale() uint8 {
-	if e.peer.scale < 0 {
+	if e.theirs < 0 {
 		return 0
 	}
-	if e.isServer {
-		return listenerScale
-	}
-	return dialerScale
+	return e.own
 }
 
 // windowField is the window a segment offers. It is what the receive buffer
@@ -165,95 +136,8 @@ func (e *Endpoint) arrived(n uint32) {
 }
 
 // ident is the IP identification of this end's next packet: a count from a
-// start of its own, as both systems keep one for a connection's packets; a
-// Linux listener's SYN-ACK has none.
-func (e *Endpoint) ident(flags uint8) uint16 {
-	if e.isServer && flags&flagSYN != 0 {
-		return 0
-	}
+// start of its own, as both systems keep one for a connection's packets.
+func (e *Endpoint) ident() uint16 {
 	e.ipID++
 	return e.ipID
-}
-
-func (e *Endpoint) ttl() uint8 {
-	switch {
-	case !e.remoteIP.Is4():
-		return sixTTL
-	case e.isServer:
-		return listenerTTL
-	}
-	return dialerTTL
-}
-
-// LinuxLook rewrites another TCP stack's packets (sitestack's) where they
-// differ from a Linux server's: every packet says "don't fragment"; a SYN-ACK
-// has IP identification 0 and Linux's window, 65535 rounded down to whole
-// segments (64240, or 65160 with timestamps, which take 12 bytes of each);
-// later packets count their identification up from a start drawn per flow. Over
-// IPv6 a flow's packets have a label in its place, the same on all.
-type LinuxLook struct {
-	seed  maphash.Seed
-	mu    sync.Mutex
-	ids   map[flowKey]*flowID
-	swept time.Time
-}
-
-type flowKey struct {
-	peer       netip.Addr
-	local, far uint16
-}
-
-type flowID struct {
-	next uint16
-	at   time.Time
-}
-
-// NewLinuxLook is a LinuxLook with no connection seen yet.
-func NewLinuxLook() *LinuxLook {
-	return &LinuxLook{seed: maphash.MakeSeed(), ids: make(map[flowKey]*flowID)}
-}
-
-// Out is pkt as a Linux server would have sent it; a packet it cannot read,
-// as it came.
-func (l *LinuxLook) Out(pkt []byte) []byte {
-	s, err := parsePacket(pkt)
-	if err != nil {
-		return pkt
-	}
-	now := time.Now()
-	key := flowKey{s.dstIP, s.srcPort, s.dstPort}
-	s.label = uint32(maphash.Comparable(l.seed, key)>>44) | 1
-	l.mu.Lock()
-	if now.Sub(l.swept) > time.Minute {
-		for k, f := range l.ids {
-			if now.Sub(f.at) > 5*time.Minute {
-				delete(l.ids, k)
-			}
-		}
-		l.swept = now
-	}
-	if s.flags&flagSYN != 0 {
-		s.id = 0
-		mss := mssTo(s.dstIP)
-		if parseOffer(s.options).ts {
-			mss -= 12
-		}
-		s.window = uint16(whole(65535, mss))
-		delete(l.ids, key)
-	} else {
-		f := l.ids[key]
-		if f == nil {
-			var b [2]byte
-			_, _ = rand.Read(b[:])
-			f = &flowID{next: uint16(b[0])<<8 | uint16(b[1])}
-			l.ids[key] = f
-		}
-		s.id, f.at = f.next, now
-		f.next++
-	}
-	l.mu.Unlock()
-	if out := buildPacket(s); out != nil {
-		return out
-	}
-	return pkt
 }

@@ -179,12 +179,18 @@ func (l *Link) gather(path uint8, now time.Time, room int, alone bool) []byte {
 			// down under it is later, and the hold is not before zero.
 			p.toldAt, p.toldPkts, p.toldB = time.Now(), p.pkts, p.bytes
 			held := p.toldAt.Sub(p.highAt).Microseconds()
-			out = append(out, frame.FieldReport, frame.AckLen)
-			out = frame.AppendAck(out, frame.Ack{
+			a := frame.Ack{
 				Path: of, Ctr: p.high, Packets: p.pkts, Bytes: p.bytes,
 				RecvAt: uint64(p.highAt.Sub(l.epoch).Microseconds()),
 				Hold:   uint32(min(held, math.MaxUint32)),
-			})
+			}
+			n := byte(frame.AckLen)
+			if p.coded && len(out)+2+frame.AckLen+frame.CameLen <= room {
+				a.Came, p.coded = p.came, false
+				l.probed.Store(false)
+				n += frame.CameLen
+			}
+			out = frame.AppendAck(append(out, frame.FieldReport, n), a)
 		}
 		l.rmu.Unlock()
 	}
@@ -265,6 +271,9 @@ func (l *Link) tellOn(path uint8) []byte {
 	}
 	return l.sealWith(path, frame.Join(body, fields), flags, false)
 }
+
+// TellNow is what there is to tell now, without waiting for a datagram that takes it along.
+func (l *Link) TellNow() []byte { return l.tellOn(l.ps.pick()) }
 
 // Tell is tell, for whoever comes round by the clock.
 func (l *Link) Tell() [][]byte {
@@ -501,6 +510,21 @@ func (l *Link) declared(tag byte, v []byte) []Event {
 		if len(v) >= 4 {
 			l.ctl.every.Store(int64(binary.BigEndian.Uint32(v)) * int64(time.Microsecond))
 		}
+	case frame.FieldHave:
+		if len(v) == len(l.had.v)+4 {
+			l.had.Lock()
+			l.had.v, l.had.half, l.had.said = [8]byte(v), binary.BigEndian.Uint32(v[len(l.had.v):]), true
+			l.had.Unlock()
+			return []Event{{Type: EventHave}}
+		}
+	case frame.FieldFrom:
+		if len(v) == 1+4+2 || len(v) == 1+16+2 {
+			a, _ := netip.AddrFromSlice(v[1 : len(v)-2])
+			l.had.Lock()
+			l.had.from = netip.AddrPortFrom(a, binary.BigEndian.Uint16(v[len(v)-2:]))
+			l.had.Unlock()
+			return []Event{{Type: EventFrom}}
+		}
 	}
 	return nil
 }
@@ -520,7 +544,8 @@ func (l *Link) reported(a frame.Ack, now time.Time, wake bool) {
 		// One this end did not ask to measure by -- a keepalive's answer --
 		// says the path is there: what was asked on it is answered.
 		l.ps.mu.Lock()
-		l.ps.send[a.Path].asked, l.ps.send[a.Path].dead = 0, false
+		s := &l.ps.send[a.Path]
+		s.asked, s.dead, s.mute = 0, false, false
 		l.ps.mu.Unlock()
 		return
 	}
@@ -532,7 +557,11 @@ func (l *Link) reported(a frame.Ack, now time.Time, wake bool) {
 		RecvAt: time.Duration(a.RecvAt) * time.Microsecond,
 		Hold:   time.Duration(a.Hold) * time.Microsecond,
 	}, now)
-	if told.Vanished > 0 {
+	if l.along != nil {
+		p.fates.told(crypto.ParseCounter(a.Ctr).Number, a.Came, told.Queue, now)
+	}
+	l.reached(a.Path, crypto.ParseCounter(a.Ctr).Number, a.Came, told, now)
+	if told.Vanished > 0 && told.Vanished != told.Drops { // and longer ones come
 		l.vanished.Store(int32(told.Vanished))
 		l.By(now)
 	}
@@ -727,4 +756,31 @@ func (l *Link) SayAddrs(addrs []netip.Prefix) bool {
 // one, which only an end with the keys of both can have made.
 func (l *Link) SayInPlaceOf(old *Link) bool {
 	return l.declare(frame.FieldPlace, old.sealWith(old.ps.pick(), frame.BuildKeepMoved(l.ID()), 0, false))
+}
+
+// SayHave tells the peer, a node of the same network, the digest of all this
+// end holds of it, and this end's half of their talk's name; Had is what the peer
+// last told of its own.
+func (l *Link) SayHave(digest [8]byte, half uint32) bool {
+	return l.declare(frame.FieldHave, binary.BigEndian.AppendUint32(digest[:], half))
+}
+
+func (l *Link) Had() (digest [8]byte, half uint32, said bool) {
+	l.had.Lock()
+	defer l.had.Unlock()
+	return l.had.v, l.had.half, l.had.said
+}
+
+// SayFrom tells the peer where this end sees its packets come from; SeenFrom is
+// what the peer has told of that, the zero value before it has.
+func (l *Link) SayFrom(a netip.AddrPort) bool {
+	b := a.Addr().Unmap().AsSlice()
+	v := append([]byte{byte(len(b))}, b...)
+	return l.declare(frame.FieldFrom, binary.BigEndian.AppendUint16(v, a.Port()))
+}
+
+func (l *Link) SeenFrom() netip.AddrPort {
+	l.had.Lock()
+	defer l.had.Unlock()
+	return l.had.from
 }

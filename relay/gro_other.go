@@ -4,7 +4,5 @@
 
 package relay
 
-import "net"
-
 // coalesced is Linux's UDP_GRO; elsewhere datagrams are read one at a time.
-func coalesced(c *net.UDPConn) wireConn { return c }
+func coalesced(c sock) wireConn { return c }
