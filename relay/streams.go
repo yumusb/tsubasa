@@ -785,14 +785,31 @@ func (s *Server) closeStreams() {
 
 // ---- client ----
 
+// StreamStats returns the local sender's last snapshot and the configured
+// receive windows, without opening a connection or starting a measurement.
+func (c *Client) StreamStats() (rstream.Stats, uint64, uint64) {
+	c.streamMu.Lock()
+	cs := c.streams
+	c.streamMu.Unlock()
+	if cs == nil {
+		return rstream.Stats{}, 0, 0
+	}
+	conn := cs.connWindow
+	if conn == 0 {
+		conn = 32 << 20
+	}
+	return cs.conn.Stats(), cs.streamTop, conn
+}
+
 // clientStreams is a client's stream connection, bound to the server it was
 // made with.
 type clientStreams struct {
-	conn   *rstream.Conn
-	token  uint32
-	server string
-	path   streamPaths
-	room   []byte // sendStream's
+	streamWindow, streamTop, connWindow uint64
+	conn                                *rstream.Conn
+	token                               uint32
+	server                              string
+	path                                streamPaths
+	room                                []byte // sendStream's
 }
 
 // streamPaths is the paths a stream connection's packets may go on, each with its
@@ -948,12 +965,22 @@ func (c *Client) streamConn() *clientStreams {
 	tb[0], tb[3] = tb[0]|0x80, byte(c.token)+1 // which last byte alone names it, most of the time (link.tokens), and none is 0
 	c.token = binary.BigEndian.Uint32(tb[:])
 	cs := &clientStreams{token: c.token, server: server}
-	overhead := 0
-	c.mu.Lock()
-	if c.link != nil {
-		overhead, _ = c.link.StreamOverhead()
+	cs.streamWindow, cs.connWindow = c.cfg.StreamWindow, c.cfg.ConnWindow
+	cs.streamTop = cs.streamWindow
+	if cs.streamTop == 0 && cs.connWindow != 0 {
+		cs.streamTop = cs.connWindow / 2
 	}
-	c.mu.Unlock()
+	overhead := 0
+	if l := c.currentLink(); l != nil {
+		overhead, _ = l.StreamOverhead()
+		if selectWindows := c.cfg.ClientWindows; selectWindows != nil {
+			cs.streamWindow, cs.connWindow = selectWindows(l.HandshakeRTT())
+			if cs.streamWindow == 0 {
+				cs.streamWindow = min(cs.connWindow/4, 4<<20)
+			}
+			cs.streamTop = max(cs.connWindow/2, cs.streamWindow)
+		}
+	}
 	has := func(cap crypto.Caps) func() bool {
 		return func() bool {
 			l := c.currentLink()
@@ -982,19 +1009,20 @@ func (c *Client) streamConn() *clientStreams {
 				l.ReportNow(path, again)
 			}
 		},
-		Reads312:     has(crypto.Cap312),
-		Reads310:     has(crypto.Cap310),
-		Reserve:      c.streamReserve(),
-		IdleTimeout:  streamsWait(c.currentLink()),
-		Keepalive:    c.streamBeat,
-		Heard:        c.heardAt,
-		TailRepair:   !c.cfg.NoTailRepair,
-		StreamWindow: c.cfg.StreamWindow,
-		ConnWindow:   c.cfg.ConnWindow,
-		SendBuffer:   c.cfg.StreamSendBuffer,
-		Learned:      c.learned[server],
-		Carried:      &c.onStreams,
-		Logf:         c.cfg.logf,
+		Reads312:       has(crypto.Cap312),
+		Reads310:       has(crypto.Cap310),
+		Reserve:        c.streamReserve(),
+		IdleTimeout:    streamsWait(c.currentLink()),
+		Keepalive:      c.streamBeat,
+		Heard:          c.heardAt,
+		TailRepair:     !c.cfg.NoTailRepair,
+		AdaptiveCredit: c.cfg.ClientWindows != nil,
+		StreamWindow:   cs.streamWindow,
+		ConnWindow:     cs.connWindow,
+		SendBuffer:     c.cfg.StreamSendBuffer,
+		Learned:        c.learned[server],
+		Carried:        &c.onStreams,
+		Logf:           c.cfg.logf,
 	})
 	cs.path.conn.Store(cs.conn)
 	c.streams = cs

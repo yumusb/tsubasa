@@ -101,9 +101,10 @@ type Config struct {
 	// half (streamTop; to no more than StreamWindow where that is set): an
 	// end that sets them otherwise tells its peer (fWindows), which need not
 	// be set alike.
-	StreamWindow uint64
-	ConnWindow   uint64
-	streamTop    uint64
+	StreamWindow   uint64
+	ConnWindow     uint64
+	streamTop      uint64
+	AdaptiveCredit bool // grow future receive credit while readers keep up
 	// SendBuffer bounds the bytes a stream holds unsent; Write blocks beyond
 	// it. (What is sent and not yet at the far end is bounded by the far
 	// end's windows.)
@@ -164,6 +165,14 @@ func (c *Config) defaults() {
 	}
 	if c.StreamWindow == 0 {
 		c.StreamWindow, c.streamTop = c.ConnWindow/4, c.ConnWindow/2
+	}
+	if c.AdaptiveCredit {
+		// Start conservative and allow the reader-driven window to grow
+		// toward the connection's larger aggregate budget.
+		if c.StreamWindow > 4<<20 {
+			c.StreamWindow = 4 << 20
+		}
+		c.streamTop = max(c.streamTop, c.ConnWindow/2)
 	}
 	c.streamTop = max(c.streamTop, c.StreamWindow)
 	if c.SendBuffer == 0 {
@@ -305,6 +314,7 @@ type Conn struct {
 	saidWindow   uint64 // the largest a stream's has been, to the peer: the usual, this end's, or what it was in a program before this
 	connSent     uint64
 	connRecvMax  uint64 // what we have let the peer send
+	credit       receiveCredit
 	connRecvd    uint64 // highest offsets received, summed over streams
 	connConsumed uint64
 	ctrl         []ctrlFrame
@@ -406,11 +416,12 @@ type Conn struct {
 	// (reportsSent): tellWhole of them after a stripe became whole, retell
 	// after one that said something new, which is what news marks; repeating
 	// says the report now due is such a repeat.
-	tellWhole int
-	news      bool
-	retell    int
-	repeating bool
-	rebuilt   uint64 // packets rebuilt from repairs
+	tellWhole   int
+	news        bool
+	retell      int
+	repeating   bool
+	repairBytes uint64
+	rebuilt     uint64 // packets rebuilt from repairs
 	// the peer's repairs: arrived; for a stripe already whole; held by a stripe beyond its need when it became whole
 	repairsIn, repairsLate, repairsOver uint64
 
@@ -862,6 +873,9 @@ func (c *Conn) offer() {
 
 // Stats is a snapshot of the connection's estimates.
 type Stats struct {
+	ReceiveCap  uint64
+	ReadBytes   uint64
+	RepairBytes uint64
 	// The path's, as its account has them (cc.View).
 	SRTT, MinRTT time.Duration
 	Bandwidth    float64 // bytes per second
@@ -950,7 +964,7 @@ func (c *Conn) publish() {
 	if c.main != nil {
 		v = &c.main.pv
 	}
-	st := Stats{SRTT: v.SRTT, MinRTT: v.MinRTT, Bandwidth: v.Bandwidth, Cwnd: v.Window, Inflight: v.InFlight,
+	st := Stats{ReceiveCap: c.credit.limit, ReadBytes: c.connConsumed, RepairBytes: c.repairBytes, SRTT: v.SRTT, MinRTT: v.MinRTT, Bandwidth: v.Bandwidth, Cwnd: v.Window, Inflight: v.InFlight,
 		Repairs: c.repairsSent, Repaired: c.repaired, Rebuilt: c.rebuilt,
 		RepairsIn: c.repairsIn, RepairsLate: c.repairsLate, RepairsOver: c.repairsOver,
 		Stripes: c.stripesClosed, StripePackets: c.stripePackets, Whole: c.lastWhole,
@@ -2274,6 +2288,12 @@ func (c *Conn) sendFailed(now time.Time, n int, err error) {
 func (c *Conn) queueWindowUpdates(now time.Time) {
 	c.backlog, c.busiest, c.long = 0, 0, false
 	rtt := c.rtt()
+	if c.cfg.AdaptiveCredit {
+		// connConsumed is refreshed after the stream loop below; the
+		// previous turn's total is enough for a rate estimate.
+		held := c.connRecvd - min(c.connConsumed, c.connRecvd)
+		c.credit.update(now, rtt, c.connConsumed, c.cfg.streamTop, held)
+	}
 	renew := max(c.free()/creditStep, 1) // by the last turn's count of what was read: no more than now
 	trips := min(now.Sub(c.halvedAt)/max(rtt, time.Millisecond), 63)
 	if trips > 0 {
@@ -2307,6 +2327,7 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 		if s.hasSendable(c.creditLeft()) {
 			c.ready = append(c.ready, s)
 		}
+		s.receiveCap = c.credit.limit
 		s.readerPace(now, rtt)
 		s.step = renew
 		if !s.finRecv && !s.resetRecv && !s.resetSent && !s.stopped && s.tellDue() {

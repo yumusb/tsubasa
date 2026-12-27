@@ -1205,6 +1205,7 @@ func (c *Conn) findSet(first uint64) (int, bool) {
 func (c *Conn) onRepair(f *frame, now time.Time) {
 	first, span, k := f.off, f.max, int(f.id)
 	c.repairsIn++
+	c.repairBytes += uint64(len(f.data))
 	if first != 0 && first < c.store.base {
 		c.repairsLate++ // below the watermark: its stripe was whole long since
 	}

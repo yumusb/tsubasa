@@ -194,6 +194,9 @@ type Config struct {
 	// begin with and half for one whose reader keeps up.
 	StreamWindow uint64
 	ConnWindow   uint64
+	// ClientWindows optionally selects receive windows from the handshake RTT
+	// when creating a stream connection. Existing streams keep their credit.
+	ClientWindows func(time.Duration) (stream, connection uint64)
 	// MaxRate is the most bits a second, IP and UDP headers counted, that
 	// the streams this end sends take on the wire, a server's shared by its
 	// stream connections (rateLine). What goes as packets is not held to it.

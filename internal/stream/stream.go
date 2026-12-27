@@ -55,6 +55,7 @@ type Stream struct {
 	consumed   uint64
 	recvNext   uint64
 	recvHigh   uint64
+	receiveCap uint64 // under mu, copied from the connection loop
 	recvMax    uint64
 	// What the reader had read when this end last said how far the peer may
 	// send, and how far it reads before it says so again (queueWindowUpdates).
@@ -86,7 +87,8 @@ type Stream struct {
 // newStream is called with the connection's mu held.
 func newStream(c *Conn, id uint64, addr string, local bool) *Stream {
 	s := &Stream{c: c, id: id, addr: addr, local: local,
-		peerMax: c.peerWindow, recvMax: c.cfg.StreamWindow, step: max(c.cfg.ConnWindow/creditStep, 1)}
+		peerMax: c.peerWindow, recvMax: c.cfg.StreamWindow, receiveCap: c.credit.limit,
+		step: max(c.cfg.ConnWindow/creditStep, 1)}
 	s.cond = sync.NewCond(&s.mu)
 	return s
 }
@@ -420,7 +422,11 @@ func (s *Stream) window() uint64 {
 	}
 	w := 4 * s.pace
 	w += w / (windowStep - 1)
-	return min(max(w, uint64(cc.FirstWindow*s.c.cfg.MaxPacket())), s.c.cfg.streamTop)
+	top := s.c.cfg.streamTop
+	if s.receiveCap != 0 {
+		top = min(top, s.receiveCap)
+	}
+	return min(max(w, uint64(cc.FirstWindow*s.c.cfg.MaxPacket())), top)
 }
 
 // readerPace counts what the reader took in the round trip just over, if
